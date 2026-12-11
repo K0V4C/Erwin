@@ -440,6 +440,40 @@ def cmd_status(repo: Path, _cfg: dict[str, Any], args: argparse.Namespace) -> No
     print(json.dumps(load_job(repo, args.job_id), indent=2))
 
 
+def cmd_active_slots(repo: Path, cfg: dict[str, Any], _args: argparse.Namespace) -> None:
+    paused_or_done = {"merged", "rejected", "needs-human", "needs-info", "spec-approval"}
+    jobs_root = repo / "factory" / "jobs"
+    active: list[dict[str, Any]] = []
+    if jobs_root.is_dir():
+        for entry in sorted(jobs_root.iterdir()):
+            jf = entry / "job.json"
+            if jf.is_file():
+                d = json.loads(jf.read_text(encoding="utf-8"))
+                if d.get("stage") not in paused_or_done:
+                    active.append(
+                        {
+                            "id": d["id"],
+                            "stage": d["stage"],
+                            "round": d["round"],
+                            "branch": d.get("branch"),
+                            "worktree": d.get("worktree"),
+                        }
+                    )
+    pw = cfg.get("parallel_worktrees", {})
+    limit = 1 if pw.get("enabled") is False else max(1, int(pw.get("max_concurrent", cfg.get("concurrency", 1))))
+    print(
+        json.dumps(
+            {
+                "max_concurrent": limit,
+                "active_count": len(active),
+                "available_slots": max(0, limit - len(active)),
+                "active_jobs": active,
+            },
+            indent=2,
+        )
+    )
+
+
 def cmd_list(repo: Path, _cfg: dict[str, Any], _args: argparse.Namespace) -> None:
     jobs_root = repo / "factory" / "jobs"
     summary = []
@@ -551,6 +585,7 @@ def main() -> None:
     p_st.add_argument("job_id")
 
     sub.add_parser("list", help="List all local jobs")
+    sub.add_parser("active-slots", help="Show active parallel job slots vs concurrency limit")
 
     p_sync = sub.add_parser("sync", help="Merge latest base branch into job worktree")
     p_sync.add_argument("job_id")
@@ -574,6 +609,7 @@ def main() -> None:
         "restore": cmd_restore,
         "status": cmd_status,
         "list": cmd_list,
+        "active-slots": cmd_active_slots,
         "sync": cmd_sync,
         "pr": cmd_pr,
     }

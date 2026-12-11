@@ -4,7 +4,13 @@
   "base_branch": "main",
   "worktree_root": "../Erwin-worktrees",
   "branch_prefix": "factory/",
-  "concurrency": 1,
+  "concurrency": 6,
+  "parallel_worktrees": {
+    "enabled": true,
+    "max_concurrent": 6,
+    "serialize_merges": true,
+    "cleanup_on_merge": true
+  },
   "max_rounds": 3,
   "merge_method": "merge",
   "supported_platforms": [

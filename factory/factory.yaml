@@ -5,7 +5,7 @@
 schemaVersion: "0.1"
 name: erwin-software-factory
 description: >-
-  Issue-driven, single-queue Flutter software factory for K0V4C/Erwin targeting
+  Issue-driven, parallel-worktree Flutter software factory for K0V4C/Erwin targeting
   Android, iOS, macOS, Linux, and Windows with prompt-injection guards,
   scripted routing, 3-model parallel review, and automated or human-gated merges.
 
@@ -153,7 +153,12 @@ x-erwin:
   decisionsLog: docs/decisions.md
   goalsChecklist: factory/stages/GOALS.md
   benchmarksDir: factory/benchmarks
-  concurrency: 1
+  concurrency: 6
+  parallelWorktrees:
+    enabled: true
+    maxConcurrent: 6
+    serializeMerges: true
+    cleanupOnMerge: true
   maxRounds: 3
   supportedPlatforms:
     - android

@@ -733,6 +733,59 @@ class FactoryUpgradesTests(unittest.TestCase):
         self.assertEqual(data["verdict"], "PASS")
         self.assertGreaterEqual(data["golden_count"], 2)
 
+    def test_parallel_worktrees_slots_limit_and_conflict_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td))
+            env = clean_git_env()
+
+            # Verify default config enables at least 6 parallel worktrees
+            slots0 = run_script("worktree", "--repo", str(repo), "slots")
+            self.assertEqual(slots0.returncode, 0, slots0.stderr)
+            s0 = json.loads(slots0.stdout)
+            self.assertTrue(s0["parallel_enabled"])
+            self.assertGreaterEqual(s0["max_concurrent"], 6)
+            self.assertEqual(s0["available_slots"], s0["max_concurrent"])
+
+            # Override local limit to 2 to verify cap enforcement deterministically
+            (repo / "factory" / "config.local.json").write_text(
+                json.dumps({"concurrency": 2, "parallel_worktrees": {"enabled": True, "max_concurrent": 2}}),
+                encoding="utf-8",
+            )
+
+            run_script("job", "--repo", str(repo), "init", "020-a", "--title", "Task A")
+            run_script("job", "--repo", str(repo), "init", "021-b", "--title", "Task B")
+            w1 = run_script("worktree", "--repo", str(repo), "create", "020-a")
+            w2 = run_script("worktree", "--repo", str(repo), "create", "021-b")
+            self.assertEqual(w1.returncode, 0, w1.stderr)
+            self.assertEqual(w2.returncode, 0, w2.stderr)
+
+            # Third parallel worktree must be blocked by max_concurrent=2
+            w3 = run_script("worktree", "--repo", str(repo), "create", "022-c")
+            self.assertNotEqual(w3.returncode, 0)
+
+            # Active job slots must reflect 2/2 used
+            jslots = run_script("job", "--repo", str(repo), "active-slots")
+            self.assertEqual(jslots.returncode, 0, jslots.stderr)
+            self.assertEqual(json.loads(jslots.stdout)["available_slots"], 0)
+
+            # Edit the same file in both parallel worktrees -> conflict detector must flag it
+            p1 = Path(json.loads(w1.stdout)["path"])
+            p2 = Path(json.loads(w2.stdout)["path"])
+            (p1 / "README.md").write_text("# Task A\n", encoding="utf-8")
+            (p2 / "README.md").write_text("# Task B\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(p1), "add", "README.md"], check=True, env=env)
+            subprocess.run(["git", "-C", str(p1), "commit", "-m", "feat: a"], check=True, capture_output=True, env=env)
+
+            conf = run_script("worktree", "--repo", str(repo), "conflicts")
+            self.assertEqual(conf.returncode, 0, conf.stderr)
+            conf_data = json.loads(conf.stdout)
+            self.assertTrue(conf_data["has_conflicts"])
+            self.assertEqual(conf_data["overlapping_files"]["README.md"], ["020-a", "021-b"])
+
+            # Cleanup both parallel worktrees
+            run_script("worktree", "--repo", str(repo), "remove", "020-a", "--delete-branch", "--force")
+            run_script("worktree", "--repo", str(repo), "remove", "021-b", "--delete-branch", "--force")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,17 +4,41 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Iterator
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from factory_lib import load_config, resolve_repo, validate_job_id
+
+
+@contextlib.contextmanager
+def worktree_lock(repo: Path) -> Iterator[None]:
+    """Serialize git worktree mutations across parallel agent workers."""
+    lock_path = repo / ".git" / "erwin-worktree.lock"
+    if not lock_path.parent.is_dir():
+        lock_path = repo / "factory" / "jobs" / ".worktree.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("w", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def max_concurrent_worktrees(cfg: dict) -> int:
+    pw = cfg.get("parallel_worktrees", {})
+    if pw.get("enabled") is False:
+        return 1
+    return max(1, int(pw.get("max_concurrent", cfg.get("concurrency", 1))))
 
 
 def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -40,36 +64,7 @@ def branch_exists(repo: Path, branch: str) -> bool:
     return res.returncode == 0
 
 
-def cmd_create(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
-    job_id = validate_job_id(args.job_id)
-    wt_path = worktree_path_for(repo, cfg, job_id)
-    branch = branch_for(cfg, job_id)
-    base_ref = args.base or cfg.get("base_branch", "main")
-
-    if wt_path.exists():
-        print(json.dumps({"job_id": job_id, "branch": branch, "path": str(wt_path), "reused": True}))
-        return
-
-    wt_path.parent.mkdir(parents=True, exist_ok=True)
-    if branch_exists(repo, branch):
-        cmd = ["worktree", "add", str(wt_path), branch]
-    else:
-        cmd = ["worktree", "add", "-b", branch, str(wt_path), base_ref]
-
-    res = run_git(repo, *cmd, check=False)
-    if res.returncode != 0:
-        sys.stderr.write(res.stderr or res.stdout)
-        raise SystemExit(res.returncode)
-
-    print(json.dumps({"job_id": job_id, "branch": branch, "path": str(wt_path), "reused": False}))
-
-
-def cmd_path(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
-    job_id = validate_job_id(args.job_id)
-    print(worktree_path_for(repo, cfg, job_id))
-
-
-def cmd_list(repo: Path, cfg: dict, _args: argparse.Namespace) -> None:
+def list_factory_worktrees(repo: Path, cfg: dict) -> list[dict[str, str]]:
     root = (repo / cfg.get("worktree_root", "../Erwin-worktrees")).resolve()
     res = run_git(repo, "worktree", "list", "--porcelain")
     items: list[dict[str, str]] = []
@@ -97,7 +92,114 @@ def cmd_list(repo: Path, cfg: dict, _args: argparse.Namespace) -> None:
                     "head": item.get("HEAD", ""),
                 }
             )
-    print(json.dumps(factory_items, indent=2))
+    return factory_items
+
+
+def cmd_create(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
+    job_id = validate_job_id(args.job_id)
+    wt_path = worktree_path_for(repo, cfg, job_id)
+    branch = branch_for(cfg, job_id)
+    base_ref = args.base or cfg.get("base_branch", "main")
+
+    with worktree_lock(repo):
+        if wt_path.exists():
+            print(json.dumps({"job_id": job_id, "branch": branch, "path": str(wt_path), "reused": True}))
+            return
+
+        active = list_factory_worktrees(repo, cfg)
+        limit = max_concurrent_worktrees(cfg)
+        if not args.ignore_limit and len(active) >= limit:
+            raise SystemExit(
+                f"Parallel worktree limit reached ({len(active)}/{limit} active: "
+                f"{', '.join(w['job_id'] for w in active)}). Finish or remove one first."
+            )
+
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+        if branch_exists(repo, branch):
+            cmd = ["worktree", "add", str(wt_path), branch]
+        else:
+            cmd = ["worktree", "add", "-b", branch, str(wt_path), base_ref]
+
+        res = run_git(repo, *cmd, check=False)
+        if res.returncode != 0:
+            sys.stderr.write(res.stderr or res.stdout)
+            raise SystemExit(res.returncode)
+
+    print(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "branch": branch,
+                "path": str(wt_path),
+                "reused": False,
+                "active_worktrees": len(active) + 1,
+                "max_concurrent": limit,
+            }
+        )
+    )
+
+
+def cmd_path(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
+    job_id = validate_job_id(args.job_id)
+    print(worktree_path_for(repo, cfg, job_id))
+
+
+def cmd_list(repo: Path, cfg: dict, _args: argparse.Namespace) -> None:
+    print(json.dumps(list_factory_worktrees(repo, cfg), indent=2))
+
+
+def cmd_slots(repo: Path, cfg: dict, _args: argparse.Namespace) -> None:
+    active = list_factory_worktrees(repo, cfg)
+    limit = max_concurrent_worktrees(cfg)
+    print(
+        json.dumps(
+            {
+                "parallel_enabled": limit > 1,
+                "max_concurrent": limit,
+                "active_count": len(active),
+                "available_slots": max(0, limit - len(active)),
+                "active_worktrees": active,
+            },
+            indent=2,
+        )
+    )
+
+
+def cmd_conflicts(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
+    """Detect files modified simultaneously by multiple active parallel worktrees."""
+    base_ref = args.base or cfg.get("base_branch", "main")
+    active = list_factory_worktrees(repo, cfg)
+    file_to_jobs: dict[str, list[str]] = {}
+    per_job: dict[str, list[str]] = {}
+
+    for wt in active:
+        wt_path = Path(wt["path"])
+        touched: set[str] = set()
+        for diff_args in (
+            ["diff", "--name-only", f"{base_ref}...HEAD"],
+            ["diff", "--name-only"],
+            ["diff", "--name-only", "--cached"],
+        ):
+            res = run_git(wt_path, *diff_args, check=False)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    if line.strip():
+                        touched.add(line.strip())
+        per_job[wt["job_id"]] = sorted(touched)
+        for fpath in touched:
+            file_to_jobs.setdefault(fpath, []).append(wt["job_id"])
+
+    overlaps = {f: sorted(jobs) for f, jobs in sorted(file_to_jobs.items()) if len(jobs) > 1}
+    print(
+        json.dumps(
+            {
+                "has_conflicts": bool(overlaps),
+                "overlapping_files": overlaps,
+                "worktree_files": per_job,
+            },
+            indent=2,
+        )
+    )
 
 
 def cmd_remove(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
@@ -105,24 +207,25 @@ def cmd_remove(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
     wt_path = worktree_path_for(repo, cfg, job_id)
     branch = branch_for(cfg, job_id)
 
-    if wt_path.exists():
-        cmd = ["worktree", "remove"]
-        if args.force:
-            cmd.append("--force")
-        cmd.append(str(wt_path))
-        res = run_git(repo, *cmd, check=False)
-        if res.returncode != 0:
-            sys.stderr.write(res.stderr or res.stdout)
-            raise SystemExit(res.returncode)
+    with worktree_lock(repo):
+        if wt_path.exists():
+            cmd = ["worktree", "remove"]
+            if args.force:
+                cmd.append("--force")
+            cmd.append(str(wt_path))
+            res = run_git(repo, *cmd, check=False)
+            if res.returncode != 0:
+                sys.stderr.write(res.stderr or res.stdout)
+                raise SystemExit(res.returncode)
 
-    run_git(repo, "worktree", "prune", check=False)
+        run_git(repo, "worktree", "prune", check=False)
 
-    if args.delete_branch and branch_exists(repo, branch):
-        flag = "-D" if args.force else "-d"
-        res = run_git(repo, "branch", flag, branch, check=False)
-        if res.returncode != 0:
-            sys.stderr.write(res.stderr or res.stdout)
-            raise SystemExit(res.returncode)
+        if args.delete_branch and branch_exists(repo, branch):
+            flag = "-D" if args.force else "-d"
+            res = run_git(repo, "branch", flag, branch, check=False)
+            if res.returncode != 0:
+                sys.stderr.write(res.stderr or res.stdout)
+                raise SystemExit(res.returncode)
 
     print(json.dumps({"job_id": job_id, "removed": True, "deleted_branch": args.delete_branch}))
 
@@ -132,14 +235,19 @@ def main() -> None:
     parser.add_argument("--repo", help="Path to main git repository root")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_create = sub.add_parser("create", help="Create a worktree for a job")
+    p_create = sub.add_parser("create", help="Create an isolated worktree for a job (concurrency-guarded)")
     p_create.add_argument("job_id")
     p_create.add_argument("--base", help="Base git ref (defaults to config base_branch)")
+    p_create.add_argument("--ignore-limit", action="store_true", help="Bypass max_concurrent worktree limit")
 
     p_path = sub.add_parser("path", help="Print worktree path for a job")
     p_path.add_argument("job_id")
 
     sub.add_parser("list", help="List active factory worktrees")
+    sub.add_parser("slots", help="Show parallel worktree capacity and available slots")
+
+    p_conf = sub.add_parser("conflicts", help="Check for overlapping edited files across active parallel worktrees")
+    p_conf.add_argument("--base", help="Base git ref (defaults to config base_branch)")
 
     p_rm = sub.add_parser("remove", help="Remove a job worktree")
     p_rm.add_argument("job_id")
@@ -154,6 +262,8 @@ def main() -> None:
         "create": cmd_create,
         "path": cmd_path,
         "list": cmd_list,
+        "slots": cmd_slots,
+        "conflicts": cmd_conflicts,
         "remove": cmd_remove,
     }
     handlers[args.command](repo, cfg, args)

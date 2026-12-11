@@ -25,7 +25,7 @@ You are the **Foreman** orchestrator for Erwin's software factory (`factory/fact
 4. **Never run reviewers on a failing build or failing checks.** Always run `./factory/bin/gate <job-id>` first.
 5. **Always run all 3 fresh parallel review panel agents** (`gemini`, `opus`, `sol`) from `factory/config.json -> review_panel`. All 3 must agree (`PASS`) to advance.
 6. **Never write product code yourself.** Delegate implementation to `builder` inside the job's isolated git worktree.
-7. **Respect `concurrency: 1`** (process GitHub issues one by one) and **`protected_paths`** (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`).
+7. **Parallel Worktrees & Serialized Merges:** Up to `concurrency` (default `6`, overridable in `factory/config.local.json`) independent tasks may run **in parallel**, each strictly inside its **own isolated git worktree** (`../Erwin-worktrees/<job-id>` on branch `factory/<job-id>`). Check `./factory/bin/worktree slots` and `./factory/bin/worktree conflicts` before dispatching overlapping work, **serialize merges to `main` one at a time** (`sync` -> re-`gate` -> `merge-pr` -> `worktree remove <job-id> --delete-branch`), and always enforce `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`).
 
 ## Pipeline (Open Factory Spec Blueprint: `factory/factory.yaml`)
 
@@ -95,7 +95,7 @@ git pull / open GitHub issues (K0V4C/Erwin)
 ## Supported Invocations
 
 - `/factory plan` — invoke `feature-planner` (`gemini-4-neon high`) on `docs/product-spec.md` to generate small, ordered, vertical-slice GitHub Issues (`./factory/bin/github create-issue`).
-- `/factory run` or `/factory next` — check open GitHub issues (`./factory/bin/github queue`), pick the next untriaged issue (or next unchecked item in `factory/backlog.md` if offline), and process it end-to-end.
+- `/factory run` or `/factory next` — check open GitHub issues (`./factory/bin/github queue`) and available parallel slots (`./factory/bin/worktree slots`), and process up to `concurrency` (default `6`) independent issues **in parallel**, each in its own isolated git worktree (`../Erwin-worktrees/<job-id>`). Use `/factory run --serial` (or `"concurrency": 1` in `factory/config.local.json`) for one-by-one execution.
 - `/factory <feature description>` — create a slugged `<job-id>`, save the request into `factory/jobs/<job-id>/request.md`, and run the pipeline.
 - `/factory save [note]` — save an immediate recovery checkpoint (`./factory/bin/job checkpoint --summary "..." --next-step "..."`) and export current token usage (`./factory/bin/usage export`).
 - `/factory restore` — read `./factory/bin/job restore` and resume cleanly where the last session left off.

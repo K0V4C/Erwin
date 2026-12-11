@@ -69,6 +69,9 @@ Useful factory commands:
 ./factory/bin/benchmark validate              # Validate pinned OFS benchmark suite (erwin-core)
 ./factory/bin/job checkpoint --summary "..." --next-step "..."  # Save recovery checkpoint (also every 30m)
 ./factory/bin/job restore                     # View latest recovery checkpoint
+./factory/bin/worktree slots                  # View parallel worktree capacity & active isolated worktrees
+./factory/bin/worktree conflicts              # Check for overlapping edited files across parallel worktrees
+./factory/bin/job active-slots                # View active parallel jobs vs concurrency limit
 ./factory/bin/usage combined                  # View project-wide tokens, USD spend, cache hit %, and budgets
 ./factory/bin/usage export                    # Append privacy-safe aggregate stats to factory/metrics/
 ./factory/bin/dashboard                       # Launch live local web dashboard (http://127.0.0.1:8787)
