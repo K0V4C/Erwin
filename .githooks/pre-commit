@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+echo "[pre-commit] Running Erwin checks..."
+exec "${REPO_ROOT}/factory/checks.sh" "${REPO_ROOT}"

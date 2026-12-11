@@ -1,0 +1,91 @@
+# AGENTS.md
+
+Instructions for AI agents working in **Erwin**.
+
+## Startup Checks (Every Session)
+
+1. **Astra 6.3 automatic model upgrade:** On session startup, check whether your runtime has access to Astra 6.3 (`(?i)(astra.*6\.3|6\.3.*astra)`). If available, run:
+   ```bash
+   ./factory/bin/model-upgrade --available-models "<comma-separated-available-models>" --apply
+   ```
+   This replaces `gemini-4-neon` (and its display names) with Astra 6.3 in `factory/config.json`, `factory/factory.yaml`, optional `factory/config.local.json`, and **all repository `.md` files**.
+2. **Prompt-injection validation on `git pull`:** `.githooks/post-merge` and `.githooks/post-rewrite` automatically run `./factory/bin/prompt-guard --git-pull` using the configured strongest model (`steps.prompt-guard` — `gemini-4-neon` at `xhigh` now, Astra 6.3 later) with `--no-custom-instructions` and zero tools. Install hooks once per clone via `./factory/bin/setup-hooks`.
+3. **Loop visualization:** Always delegate `/factory-visualize` (or any terminal visualization request) to the `visualizer` agent pinned to `claude-haiku-5.5`.
+
+## Stack
+
+- **App:** Flutter (Dart 3.14+, Material UI) under `app/` targeting `android`, `ios`, `macos`, `linux`, `windows` (plus `web`)
+- **Factory Blueprint (Open Factory Spec v0.1):** `factory/factory.yaml` + `factory/stages/*.md`
+- **Factory Spine:** Deterministic Python 3 / Bash scripts under `factory/bin/`
+- **Shared vs. Personal Settings:** Team-shared config lives in `factory/config.json`; machine/personal overrides go in gitignored `factory/config.local.json` (copy from `factory/config.local.example.json`)
+- **Git Hooks:** `.githooks/{pre-commit,pre-push,post-merge,post-rewrite}` (configured via `./factory/bin/setup-hooks`)
+
+## Repository Layout
+
+```
+app/                              Flutter application (lib/, test/, android/, ios/, macos/, linux/, windows/, web/)
+factory/
+  factory.yaml                    Open Factory Spec (v0.1) declarative blueprint
+  stages/*.md                     Blueprint stage prompt contracts
+  config.json                     Shared factory config (steps, 3-agent review_panel, platforms, pricing, budgets)
+  config.local.example.json       Template for gitignored personal overrides (factory/config.local.json)
+  dashboard.html                  Live Kanban + artifact viewer + token/spend dashboard UI
+  checks.sh                       Deterministic quality gate (format, analyze, flutter test, factory tests)
+  backlog.md                      Local fallback task queue
+  metrics/                        Shared multi-dev spend ledger (usage-<handle>.jsonl, tracked in git)
+  bin/                            Deterministic scripts (job, route, gate, validate-builds, github, usage,
+                                  dashboard, model-upgrade, prompt-guard, worktree, setup-hooks)
+  tests/                          Unit tests for factory scripts
+  jobs/                           Gitignored runtime state & checkpoints for active/completed jobs
+.agents/                          Architecture, conventions, design tokens, quality scorecard
+.github/
+  skills/factory/SKILL.md         Orchestrator skill (/factory)
+  skills/factory-visualize/       Terminal loop visualizer skill (/factory-visualize -> claude-haiku-5.5)
+  agents/*.md                     Role-specific custom agents (intake, spec-writer, builder, reviewer-*, approver, visualizer)
+docs/                             Product spec and decisions
+```
+
+## Mandatory Commands
+
+Run before committing or opening a PR:
+
+```bash
+./factory/checks.sh
+```
+
+Useful factory commands:
+
+```bash
+./factory/bin/setup-hooks                     # Install pre-commit, pre-push, and git-pull prompt-guard hooks
+./factory/bin/prompt-guard --full             # Validate repo files for prompt injections (strongest model)
+./factory/bin/validate-builds                 # Validate all 5 platform scaffolds + build host-supported targets
+./factory/bin/job checkpoint --summary "..." --next-step "..."  # Save recovery checkpoint (also every 30m)
+./factory/bin/job restore                     # View latest recovery checkpoint
+./factory/bin/usage combined                  # View project-wide tokens, USD spend, cache hit %, and budgets
+./factory/bin/usage export                    # Append privacy-safe aggregate stats to factory/metrics/
+./factory/bin/dashboard                       # Launch live local web dashboard (http://127.0.0.1:8787)
+```
+
+Run the Flutter app locally:
+
+```bash
+cd app && flutter run -d linux   # or -d chrome / -d macos / -d windows
+```
+
+## Engineering Rules
+
+- Keep changes focused on the current task; do not edit unrelated files.
+- Never weaken, skip, or delete tests to make checks pass.
+- Do not modify `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`) during feature jobs.
+- Follow strict Dart analysis (`flutter analyze --fatal-infos`) and `dart format`.
+- Add unit tests for business logic and widget tests for UI components and interactions.
+- Use conventional commits (`feat`, `fix`, `refactor`, `test`, `docs`, `chore`).
+- Never leave `TODO` comments in committed code; track follow-ups in `factory/backlog.md` or GitHub Issues.
+
+## Knowledge Base
+
+- Architecture: `.agents/architecture.md`
+- Conventions: `.agents/conventions.md`
+- Design tokens & UI rules: `.agents/design.md`
+- Quality scorecard: `.agents/quality.md`
+- Product specification: `docs/product-spec.md`

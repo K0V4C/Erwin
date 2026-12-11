@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Multi-platform Flutter build validator for Erwin software factory.
+
+Verifies scaffold integrity for every configured platform (android, ios, macos,
+linux, windows) and executes native `flutter build` for every target buildable
+on the current host OS.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import atomic_write_json, load_config, resolve_repo
+
+PLATFORM_MARKERS: dict[str, tuple[str, ...]] = {
+    "android": ("android/app/build.gradle.kts", "android/app/build.gradle"),
+    "ios": ("ios/Runner.xcodeproj/project.pbxproj",),
+    "macos": ("macos/Runner.xcodeproj/project.pbxproj",),
+    "linux": ("linux/CMakeLists.txt",),
+    "windows": ("windows/CMakeLists.txt",),
+    "web": ("web/index.html",),
+}
+
+HOST_BUILD_COMMANDS: dict[str, dict[str, list[str]]] = {
+    "linux": {
+        "linux": ["flutter", "build", "linux", "--debug"],
+        "android": ["flutter", "build", "apk", "--debug"],
+        "web": ["flutter", "build", "web"],
+    },
+    "darwin": {
+        "macos": ["flutter", "build", "macos", "--debug"],
+        "ios": ["flutter", "build", "ios", "--debug", "--no-codesign"],
+        "android": ["flutter", "build", "apk", "--debug"],
+        "web": ["flutter", "build", "web"],
+    },
+    "windows": {
+        "windows": ["flutter", "build", "windows", "--debug"],
+        "android": ["flutter", "build", "apk", "--debug"],
+        "web": ["flutter", "build", "web"],
+    },
+}
+
+HOST_REQUIREMENT_NOTES: dict[str, str] = {
+    "ios": "Requires macOS with Xcode to compile natively; scaffold verified locally.",
+    "macos": "Requires macOS with Xcode to compile natively; scaffold verified locally.",
+    "windows": "Requires Windows with Visual Studio C++ toolchain to compile natively; scaffold verified locally.",
+    "linux": "Requires Linux desktop toolchain to compile natively; scaffold verified locally.",
+    "android": "Requires Android SDK to compile natively.",
+}
+
+
+def detect_host_os() -> str:
+    sys_name = platform.system().lower()
+    if sys_name.startswith("darwin"):
+        return "darwin"
+    if sys_name.startswith("windows"):
+        return "windows"
+    return "linux"
+
+
+def has_scaffold(app_dir: Path, target_platform: str) -> tuple[bool, str]:
+    markers = PLATFORM_MARKERS.get(target_platform)
+    if not markers:
+        return (app_dir / target_platform).is_dir(), target_platform
+    for rel in markers:
+        if (app_dir / rel).exists():
+            return True, rel
+    return False, markers[0]
+
+
+def validate_platforms(
+    app_dir: Path,
+    platforms: list[str],
+    *,
+    host_os: str | None = None,
+    skip_compile: bool = False,
+    strict_all_platforms: bool = False,
+) -> dict[str, Any]:
+    host = host_os or detect_host_os()
+    host_cmds = HOST_BUILD_COMMANDS.get(host, {})
+    flutter_bin = shutil.which("flutter")
+
+    results: list[dict[str, Any]] = []
+    overall_pass = True
+
+    for plat in platforms:
+        scaffold_ok, marker = has_scaffold(app_dir, plat)
+        if not scaffold_ok:
+            overall_pass = False
+            results.append(
+                {
+                    "platform": plat,
+                    "status": "MISSING_SCAFFOLD",
+                    "scaffold_ok": False,
+                    "marker": marker,
+                    "command": None,
+                    "note": f"Missing required scaffold file `{marker}` under app/.",
+                }
+            )
+            continue
+
+        cmd = host_cmds.get(plat)
+        if cmd is None:
+            status = "FAIL" if strict_all_platforms else "HOST_UNSUPPORTED"
+            if strict_all_platforms:
+                overall_pass = False
+            results.append(
+                {
+                    "platform": plat,
+                    "status": status,
+                    "scaffold_ok": True,
+                    "marker": marker,
+                    "command": None,
+                    "note": HOST_REQUIREMENT_NOTES.get(
+                        plat, f"Platform '{plat}' cannot be compiled on host '{host}'."
+                    ),
+                }
+            )
+            continue
+
+        if skip_compile:
+            results.append(
+                {
+                    "platform": plat,
+                    "status": "SCAFFOLD_OK",
+                    "scaffold_ok": True,
+                    "marker": marker,
+                    "command": " ".join(cmd),
+                    "note": "Scaffold verified (--skip-compile enabled).",
+                }
+            )
+            continue
+
+        if not flutter_bin:
+            overall_pass = False
+            results.append(
+                {
+                    "platform": plat,
+                    "status": "FAIL",
+                    "scaffold_ok": True,
+                    "marker": marker,
+                    "command": " ".join(cmd),
+                    "note": "flutter binary not found in PATH.",
+                }
+            )
+            continue
+
+        proc = subprocess.run(
+            cmd,
+            cwd=str(app_dir),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        ok = proc.returncode == 0
+        if not ok:
+            overall_pass = False
+        tail = "\n".join((proc.stdout + "\n" + proc.stderr).strip().splitlines()[-20:])
+        results.append(
+            {
+                "platform": plat,
+                "status": "PASS" if ok else "FAIL",
+                "scaffold_ok": True,
+                "marker": marker,
+                "command": " ".join(cmd),
+                "exit_code": proc.returncode,
+                "note": "Build succeeded." if ok else tail,
+            }
+        )
+
+    return {
+        "host_os": host,
+        "app_dir": str(app_dir),
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "platforms": results,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Validate Erwin Flutter multi-platform builds.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    parser.add_argument("--target", help="Target checkout directory containing app/ (defaults to repo)")
+    parser.add_argument("--platforms", help="Comma-separated platforms override")
+    parser.add_argument("--host-os", choices=["linux", "darwin", "windows"], help="Override host OS (for testing)")
+    parser.add_argument("--skip-compile", action="store_true", help="Verify scaffolds only without compiling")
+    parser.add_argument(
+        "--strict-all-platforms",
+        action="store_true",
+        help="Fail if any target platform cannot be compiled on this host OS",
+    )
+    parser.add_argument("--output-json", help="Optional path to write JSON report")
+    args = parser.parse_args()
+
+    repo = resolve_repo(args.repo)
+    cfg = load_config(repo)
+    target_root = Path(args.target).resolve() if args.target else repo
+    app_dir = target_root / cfg.get("project_dir", "app")
+
+    if args.platforms:
+        platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
+    else:
+        platforms = [p.lower() for p in cfg.get("supported_platforms", ["android", "ios", "macos", "linux", "windows"])]
+
+    report = validate_platforms(
+        app_dir,
+        platforms,
+        host_os=args.host_os,
+        skip_compile=args.skip_compile,
+        strict_all_platforms=args.strict_all_platforms,
+    )
+    if args.output_json:
+        atomic_write_json(Path(args.output_json), report)
+
+    print(json.dumps(report, indent=2))
+    if report["verdict"] != "PASS":
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

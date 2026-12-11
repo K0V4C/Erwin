@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""Copilot CLI token usage, spend tracker, per-job/stage attribution,
+shared multi-developer ledger, and budget guardrails for Erwin.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import atomic_write_text, load_config, resolve_repo, utc_now, validate_job_id
+
+
+def parse_iso(ts: str | None) -> dt.datetime | None:
+    if not ts:
+        return None
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed
+    except ValueError:
+        return None
+
+
+def resolve_contributor(repo: Path, cfg: dict[str, Any], override: str | None = None) -> str:
+    if override:
+        return override.lstrip("@")
+    if cfg.get("contributor"):
+        return str(cfg["contributor"]).lstrip("@")
+    for env_key in ("ERWIN_CONTRIBUTOR", "GITHUB_USER", "USER"):
+        if os.environ.get(env_key):
+            val = os.environ[env_key].strip()
+            if val:
+                return val.lstrip("@")
+    res = subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    name = res.stdout.strip()
+    return (name or "unknown").replace(" ", "-").lower()
+
+
+def pricing_for_model(cfg: dict[str, Any], model: str) -> dict[str, float]:
+    pricing_models = cfg.get("pricing", {}).get("models", {})
+    if model in pricing_models:
+        return pricing_models[model]
+    for key, rates in pricing_models.items():
+        if key != "default" and key.lower() in model.lower():
+            return rates
+    return pricing_models.get(
+        "default",
+        {
+            "input_per_1m": 3.0,
+            "output_per_1m": 15.0,
+            "cache_read_per_1m": 0.5,
+            "cache_write_per_1m": 3.75,
+        },
+    )
+
+
+def compute_event_usd(cfg: dict[str, Any], row: dict[str, Any]) -> float:
+    rates = pricing_for_model(cfg, row.get("model") or "default")
+    inp = int(row.get("input_tokens") or 0)
+    out = int(row.get("output_tokens") or 0)
+    cache_read = int(row.get("cache_read_tokens") or 0)
+    cache_write = int(row.get("cache_write_tokens") or 0)
+    # Copilot CLI input_tokens includes cache_read + cache_write tokens.
+    uncached_input = max(0, inp - cache_read - cache_write)
+    usd = (
+        (uncached_input / 1_000_000.0) * float(rates.get("input_per_1m", 3.0))
+        + (cache_read / 1_000_000.0) * float(rates.get("cache_read_per_1m", 0.5))
+        + (cache_write / 1_000_000.0) * float(rates.get("cache_write_per_1m", 3.75))
+        + (out / 1_000_000.0) * float(rates.get("output_per_1m", 15.0))
+    )
+    return round(usd, 6)
+
+
+def resolve_db_path(cfg: dict[str, Any], db_override: str | None = None) -> Path:
+    raw = db_override or cfg.get("usage", {}).get("session_db_path", "~/.copilot/session-store.db")
+    return Path(raw).expanduser().resolve()
+
+
+def query_local_events(cfg: dict[str, Any], db_path: Path) -> list[dict[str, Any]]:
+    if not db_path.is_file():
+        return []
+    matches = [m.lower() for m in cfg.get("usage", {}).get("repo_match", ["K0V4C/Erwin", "Erwin"])]
+    uri = f"file:{db_path}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "sessions" not in tables or "assistant_usage_events" not in tables:
+            return []
+
+        rows = conn.execute(
+            """
+            SELECT
+                e.id,
+                e.session_id,
+                e.turn_index,
+                e.agent_id,
+                e.model,
+                e.reasoning_effort,
+                e.input_tokens,
+                e.output_tokens,
+                e.cache_read_tokens,
+                e.cache_write_tokens,
+                e.reasoning_tokens,
+                e.request_multiplier,
+                e.duration_ms,
+                e.created_at,
+                s.repository,
+                s.cwd,
+                s.summary AS session_summary
+            FROM assistant_usage_events e
+            JOIN sessions s ON s.id = e.session_id
+            ORDER BY e.created_at ASC, e.id ASC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    filtered: list[dict[str, Any]] = []
+    for r in rows:
+        repo_val = (r["repository"] or "").lower()
+        cwd_val = (r["cwd"] or "").lower()
+        if matches and not any(m in repo_val or m in cwd_val for m in matches):
+            continue
+        item = dict(r)
+        item["estimated_usd"] = compute_event_usd(cfg, item)
+        filtered.append(item)
+    return filtered
+
+
+def empty_bucket() -> dict[str, Any]:
+    return {
+        "api_calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 0,
+        "total_tokens": 0,
+        "premium_requests": 0.0,
+        "duration_ms": 0,
+        "estimated_usd": 0.0,
+    }
+
+
+def add_to_bucket(bucket: dict[str, Any], ev: dict[str, Any]) -> None:
+    inp = int(ev.get("input_tokens") or 0)
+    out = int(ev.get("output_tokens") or 0)
+    cr = int(ev.get("cache_read_tokens") or 0)
+    cw = int(ev.get("cache_write_tokens") or 0)
+    rt = int(ev.get("reasoning_tokens") or 0)
+    bucket["api_calls"] += int(ev.get("api_calls") or 1)
+    bucket["input_tokens"] += inp
+    bucket["output_tokens"] += out
+    bucket["cache_read_tokens"] += cr
+    bucket["cache_write_tokens"] += cw
+    bucket["reasoning_tokens"] += rt
+    bucket["total_tokens"] += inp + out
+    bucket["premium_requests"] = round(
+        bucket["premium_requests"] + float(ev.get("request_multiplier") or ev.get("premium_requests") or 0.0),
+        4,
+    )
+    bucket["duration_ms"] += int(ev.get("duration_ms") or 0)
+    bucket["estimated_usd"] = round(bucket["estimated_usd"] + float(ev.get("estimated_usd") or 0.0), 6)
+
+
+def finalize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
+    denom = bucket["input_tokens"]
+    bucket["cache_hit_ratio"] = round((bucket["cache_read_tokens"] / denom), 4) if denom > 0 else 0.0
+    bucket["estimated_usd"] = round(bucket["estimated_usd"], 4)
+    bucket["premium_requests"] = round(bucket["premium_requests"], 2)
+    return bucket
+
+
+def attribute_jobs(repo: Path, events: list[dict[str, Any]]) -> dict[str, Any]:
+    jobs_root = repo / "factory" / "jobs"
+    job_reports: dict[str, Any] = {}
+    if not jobs_root.is_dir():
+        return job_reports
+
+    parsed_events = [(parse_iso(ev.get("created_at")), ev) for ev in events]
+
+    for entry in sorted(jobs_root.iterdir()):
+        jf = entry / "job.json"
+        if not jf.is_file():
+            continue
+        job = json.loads(jf.read_text(encoding="utf-8"))
+        job_id = job["id"]
+        spans = job.get("stage_spans", [])
+        job_total = empty_bucket()
+        by_stage: dict[str, dict[str, Any]] = {}
+        by_round: dict[str, dict[str, Any]] = {}
+
+        if spans:
+            now_dt = dt.datetime.now(dt.timezone.utc)
+            for span in spans:
+                start = parse_iso(span.get("started_at"))
+                end = parse_iso(span.get("ended_at")) or now_dt
+                if not start:
+                    continue
+                stage = span.get("stage", "unknown")
+                round_key = f"round-{span.get('round', 1)}"
+                span_agent = span.get("agent_id")
+                for ev_dt, ev in parsed_events:
+                    if not ev_dt:
+                        continue
+                    if not (start <= ev_dt <= end):
+                        continue
+                    if span_agent and ev.get("agent_id") and ev.get("agent_id") != span_agent:
+                        continue
+                    add_to_bucket(job_total, ev)
+                    add_to_bucket(by_stage.setdefault(stage, empty_bucket()), ev)
+                    add_to_bucket(by_round.setdefault(round_key, empty_bucket()), ev)
+        else:
+            created = parse_iso(job.get("created_at"))
+            updated = parse_iso(job.get("updated_at")) or dt.datetime.now(dt.timezone.utc)
+            if created:
+                for ev_dt, ev in parsed_events:
+                    if ev_dt and created <= ev_dt <= updated:
+                        add_to_bucket(job_total, ev)
+                        add_to_bucket(by_stage.setdefault(job.get("stage", "unknown"), empty_bucket()), ev)
+
+        job_reports[job_id] = {
+            "job_id": job_id,
+            "title": job.get("title", ""),
+            "issue": job.get("issue"),
+            "stage": job.get("stage"),
+            "totals": finalize_bucket(job_total),
+            "by_stage": {k: finalize_bucket(v) for k, v in by_stage.items()},
+            "by_round": {k: finalize_bucket(v) for k, v in by_round.items()},
+        }
+    return job_reports
+
+
+def evaluate_budgets(
+    cfg: dict[str, Any],
+    total_usd: float,
+    today_usd: float,
+    job_reports: dict[str, Any],
+) -> list[dict[str, Any]]:
+    budgets = cfg.get("budgets", {})
+    warn_ratio = float(budgets.get("warn_ratio", 0.8))
+    alerts: list[dict[str, Any]] = []
+
+    def check_cap(scope: str, current: float, cap: float | None, label: str) -> None:
+        if not cap or cap <= 0:
+            return
+        ratio = current / cap
+        if ratio >= 1.0:
+            alerts.append(
+                {
+                    "level": "EXCEEDED",
+                    "scope": scope,
+                    "label": label,
+                    "current_usd": round(current, 4),
+                    "limit_usd": cap,
+                    "ratio": round(ratio, 3),
+                }
+            )
+        elif ratio >= warn_ratio:
+            alerts.append(
+                {
+                    "level": "WARN",
+                    "scope": scope,
+                    "label": label,
+                    "current_usd": round(current, 4),
+                    "limit_usd": cap,
+                    "ratio": round(ratio, 3),
+                }
+            )
+
+    check_cap("project", total_usd, budgets.get("project_usd"), "Project total spend")
+    check_cap("daily", today_usd, budgets.get("daily_usd"), "Today's spend")
+    per_job_cap = budgets.get("per_job_usd")
+    for jid, jrep in job_reports.items():
+        check_cap(f"job:{jid}", jrep["totals"]["estimated_usd"], per_job_cap, f"Job {jid}")
+    return alerts
+
+
+def aggregate_records(
+    records: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    repo: Path,
+    local_events_for_jobs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    totals = empty_bucket()
+    by_model: dict[str, dict[str, Any]] = {}
+    by_contributor: dict[str, dict[str, Any]] = {}
+    by_day: dict[str, dict[str, Any]] = {}
+    by_agent: dict[str, dict[str, Any]] = {}
+
+    for rec in records:
+        add_to_bucket(totals, rec)
+        model = rec.get("model") or "unknown"
+        add_to_bucket(by_model.setdefault(model, empty_bucket()), rec)
+        contrib = rec.get("contributor") or "local"
+        add_to_bucket(by_contributor.setdefault(contrib, empty_bucket()), rec)
+        day = str(rec.get("date") or (rec.get("created_at") or "")[:10] or "unknown")
+        add_to_bucket(by_day.setdefault(day, empty_bucket()), rec)
+        agent_key = rec.get("agent_id") or "orchestrator"
+        add_to_bucket(by_agent.setdefault(agent_key, empty_bucket()), rec)
+
+    finalize_bucket(totals)
+    models_out = {k: finalize_bucket(v) for k, v in sorted(by_model.items())}
+    contribs_out = {k: finalize_bucket(v) for k, v in sorted(by_contributor.items())}
+    days_out = [
+        {"date": d, **finalize_bucket(v)}
+        for d, v in sorted(by_day.items())
+        if d != "unknown"
+    ]
+    agents_out = {k: finalize_bucket(v) for k, v in sorted(by_agent.items())}
+    job_reports = attribute_jobs(repo, local_events_for_jobs)
+
+    today_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    today_usd = next((d["estimated_usd"] for d in days_out if d["date"] == today_str), 0.0)
+    alerts = evaluate_budgets(cfg, totals["estimated_usd"], today_usd, job_reports)
+
+    return {
+        "generated_at": utc_now(),
+        "totals": totals,
+        "by_model": models_out,
+        "by_contributor": contribs_out,
+        "by_day": days_out,
+        "by_agent": agents_out,
+        "by_job": job_reports,
+        "budgets": cfg.get("budgets", {}),
+        "alerts": alerts,
+    }
+
+
+def build_export_rows(events: list[dict[str, Any]], contributor: str) -> list[dict[str, Any]]:
+    """Aggregate raw local events into privacy-safe per-(session, date, model, effort) records.
+
+    No prompts, responses, file paths, or secrets are ever exported.
+    """
+    grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for ev in events:
+        sid = str(ev.get("session_id") or "unknown")
+        day = str(ev.get("created_at") or "")[:10] or "unknown"
+        model = str(ev.get("model") or "unknown")
+        effort = str(ev.get("reasoning_effort") or "default")
+        key = (sid, day, model, effort)
+        if key not in grouped:
+            grouped[key] = {
+                "contributor": contributor,
+                "session_id": sid,
+                "date": day,
+                "model": model,
+                "reasoning_effort": effort,
+                **empty_bucket(),
+            }
+        add_to_bucket(grouped[key], ev)
+    return [finalize_bucket(v) for _, v in sorted(grouped.items())]
+
+
+def load_ledger_records(repo: Path, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    metrics_dir = repo / cfg.get("usage", {}).get("metrics_dir", "factory/metrics")
+    records: list[dict[str, Any]] = []
+    if not metrics_dir.is_dir():
+        return records
+    for path in sorted(metrics_dir.glob("usage-*.jsonl")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return records
+
+
+def format_markdown_summary(title: str, totals: dict[str, Any], breakdown: dict[str, dict[str, Any]], breakdown_label: str) -> str:
+    lines = [
+        f"### {title}",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| Estimated Spend (USD) | ${totals['estimated_usd']:.4f} |",
+        f"| Total Tokens | {totals['total_tokens']:,} (in: {totals['input_tokens']:,}, out: {totals['output_tokens']:,}) |",
+        f"| Cache Read / Hit Rate | {totals['cache_read_tokens']:,} ({totals['cache_hit_ratio'] * 100:.1f}%) |",
+        f"| Premium Requests | {totals['premium_requests']:.2f} |",
+        f"| API Calls | {totals['api_calls']} |",
+    ]
+    if breakdown:
+        lines.extend(["", f"| {breakdown_label} | Calls | Tokens | Est. USD |", "| --- | ---: | ---: | ---: |"])
+        for name, b in breakdown.items():
+            lines.append(
+                f"| `{name}` | {b['api_calls']} | {b['total_tokens']:,} | ${b['estimated_usd']:.4f} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def cmd_summary(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(cfg, args.db)
+    contributor = resolve_contributor(repo, cfg, args.handle)
+    events = query_local_events(cfg, db_path)
+    for ev in events:
+        ev["contributor"] = contributor
+    report = aggregate_records(events, cfg, repo, events)
+    if args.format == "markdown":
+        print(format_markdown_summary("Erwin Token & Spend Summary", report["totals"], report["by_model"], "Model"))
+    else:
+        print(json.dumps(report, indent=2))
+
+
+def cmd_by_job(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    job_id = validate_job_id(args.job_id)
+    db_path = resolve_db_path(cfg, args.db)
+    events = query_local_events(cfg, db_path)
+    jobs = attribute_jobs(repo, events)
+    rep = jobs.get(job_id)
+    if not rep:
+        raise SystemExit(f"Job '{job_id}' not found under factory/jobs/.")
+    if args.format == "markdown":
+        print(
+            format_markdown_summary(
+                f"Token & Spend Summary (`{job_id}`)",
+                rep["totals"],
+                rep["by_stage"],
+                "Stage",
+            )
+        )
+    else:
+        print(json.dumps(rep, indent=2))
+
+
+def cmd_export(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(cfg, args.db)
+    contributor = resolve_contributor(repo, cfg, args.handle)
+    events = query_local_events(cfg, db_path)
+    rows = build_export_rows(events, contributor)
+    metrics_dir = repo / cfg.get("usage", {}).get("metrics_dir", "factory/metrics")
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    safe_handle = "".join(c for c in contributor if c.isalnum() or c in "-_").lower() or "dev"
+    out_path = metrics_dir / f"usage-{safe_handle}.jsonl"
+    content = "\n".join(json.dumps(r, sort_keys=True) for r in rows) + ("\n" if rows else "")
+    atomic_write_text(out_path, content)
+    print(
+        json.dumps(
+            {
+                "contributor": contributor,
+                "file": str(out_path),
+                "records_written": len(rows),
+                "total_usd": round(sum(r["estimated_usd"] for r in rows), 4),
+            },
+            indent=2,
+        )
+    )
+
+
+def cmd_combined(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    db_path = resolve_db_path(cfg, args.db)
+    contributor = resolve_contributor(repo, cfg, args.handle)
+    local_events = query_local_events(cfg, db_path)
+    local_rows = build_export_rows(local_events, contributor)
+    local_sessions = {r["session_id"] for r in local_rows}
+
+    ledger_rows = load_ledger_records(repo, cfg)
+    # Deduplicate: prefer live local data for any session present locally.
+    merged_rows = [r for r in ledger_rows if r.get("session_id") not in local_sessions] + local_rows
+    report = aggregate_records(merged_rows, cfg, repo, local_events)
+    report["sources"] = {
+        "local_db": str(db_path),
+        "local_db_exists": db_path.is_file(),
+        "local_sessions": len(local_sessions),
+        "ledger_records_merged": len(ledger_rows),
+    }
+    if args.format == "markdown":
+        print(
+            format_markdown_summary(
+                "Erwin Project Token & Spend Summary (All Contributors)",
+                report["totals"],
+                report["by_contributor"],
+                "Contributor",
+            )
+        )
+    else:
+        print(json.dumps(report, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Erwin Copilot CLI token & spend tracker.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    parser.add_argument("--db", help="Override path to Copilot CLI session-store.db")
+    parser.add_argument("--handle", help="Override contributor GitHub handle")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_sum = sub.add_parser("summary", help="Summarize local Copilot usage for Erwin")
+    p_sum.add_argument("--format", choices=["json", "markdown"], default="json")
+
+    p_job = sub.add_parser("by-job", help="Attribute usage and spend to a specific factory job")
+    p_job.add_argument("job_id")
+    p_job.add_argument("--format", choices=["json", "markdown"], default="json")
+
+    sub.add_parser("export", help="Export aggregate-only usage ledger to factory/metrics/")
+
+    p_comb = sub.add_parser("combined", help="Merge committed multi-dev ledgers with live local DB")
+    p_comb.add_argument("--format", choices=["json", "markdown"], default="json")
+
+    args = parser.parse_args()
+    repo = resolve_repo(args.repo)
+    cfg = load_config(repo)
+
+    handlers = {
+        "summary": cmd_summary,
+        "by-job": cmd_by_job,
+        "export": cmd_export,
+        "combined": cmd_combined,
+    }
+    handlers[args.command](repo, cfg, args)
+
+
+if __name__ == "__main__":
+    main()

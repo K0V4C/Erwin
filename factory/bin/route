@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Deterministic risk + surface router for Erwin software factory reviews.
+
+Always includes the mandatory 3-agent review panel from factory/config.json
+(gemini, opus, sol) and optionally adds specialized surface reviewers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import load_config, resolve_repo
+
+VERDICT_RE = re.compile(r"^VERDICT:\s*(\S+)", re.IGNORECASE | re.MULTILINE)
+RISK_RE = re.compile(r"^RISK:\s*(\S+)", re.IGNORECASE | re.MULTILINE)
+SURFACES_RE = re.compile(r"^SURFACES:\s*(.*)$", re.IGNORECASE | re.MULTILINE)
+
+
+def parse_surfaces(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    for token in re.split(r"[,\s]+", raw.strip()):
+        cleaned = token.strip().lower()
+        if cleaned and cleaned != "none" and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+def parse_intake_file(path: Path) -> tuple[str, str, list[str]]:
+    text = path.read_text(encoding="utf-8")
+    verdict_match = VERDICT_RE.search(text)
+    verdict = verdict_match.group(1).strip().upper() if verdict_match else "ACCEPT"
+    risk_match = RISK_RE.search(text)
+    if verdict == "ACCEPT" and not risk_match:
+        raise SystemExit(f"Could not find 'RISK: <low|medium|high>' in {path}")
+    risk = risk_match.group(1).strip().lower() if risk_match else "low"
+    surfaces_match = SURFACES_RE.search(text)
+    surfaces = parse_surfaces(surfaces_match.group(1) if surfaces_match else "")
+    return verdict, risk, surfaces
+
+
+def compute_route(cfg: dict[str, Any], risk: str, surfaces: list[str], verdict: str = "ACCEPT") -> dict[str, Any]:
+    verdict_norm = verdict.upper()
+    if verdict_norm in {"REJECT", "INVALID"}:
+        return {
+            "verdict": verdict_norm,
+            "next_action": "close_invalid_issue",
+            "next_stage": "rejected",
+            "risk": risk,
+            "surfaces": surfaces,
+            "pipeline": [],
+            "reviewers": {},
+        }
+    if verdict_norm == "NEEDS-INFO":
+        return {
+            "verdict": verdict_norm,
+            "next_action": "request_info",
+            "next_stage": "needs-info",
+            "risk": risk,
+            "surfaces": surfaces,
+            "pipeline": [],
+            "reviewers": {},
+        }
+
+    routing = cfg.get("routing", {})
+    if risk not in routing:
+        raise SystemExit(f"Unsupported risk '{risk}'. Expected one of: {', '.join(routing)}")
+
+    reviewers: dict[str, Any] = {}
+    for slot, spec in cfg.get("review_panel", {}).items():
+        reviewers[slot] = {
+            "agent": spec.get("agent", "reviewer-code"),
+            "model": spec.get("model", "gemini-4-neon"),
+            "reasoning_effort": spec.get("reasoning_effort", "high"),
+            "focus": spec.get("focus", ""),
+            "required": True,
+        }
+
+    for role, model in routing[risk].items():
+        reviewers[role] = model
+
+    surface_map = cfg.get("surface_reviewers", {})
+    for surface in surfaces:
+        if surface not in surface_map:
+            raise SystemExit(
+                f"Unsupported surface '{surface}'. Expected one of: {', '.join(surface_map)}"
+            )
+        for role, model in surface_map[surface].items():
+            reviewers[role] = model
+
+    steps = cfg.get("steps", {})
+    pipeline = [
+        {"stage": "spec", **steps.get("spec-writer", {})},
+        {"stage": "build", **steps.get("builder", {})},
+        {"stage": "validate", "mode": "script", "script": "factory/bin/gate"},
+        {"stage": "review", "mode": "parallel-unanimous", "reviewers": reviewers},
+        {"stage": "approve", **steps.get("approver", {})},
+    ]
+
+    return {
+        "verdict": "ACCEPT",
+        "next_action": "run_pipeline",
+        "next_stage": "spec",
+        "risk": risk,
+        "surfaces": surfaces,
+        "pipeline": pipeline,
+        "reviewers": reviewers,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Deterministic route step for Erwin software factory.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    parser.add_argument("--risk", help="Risk level (low, medium, high)")
+    parser.add_argument("--surfaces", default="", help="Comma-separated surfaces (ui,security)")
+    parser.add_argument("--verdict", default="ACCEPT", help="Intake verdict (ACCEPT, NEEDS-INFO, REJECT, INVALID)")
+    parser.add_argument("--intake-file", help="Path to intake.md to parse VERDICT/RISK/SURFACES from")
+    args = parser.parse_args()
+
+    repo = resolve_repo(args.repo)
+    cfg = load_config(repo)
+
+    if args.intake_file:
+        verdict, risk, surfaces = parse_intake_file(Path(args.intake_file))
+    elif args.risk:
+        verdict = args.verdict
+        risk = args.risk.strip().lower()
+        surfaces = parse_surfaces(args.surfaces)
+    else:
+        raise SystemExit("Provide either --intake-file or --risk.")
+
+    result = compute_route(cfg, risk, surfaces, verdict=verdict)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

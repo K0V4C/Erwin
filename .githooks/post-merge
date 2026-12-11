@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+if [[ -x "${REPO_ROOT}/factory/bin/prompt-guard" ]]; then
+  echo "[post-merge] Running prompt-injection validation on pulled changes..."
+  "${REPO_ROOT}/factory/bin/prompt-guard" --git-pull
+fi

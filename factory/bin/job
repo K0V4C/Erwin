@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""Deterministic state machine and job manager for Erwin software factory.
+
+This script is the sole writer of factory/jobs/<job-id>/job.json and manages
+stage transitions, 3-agent review unanimity, stage-span cost tracking, and
+on-demand / periodic resumable checkpoints.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import (
+    atomic_write_json,
+    atomic_write_text,
+    load_config,
+    resolve_repo,
+    resolve_step_config,
+    utc_now,
+    validate_job_id,
+)
+
+TRANSITIONS: dict[str, set[str]] = {
+    "intake": {"route", "spec", "needs-info", "rejected"},
+    "needs-info": {"intake", "rejected"},
+    "route": {"spec", "needs-human", "rejected"},
+    "spec": {"build", "needs-human", "rejected"},
+    "build": {"validate", "gate", "needs-human", "rejected"},
+    "validate": {"build", "review", "needs-human"},
+    "gate": {"build", "review", "needs-human"},
+    "review": {"build", "approve", "needs-human"},
+    "approve": {"merging", "needs-human", "rejected"},
+    "merging": {"merged", "needs-human"},
+    "needs-human": {"intake", "route", "build", "approve", "merging", "merged", "rejected"},
+    "merged": set(),
+    "rejected": set(),
+}
+
+STAGE_TO_STEP: dict[str, str] = {
+    "intake": "intake",
+    "route": "route",
+    "spec": "spec-writer",
+    "build": "builder",
+    "approve": "approver",
+}
+
+
+def job_dir(repo: Path, job_id: str) -> Path:
+    return repo / "factory" / "jobs" / validate_job_id(job_id)
+
+
+def job_file(repo: Path, job_id: str) -> Path:
+    return job_dir(repo, job_id) / "job.json"
+
+
+def load_job(repo: Path, job_id: str) -> dict[str, Any]:
+    path = job_file(repo, job_id)
+    if not path.exists():
+        raise SystemExit(f"Job '{job_id}' not found at {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_job(repo: Path, job_id: str, data: dict[str, Any]) -> None:
+    data["updated_at"] = utc_now()
+    atomic_write_json(job_file(repo, job_id), data)
+
+
+def default_review_panel(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    panel = cfg.get("review_panel", {})
+    out: dict[str, dict[str, Any]] = {}
+    for slot, spec in panel.items():
+        out[slot] = {
+            "agent": spec.get("agent", "reviewer-code"),
+            "model": spec.get("model", "gemini-4-neon"),
+            "reasoning_effort": spec.get("reasoning_effort", "high"),
+            "focus": spec.get("focus", ""),
+            "required": True,
+        }
+    return out
+
+
+def close_open_span(data: dict[str, Any], now: str) -> None:
+    spans = data.setdefault("stage_spans", [])
+    if spans and spans[-1].get("ended_at") is None:
+        spans[-1]["ended_at"] = now
+
+
+def open_span(data: dict[str, Any], cfg: dict[str, Any], stage: str, now: str) -> None:
+    step_name = STAGE_TO_STEP.get(stage)
+    model = None
+    effort = None
+    agent = None
+    if step_name and step_name in cfg.get("steps", {}):
+        sc = cfg["steps"][step_name]
+        model = sc.get("model")
+        effort = sc.get("reasoning_effort")
+        agent = sc.get("agent")
+    data.setdefault("stage_spans", []).append(
+        {
+            "stage": stage,
+            "round": data["round"],
+            "agent": agent,
+            "model": model,
+            "reasoning_effort": effort,
+            "started_at": now,
+            "ended_at": None,
+        }
+    )
+
+
+def cmd_init(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    job_id = validate_job_id(args.job_id)
+    path = job_file(repo, job_id)
+    if path.exists():
+        raise SystemExit(f"Job '{job_id}' already exists at {path}")
+
+    wt_root = (repo / cfg.get("worktree_root", "../Erwin-worktrees")).resolve()
+    now = utc_now()
+    initial_stage = args.stage or "intake"
+    if initial_stage not in TRANSITIONS:
+        raise SystemExit(f"Unknown initial stage '{initial_stage}'.")
+
+    panel = default_review_panel(cfg)
+    data: dict[str, Any] = {
+        "id": job_id,
+        "title": args.title,
+        "issue": args.issue,
+        "stage": initial_stage,
+        "round": 1,
+        "branch": f"{cfg.get('branch_prefix', 'factory/')}{job_id}",
+        "worktree": str(wt_root / job_id),
+        "risk": None,
+        "surfaces": [],
+        "reviewers": panel,
+        "reviews": {},
+        "builds": {},
+        "pr_url": None,
+        "pr_number": None,
+        "last_checkpoint_at": None,
+        "created_at": now,
+        "updated_at": now,
+        "stage_spans": [],
+        "history": [{"at": now, "stage": initial_stage, "round": 1, "note": "initialized"}],
+    }
+    open_span(data, cfg, initial_stage, now)
+    save_job(repo, job_id, data)
+    print(json.dumps(data, indent=2))
+
+
+def cmd_transition(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    job_id = validate_job_id(args.job_id)
+    data = load_job(repo, job_id)
+    current = data["stage"]
+    target = args.stage
+
+    if target not in TRANSITIONS:
+        raise SystemExit(f"Unknown stage '{target}'.")
+    if target not in TRANSITIONS[current]:
+        allowed = ", ".join(sorted(TRANSITIONS[current])) or "none (terminal)"
+        raise SystemExit(
+            f"Illegal transition for '{job_id}': '{current}' -> '{target}'. Allowed: {allowed}"
+        )
+
+    max_rounds = int(cfg.get("max_rounds", 3))
+    if args.round is not None:
+        if args.round < 1 or args.round > max_rounds:
+            raise SystemExit(f"Round {args.round} out of bounds (1..{max_rounds}).")
+        data["round"] = args.round
+    elif current in {"validate", "gate", "review"} and target == "build":
+        next_round = int(data["round"]) + 1
+        if next_round > max_rounds:
+            raise SystemExit(
+                f"Job '{job_id}' exceeded max_rounds ({max_rounds}); transition to 'needs-human'."
+            )
+        data["round"] = next_round
+
+    now = utc_now()
+    close_open_span(data, now)
+    data["stage"] = target
+    if target not in {"merged", "rejected"}:
+        open_span(data, cfg, target, now)
+    data["history"].append(
+        {"at": now, "stage": target, "round": data["round"], "note": args.note or ""}
+    )
+    save_job(repo, job_id, data)
+    print(json.dumps({"id": job_id, "stage": target, "round": data["round"]}))
+
+
+def cmd_step_config(_repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    if args.step == "all":
+        print(
+            json.dumps(
+                {
+                    "steps": cfg.get("steps", {}),
+                    "review_panel": cfg.get("review_panel", {}),
+                },
+                indent=2,
+            )
+        )
+        return
+    print(json.dumps(resolve_step_config(cfg, args.step), indent=2))
+
+
+def cmd_set_routing(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    job_id = validate_job_id(args.job_id)
+    data = load_job(repo, job_id)
+
+    route_bin = repo / "factory" / "bin" / "route"
+    cmd = [sys.executable, str(route_bin), "--repo", str(repo)]
+    if args.intake_file:
+        cmd.extend(["--intake-file", args.intake_file])
+    else:
+        cmd.extend(["--risk", args.risk, "--surfaces", args.surfaces or ""])
+
+    res = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    if res.returncode != 0:
+        sys.stderr.write(res.stderr or res.stdout)
+        raise SystemExit(res.returncode)
+
+    routed = json.loads(res.stdout)
+    data["risk"] = routed["risk"]
+    data["surfaces"] = routed["surfaces"]
+
+    # Always retain the mandatory 3-agent review panel and merge any extra routed reviewers.
+    merged_reviewers = default_review_panel(cfg)
+    for role, entry in routed.get("reviewers", {}).items():
+        if isinstance(entry, dict):
+            merged_reviewers[role] = entry
+        else:
+            merged_reviewers[role] = {
+                "agent": f"reviewer-{role}",
+                "model": entry,
+                "required": True,
+            }
+    data["reviewers"] = merged_reviewers
+    save_job(repo, job_id, data)
+    print(json.dumps({"risk": data["risk"], "surfaces": data["surfaces"], "reviewers": merged_reviewers}, indent=2))
+
+
+def cmd_record_review(repo: Path, _cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    job_id = validate_job_id(args.job_id)
+    data = load_job(repo, job_id)
+    verdict = args.verdict.upper()
+    if verdict not in {"PASS", "CHANGES"}:
+        raise SystemExit("Verdict must be PASS or CHANGES.")
+
+    round_num = args.round or data["round"]
+    round_key = f"round-{round_num}"
+    round_reviews = data.setdefault("reviews", {}).setdefault(round_key, {})
+    round_reviews[args.reviewer] = verdict
+    save_job(repo, job_id, data)
+
+    expected = set(data.get("reviewers", {}).keys())
+    complete = expected.issubset(round_reviews.keys()) if expected else True
+    all_pass = complete and all(round_reviews.get(k) == "PASS" for k in expected) if expected else all(
+        v == "PASS" for v in round_reviews.values()
+    )
+    print(
+        json.dumps(
+            {
+                "id": job_id,
+                "round": round_key,
+                "expected_reviewers": sorted(expected),
+                "reviews": round_reviews,
+                "complete": complete,
+                "all_pass": all_pass,
+            },
+            indent=2,
+        )
+    )
+
+
+def cmd_record_span(repo: Path, _cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    job_id = validate_job_id(args.job_id)
+    data = load_job(repo, job_id)
+    span = {
+        "stage": args.stage,
+        "round": args.round or data["round"],
+        "agent": args.agent,
+        "agent_id": args.agent_id,
+        "model": args.model,
+        "reasoning_effort": args.reasoning_effort,
+        "started_at": args.started_at or utc_now(),
+        "ended_at": args.ended_at or utc_now(),
+    }
+    data.setdefault("stage_spans", []).append(span)
+    save_job(repo, job_id, data)
+    print(json.dumps(span, indent=2))
+
+
+def cmd_checkpoint(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    now = utc_now()
+    job_summary = ""
+    target_job_id = args.job_id
+    if target_job_id:
+        data = load_job(repo, target_job_id)
+        data["last_checkpoint_at"] = now
+        save_job(repo, target_job_id, data)
+        job_summary = (
+            f"- **Active Job:** `{data['id']}` — {data.get('title', '')}\n"
+            f"- **Issue:** #{data['issue']}\n" if data.get("issue") else f"- **Active Job:** `{data['id']}` — {data.get('title', '')}\n"
+        )
+        if data.get("issue"):
+            job_summary = (
+                f"- **Active Job:** `{data['id']}` — {data.get('title', '')}\n"
+                f"- **Issue:** #{data['issue']}\n"
+            )
+        job_summary += (
+            f"- **Stage / Round:** `{data['stage']}` (round {data['round']})\n"
+            f"- **Branch / Worktree:** `{data['branch']}` (`{data['worktree']}`)\n"
+        )
+
+    branch_res = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    status_res = subprocess.run(
+        ["git", "-C", str(repo), "status", "--short"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    lines = [
+        f"# Erwin Factory Checkpoint ({now})",
+        "",
+        "## State",
+        f"- **Saved At (UTC):** `{now}`",
+        f"- **Trigger:** `{args.trigger}`",
+        f"- **Main Repo Branch:** `{branch_res.stdout.strip() or 'unknown'}`",
+    ]
+    if job_summary:
+        lines.append(job_summary.rstrip())
+    lines.extend(
+        [
+            "",
+            "## Progress Summary",
+            args.summary.strip(),
+            "",
+            "## Next Step To Resume",
+            args.next_step.strip(),
+        ]
+    )
+    if args.notes:
+        lines.extend(["", "## Additional Notes", args.notes.strip()])
+    if status_res.stdout.strip():
+        lines.extend(["", "## Working Tree Snapshot", "```text", status_res.stdout.strip(), "```"])
+    content = "\n".join(lines) + "\n"
+
+    latest_path = repo / cfg.get("checkpoint", {}).get("latest_file", "factory/jobs/LATEST_CHECKPOINT.md")
+    atomic_write_text(latest_path, content)
+    job_cp_path: str | None = None
+    if target_job_id:
+        cp_file = job_dir(repo, target_job_id) / "checkpoint.md"
+        atomic_write_text(cp_file, content)
+        job_cp_path = str(cp_file)
+
+    print(
+        json.dumps(
+            {
+                "saved_at": now,
+                "job_id": target_job_id,
+                "trigger": args.trigger,
+                "latest_checkpoint": str(latest_path),
+                "job_checkpoint": job_cp_path,
+            },
+            indent=2,
+        )
+    )
+
+
+def cmd_restore(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    if args.job_id:
+        cp_path = job_dir(repo, args.job_id) / "checkpoint.md"
+        job_data = load_job(repo, args.job_id)
+    else:
+        cp_path = repo / cfg.get("checkpoint", {}).get("latest_file", "factory/jobs/LATEST_CHECKPOINT.md")
+        job_data = None
+
+    checkpoint_text = cp_path.read_text(encoding="utf-8") if cp_path.is_file() else None
+    jobs_root = repo / "factory" / "jobs"
+    active_jobs = []
+    if jobs_root.is_dir():
+        for entry in sorted(jobs_root.iterdir()):
+            jf = entry / "job.json"
+            if jf.is_file():
+                d = json.loads(jf.read_text(encoding="utf-8"))
+                if d.get("stage") not in {"merged", "rejected"}:
+                    active_jobs.append(
+                        {
+                            "id": d["id"],
+                            "stage": d["stage"],
+                            "round": d["round"],
+                            "issue": d.get("issue"),
+                            "title": d.get("title"),
+                            "last_checkpoint_at": d.get("last_checkpoint_at"),
+                        }
+                    )
+
+    print(
+        json.dumps(
+            {
+                "checkpoint_file": str(cp_path),
+                "has_checkpoint": checkpoint_text is not None,
+                "checkpoint": checkpoint_text,
+                "job": job_data,
+                "active_jobs": active_jobs,
+            },
+            indent=2,
+        )
+    )
+
+
+def cmd_status(repo: Path, _cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    print(json.dumps(load_job(repo, args.job_id), indent=2))
+
+
+def cmd_list(repo: Path, _cfg: dict[str, Any], _args: argparse.Namespace) -> None:
+    jobs_root = repo / "factory" / "jobs"
+    summary = []
+    if jobs_root.exists():
+        for entry in sorted(jobs_root.iterdir()):
+            jf = entry / "job.json"
+            if jf.is_file():
+                d = json.loads(jf.read_text(encoding="utf-8"))
+                summary.append(
+                    {
+                        "id": d["id"],
+                        "issue": d.get("issue"),
+                        "stage": d["stage"],
+                        "round": d["round"],
+                        "risk": d.get("risk"),
+                        "title": d.get("title"),
+                        "pr_url": d.get("pr_url"),
+                        "last_checkpoint_at": d.get("last_checkpoint_at"),
+                    }
+                )
+    print(json.dumps(summary, indent=2))
+
+
+def cmd_sync(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    data = load_job(repo, args.job_id)
+    wt = Path(data["worktree"])
+    if not wt.exists():
+        raise SystemExit(f"Worktree does not exist: {wt}")
+    base = cfg.get("base_branch", "main")
+    subprocess.run(["git", "-C", str(wt), "fetch", "origin", base], check=False)
+    res = subprocess.run(
+        ["git", "-C", str(wt), "merge", "--no-edit", base],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        sys.stderr.write(res.stderr or res.stdout)
+        raise SystemExit(res.returncode)
+    print(json.dumps({"id": data["id"], "synced_with": base}))
+
+
+def cmd_pr(repo: Path, _cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    github_bin = repo / "factory" / "bin" / "github"
+    cmd = [sys.executable, str(github_bin), "--repo", str(repo), "create-pr", args.job_id]
+    if args.draft:
+        cmd.append("--draft")
+    res = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    if res.returncode != 0:
+        sys.stderr.write(res.stderr or res.stdout)
+        raise SystemExit(res.returncode)
+    print(res.stdout.strip())
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Erwin factory job state machine.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Create a new job.json")
+    p_init.add_argument("job_id")
+    p_init.add_argument("--title", required=True)
+    p_init.add_argument("--issue", type=int)
+    p_init.add_argument("--stage", default="intake")
+
+    p_tr = sub.add_parser("transition", help="Transition job to next legal stage")
+    p_tr.add_argument("job_id")
+    p_tr.add_argument("stage")
+    p_tr.add_argument("--round", type=int)
+    p_tr.add_argument("--note", default="")
+
+    p_sc = sub.add_parser("step-config", help="Print configured model & reasoning_effort for a step")
+    p_sc.add_argument("step", help="Step name, panel slot, or 'all'")
+
+    p_rt = sub.add_parser("set-routing", help="Compute and persist reviewer routing")
+    p_rt.add_argument("job_id")
+    p_rt.add_argument("--risk")
+    p_rt.add_argument("--surfaces", default="")
+    p_rt.add_argument("--intake-file")
+
+    p_rv = sub.add_parser("record-review", help="Record a reviewer verdict")
+    p_rv.add_argument("job_id")
+    p_rv.add_argument("reviewer")
+    p_rv.add_argument("verdict")
+    p_rv.add_argument("--round", type=int)
+
+    p_sp = sub.add_parser("record-span", help="Record an explicit agent execution span for cost attribution")
+    p_sp.add_argument("job_id")
+    p_sp.add_argument("--stage", required=True)
+    p_sp.add_argument("--agent", required=True)
+    p_sp.add_argument("--model", required=True)
+    p_sp.add_argument("--reasoning-effort", default="default")
+    p_sp.add_argument("--agent-id")
+    p_sp.add_argument("--round", type=int)
+    p_sp.add_argument("--started-at")
+    p_sp.add_argument("--ended-at")
+
+    p_cp = sub.add_parser("checkpoint", help="Save a resumable checkpoint snapshot")
+    p_cp.add_argument("job_id", nargs="?")
+    p_cp.add_argument("--summary", required=True)
+    p_cp.add_argument("--next-step", required=True)
+    p_cp.add_argument("--notes", default="")
+    p_cp.add_argument("--trigger", choices=["manual", "periodic", "stage"], default="manual")
+
+    p_rs = sub.add_parser("restore", help="Read latest saved checkpoint and active jobs")
+    p_rs.add_argument("job_id", nargs="?")
+
+    p_st = sub.add_parser("status", help="Show job.json")
+    p_st.add_argument("job_id")
+
+    sub.add_parser("list", help="List all local jobs")
+
+    p_sync = sub.add_parser("sync", help="Merge latest base branch into job worktree")
+    p_sync.add_argument("job_id")
+
+    p_pr = sub.add_parser("pr", help="Push branch and open GitHub PR")
+    p_pr.add_argument("job_id")
+    p_pr.add_argument("--draft", action="store_true")
+
+    args = parser.parse_args()
+    repo = resolve_repo(args.repo)
+    cfg = load_config(repo)
+
+    handlers = {
+        "init": cmd_init,
+        "transition": cmd_transition,
+        "step-config": cmd_step_config,
+        "set-routing": cmd_set_routing,
+        "record-review": cmd_record_review,
+        "record-span": cmd_record_span,
+        "checkpoint": cmd_checkpoint,
+        "restore": cmd_restore,
+        "status": cmd_status,
+        "list": cmd_list,
+        "sync": cmd_sync,
+        "pr": cmd_pr,
+    }
+    handlers[args.command](repo, cfg, args)
+
+
+if __name__ == "__main__":
+    main()

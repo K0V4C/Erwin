@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Erwin Software Factory Dashboard</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface-2: #1f2630;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --pass: #3fb950;
+      --warn: #d29922;
+      --fail: #f85149;
+      --purple: #bc8cff;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      padding: 20px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 12px;
+    }
+    h1 { font-size: 1.35rem; display: flex; align-items: center; gap: 10px; }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.pass { color: var(--pass); border-color: rgba(63,185,80,.4); background: rgba(63,185,80,.1); }
+    .pill.warn { color: var(--warn); border-color: rgba(210,153,34,.4); background: rgba(210,153,34,.1); }
+    .pill.fail { color: var(--fail); border-color: rgba(248,81,73,.4); background: rgba(248,81,73,.1); }
+    .pill.info { color: var(--accent); border-color: rgba(88,166,255,.4); background: rgba(88,166,255,.1); }
+    button {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      cursor: pointer;
+      font-size: 0.85rem;
+    }
+    button:hover { border-color: var(--accent); }
+    .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+    .alert {
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      border: 1px solid var(--border);
+    }
+    .alert.WARN { background: rgba(210,153,34,.12); border-color: var(--warn); color: #f0c66c; }
+    .alert.EXCEEDED { background: rgba(248,81,73,.15); border-color: var(--fail); color: #ff9492; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .kpi-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-value { font-size: 1.45rem; font-weight: 700; margin-top: 4px; }
+    .kpi-sub { font-size: 0.76rem; color: var(--muted); margin-top: 2px; }
+    h2 { font-size: 1rem; margin: 18px 0 10px; color: var(--text); }
+    .board {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      align-items: start;
+      margin-bottom: 24px;
+    }
+    .col {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      min-height: 120px;
+    }
+    .col-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.82rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .col.needs-human { border-color: rgba(248,81,73,.55); }
+    .card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 8px;
+      cursor: pointer;
+      transition: border-color 0.15s;
+    }
+    .card:hover { border-color: var(--accent); }
+    .card-title { font-size: 0.9rem; font-weight: 600; margin-bottom: 6px; }
+    .card-meta { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+    .analytics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 14px;
+      margin-bottom: 24px;
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    pre {
+      background: #090d13;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow: auto;
+      font-size: 0.8rem;
+      max-height: 55vh;
+      white-space: pre-wrap;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      max-width: 960px;
+      width: 100%;
+      max-height: 88vh;
+      display: flex;
+      flex-direction: column;
+      padding: 16px;
+      gap: 10px;
+    }
+    .modal-head { display: flex; justify-content: space-between; align-items: center; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tab.active { border-color: var(--accent); color: var(--accent); }
+    .empty { color: var(--muted); font-size: 0.82rem; font-style: italic; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .chart-svg { width: 100%; height: 150px; display: block; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Erwin Software Factory <span id="repo-pill" class="pill info">K0V4C/Erwin</span></h1>
+      <div id="sub-status" style="font-size:0.8rem;color:var(--muted);margin-top:3px;">Loading live telemetry...</div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <span id="owners-pill" class="pill">Escalation: @K0V4C @TeodorDjelic</span>
+      <button id="refresh-btn">Refresh Now</button>
+    </div>
+  </header>
+
+  <div id="alerts" class="alerts"></div>
+  <section id="kpis" class="kpis"></section>
+
+  <h2>Pipeline Board (One-by-One Queue)</h2>
+  <section id="board" class="board"></section>
+
+  <h2>Token Usage, Multi-Developer Ledger &amp; Spend Analytics</h2>
+  <section class="analytics">
+    <div class="panel">
+      <h3 style="font-size:0.92rem;margin-bottom:8px;">Spend by Model</h3>
+      <div id="model-table"></div>
+    </div>
+    <div class="panel">
+      <h3 style="font-size:0.92rem;margin-bottom:8px;">Spend by Contributor (Shared Ledger + Live DB)</h3>
+      <div id="contrib-table"></div>
+    </div>
+    <div class="panel">
+      <h3 style="font-size:0.92rem;margin-bottom:8px;">Daily Spend Trend (USD)</h3>
+      <div id="burn-chart"></div>
+    </div>
+    <div class="panel">
+      <h3 style="font-size:0.92rem;margin-bottom:8px;">Configured Pipeline Steps &amp; 3-Agent Panel</h3>
+      <div id="steps-table"></div>
+    </div>
+  </section>
+
+  <section class="panel" style="margin-bottom:24px;">
+    <h3 style="font-size:0.92rem;margin-bottom:8px;">Latest Resumable Checkpoint</h3>
+    <pre id="checkpoint-box">No checkpoint saved yet. Run `./factory/bin/job checkpoint` or `/factory save`.</pre>
+  </section>
+
+  <div id="modal-backdrop" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <strong id="modal-title">Job Details</strong>
+        <button id="modal-close">Close</button>
+      </div>
+      <div id="modal-cost" style="font-size:0.82rem;color:var(--muted);"></div>
+      <div id="modal-tabs" class="tabs"></div>
+      <pre id="modal-body">Select an artifact above.</pre>
+    </div>
+  </div>
+
+  <script>
+    const STAGES = ["intake", "route", "spec", "build", "validate", "review", "approve", "needs-human", "merged"];
+    let lastState = null;
+    let lastUsage = null;
+
+    const fmtNum = (n) => Number(n || 0).toLocaleString();
+    const fmtUsd = (n) => "$" + Number(n || 0).toFixed(4);
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+    function statusClass(val) {
+      const v = String(val || "").toUpperCase();
+      if (["PASS", "SCAFFOLD_OK", "OK", "MERGED", "APPROVE"].includes(v)) return "pass";
+      if (["HOST_UNSUPPORTED", "WARN", "PENDING"].includes(v)) return "warn";
+      if (["FAIL", "CHANGES", "EXCEEDED", "MISSING_SCAFFOLD", "ESCALATE"].includes(v)) return "fail";
+      return "info";
+    }
+
+    function renderAlerts(usage) {
+      const el = document.getElementById("alerts");
+      const alerts = usage?.alerts || [];
+      if (!alerts.length) { el.innerHTML = ""; return; }
+      el.innerHTML = alerts.map(a =>
+        `<div class="alert ${esc(a.level)}"><strong>${esc(a.level)}:</strong> ${esc(a.label)} is at ${fmtUsd(a.current_usd)} / ${fmtUsd(a.limit_usd)} (${Math.round((a.ratio || 0) * 100)}%)</div>`
+      ).join("");
+    }
+
+    function renderKpis(state, usage) {
+      const t = usage?.totals || {};
+      const jobs = state?.jobs || [];
+      const active = jobs.filter(j => !["merged", "rejected"].includes(j.stage)).length;
+      const contribs = Object.keys(usage?.by_contributor || {}).length;
+      const budgets = usage?.budgets || {};
+      document.getElementById("kpis").innerHTML = `
+        <div class="kpi">
+          <div class="kpi-label">Project Est. Spend</div>
+          <div class="kpi-value">${fmtUsd(t.estimated_usd)}</div>
+          <div class="kpi-sub">Budget cap: ${budgets.project_usd ? fmtUsd(budgets.project_usd) : "none"}</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Total Tokens</div>
+          <div class="kpi-value">${fmtNum(t.total_tokens)}</div>
+          <div class="kpi-sub">In ${fmtNum(t.input_tokens)} · Out ${fmtNum(t.output_tokens)}</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Cache Hit Rate</div>
+          <div class="kpi-value">${((t.cache_hit_ratio || 0) * 100).toFixed(1)}%</div>
+          <div class="kpi-sub">${fmtNum(t.cache_read_tokens)} cached tokens</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Premium Requests</div>
+          <div class="kpi-value">${Number(t.premium_requests || 0).toFixed(2)}</div>
+          <div class="kpi-sub">${fmtNum(t.api_calls)} API calls</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Jobs</div>
+          <div class="kpi-value">${active} active</div>
+          <div class="kpi-sub">${jobs.length} total · ${contribs} contributor(s)</div>
+        </div>
+      `;
+    }
+
+    function renderBoard(state, usage) {
+      const jobs = state?.jobs || [];
+      const repo = state?.repo || "K0V4C/Erwin";
+      const byStage = {};
+      for (const s of STAGES) byStage[s] = [];
+      for (const j of jobs) {
+        const s = j.stage === "gate" ? "validate" : (byStage[j.stage] ? j.stage : "intake");
+        byStage[s].push(j);
+      }
+      document.getElementById("board").innerHTML = STAGES.map(stage => {
+        const items = byStage[stage];
+        const cards = items.length ? items.map(job => {
+          const roundKey = `round-${job.round || 1}`;
+          const verdicts = (job.reviews && job.reviews[roundKey]) || {};
+          const reviewerKeys = Object.keys(job.reviewers || {});
+          const rChips = reviewerKeys.map(k => {
+            const v = verdicts[k] || "PENDING";
+            return `<span class="pill ${statusClass(v)}">${esc(k)}: ${esc(v)}</span>`;
+          }).join("");
+
+          const builds = (job.builds && job.builds[roundKey]) || {};
+          const bChips = Object.keys(builds).map(p =>
+            `<span class="pill ${statusClass(builds[p])}">${esc(p)}: ${esc(builds[p])}</span>`
+          ).join("");
+
+          const jobCost = usage?.by_job?.[job.id]?.totals?.estimated_usd;
+          const issueHtml = job.issue
+            ? `<a href="https://github.com/${esc(repo)}/issues/${job.issue}" target="_blank" onclick="event.stopPropagation()">#${job.issue}</a>`
+            : "";
+          const prHtml = job.pr_url
+            ? `<a href="${esc(job.pr_url)}" target="_blank" onclick="event.stopPropagation()">PR</a>`
+            : "";
+
+          return `
+            <div class="card" onclick="openJobModal('${esc(job.id)}')">
+              <div class="card-title">${issueHtml} ${esc(job.title || job.id)}</div>
+              <div class="card-meta">
+                <span class="pill">r${job.round || 1}</span>
+                ${job.risk ? `<span class="pill info">${esc(job.risk)}</span>` : ""}
+                ${jobCost != null ? `<span class="pill">${fmtUsd(jobCost)}</span>` : ""}
+                ${prHtml}
+              </div>
+              ${rChips ? `<div class="chips">${rChips}</div>` : ""}
+              ${bChips ? `<div class="chips">${bChips}</div>` : ""}
+            </div>
+          `;
+        }).join("") : `<div class="empty">Empty</div>`;
+        return `
+          <div class="col ${stage === "needs-human" ? "needs-human" : ""}">
+            <div class="col-header"><span>${esc(stage)}</span><span>${items.length}</span></div>
+            ${cards}
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderTable(containerId, obj, colLabel) {
+      const entries = Object.entries(obj || {});
+      const el = document.getElementById(containerId);
+      if (!entries.length) { el.innerHTML = `<div class="empty">No usage events recorded yet.</div>`; return; }
+      el.innerHTML = `
+        <table>
+          <thead><tr><th>${esc(colLabel)}</th><th class="num">Calls</th><th class="num">Tokens</th><th class="num">Cache%</th><th class="num">Est. USD</th></tr></thead>
+          <tbody>
+            ${entries.map(([k, v]) => `
+              <tr>
+                <td><code>${esc(k)}</code></td>
+                <td class="num">${fmtNum(v.api_calls)}</td>
+                <td class="num">${fmtNum(v.total_tokens)}</td>
+                <td class="num">${((v.cache_hit_ratio || 0) * 100).toFixed(0)}%</td>
+                <td class="num">${fmtUsd(v.estimated_usd)}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      `;
+    }
+
+    function renderBurnChart(days) {
+      const el = document.getElementById("burn-chart");
+      if (!days || !days.length) { el.innerHTML = `<div class="empty">No daily usage history yet.</div>`; return; }
+      const recent = days.slice(-14);
+      const maxVal = Math.max(...recent.map(d => d.estimated_usd), 0.0001);
+      const w = 420, h = 140, pad = 22;
+      const bw = Math.max(12, Math.floor((w - pad * 2) / recent.length) - 6);
+      const bars = recent.map((d, i) => {
+        const bh = Math.max(3, Math.round(((d.estimated_usd || 0) / maxVal) * (h - 40)));
+        const x = pad + i * (bw + 6);
+        const y = h - 22 - bh;
+        return `
+          <rect x="${x}" y="${y}" width="${bw}" height="${bh}" rx="3" fill="#58a6ff">
+            <title>${esc(d.date)}: ${fmtUsd(d.estimated_usd)} (${fmtNum(d.total_tokens)} tokens)</title>
+          </rect>
+          <text x="${x + bw / 2}" y="${h - 6}" text-anchor="middle" fill="#8b949e" font-size="9">${esc(d.date.slice(5))}</text>
+        `;
+      }).join("");
+      el.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${w} ${h}">${bars}</svg>`;
+    }
+
+    function renderSteps(state) {
+      const steps = state?.steps || {};
+      const panel = state?.review_panel || {};
+      const rows = [
+        ...Object.entries(steps).map(([k, v]) => [k, v.mode === "script" ? v.script : (v.model || "-"), v.reasoning_effort || "-"]),
+        ...Object.entries(panel).map(([k, v]) => [`review:${k}`, v.model || "-", v.reasoning_effort || "-"]),
+      ];
+      document.getElementById("steps-table").innerHTML = `
+        <table>
+          <thead><tr><th>Step</th><th>Model / Script</th><th>Effort</th></tr></thead>
+          <tbody>
+            ${rows.map(([s, m, e]) => `<tr><td><code>${esc(s)}</code></td><td><code>${esc(m)}</code></td><td>${esc(e)}</td></tr>`).join("")}
+          </tbody>
+        </table>
+      `;
+    }
+
+    async function openJobModal(jobId) {
+      const job = (lastState?.jobs || []).find(j => j.id === jobId);
+      if (!job) return;
+      document.getElementById("modal-title").textContent = `${job.id} — ${job.title || ""}`;
+      const jobUsage = lastUsage?.by_job?.[jobId];
+      if (jobUsage) {
+        const stages = Object.entries(jobUsage.by_stage || {})
+          .map(([s, v]) => `${s}: ${fmtUsd(v.estimated_usd)} (${fmtNum(v.total_tokens)} tok)`)
+          .join(" · ");
+        document.getElementById("modal-cost").textContent =
+          `Attributed Cost: ${fmtUsd(jobUsage.totals.estimated_usd)} (${fmtNum(jobUsage.totals.total_tokens)} tokens)` + (stages ? ` — ${stages}` : "");
+      } else {
+        document.getElementById("modal-cost").textContent = "";
+      }
+
+      const tabsEl = document.getElementById("modal-tabs");
+      const bodyEl = document.getElementById("modal-body");
+      const files = job.artifacts || [];
+      if (!files.length) {
+        tabsEl.innerHTML = "";
+        bodyEl.textContent = JSON.stringify(job, null, 2);
+      } else {
+        tabsEl.innerHTML = files.map((f, idx) =>
+          `<button class="tab ${idx === 0 ? "active" : ""}" data-file="${esc(f)}">${esc(f)}</button>`
+        ).join("");
+        const loadArtifact = async (file, btn) => {
+          tabsEl.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+          if (btn) btn.classList.add("active");
+          bodyEl.textContent = "Loading...";
+          const res = await fetch(`/api/artifact?job=${encodeURIComponent(jobId)}&file=${encodeURIComponent(file)}`);
+          const data = await res.json();
+          bodyEl.textContent = data.content ?? data.error ?? "";
+        };
+        tabsEl.querySelectorAll(".tab").forEach(btn => {
+          btn.addEventListener("click", () => loadArtifact(btn.dataset.file, btn));
+        });
+        await loadArtifact(files[0], tabsEl.querySelector(".tab"));
+      }
+      document.getElementById("modal-backdrop").classList.add("open");
+    }
+
+    document.getElementById("modal-close").addEventListener("click", () => {
+      document.getElementById("modal-backdrop").classList.remove("open");
+    });
+
+    async function refresh() {
+      try {
+        const [stRes, usRes] = await Promise.all([fetch("/api/state"), fetch("/api/usage")]);
+        lastState = await stRes.json();
+        lastUsage = await usRes.json();
+        document.getElementById("repo-pill").textContent = lastState.repo || "K0V4C/Erwin";
+        const owners = (lastState.escalation?.owners || []).join(" ");
+        document.getElementById("owners-pill").textContent = `Escalation: ${owners || "unconfigured"}`;
+        document.getElementById("sub-status").textContent =
+          `Updated ${new Date().toLocaleTimeString()} · Platforms: ${(lastState.supported_platforms || []).join(", ")} · Checkpoint interval: ${lastState.checkpoint?.interval_minutes || 30}m`;
+        renderAlerts(lastUsage);
+        renderKpis(lastState, lastUsage);
+        renderBoard(lastState, lastUsage);
+        renderTable("model-table", lastUsage.by_model, "Model");
+        renderTable("contrib-table", lastUsage.by_contributor, "Contributor");
+        renderBurnChart(lastUsage.by_day);
+        renderSteps(lastState);
+        document.getElementById("checkpoint-box").textContent =
+          lastState.checkpoint?.content || "No checkpoint saved yet. Run `./factory/bin/job checkpoint` or `/factory save`.";
+      } catch (err) {
+        document.getElementById("sub-status").textContent = "Refresh error: " + err.message;
+      }
+    }
+
+    document.getElementById("refresh-btn").addEventListener("click", refresh);
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>

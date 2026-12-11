@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Triggered on git pull --rebase (rebase rewrite)
+REWRITE_TYPE="${1:-}"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+if [[ "${REWRITE_TYPE}" == "rebase" && -x "${REPO_ROOT}/factory/bin/prompt-guard" ]]; then
+  echo "[post-rewrite] Running prompt-injection validation after rebase/pull..."
+  "${REPO_ROOT}/factory/bin/prompt-guard" --git-pull
+fi

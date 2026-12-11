@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Local web dashboard server for Erwin software factory.
+
+Serves factory/dashboard.html plus live JSON endpoints for Kanban job/agent
+progress, multi-platform builds, artifacts, checkpoints, and combined
+Copilot CLI token/spend analytics.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import load_config, resolve_repo, utc_now, validate_job_id
+
+
+def collect_artifacts(job_dir: Path) -> list[str]:
+    files: list[str] = []
+    if not job_dir.is_dir():
+        return files
+    for p in sorted(job_dir.rglob("*")):
+        if p.is_file() and p.name != "job.json":
+            files.append(str(p.relative_to(job_dir)))
+    return files
+
+
+def build_state_payload(repo: Path, cfg: dict[str, Any]) -> dict[str, Any]:
+    jobs_root = repo / "factory" / "jobs"
+    jobs: list[dict[str, Any]] = []
+    if jobs_root.is_dir():
+        for entry in sorted(jobs_root.iterdir()):
+            jf = entry / "job.json"
+            if jf.is_file():
+                try:
+                    data = json.loads(jf.read_text(encoding="utf-8"))
+                    data["artifacts"] = collect_artifacts(entry)
+                    jobs.append(data)
+                except json.JSONDecodeError:
+                    continue
+
+    wt_list: list[dict[str, Any]] = []
+    wt_script = repo / "factory" / "bin" / "worktree"
+    if wt_script.is_file():
+        res = subprocess.run(
+            [sys.executable, str(wt_script), "--repo", str(repo), "list"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                wt_list = json.loads(res.stdout)
+            except json.JSONDecodeError:
+                wt_list = []
+
+    latest_cp_path = repo / cfg.get("checkpoint", {}).get("latest_file", "factory/jobs/LATEST_CHECKPOINT.md")
+    latest_cp = latest_cp_path.read_text(encoding="utf-8") if latest_cp_path.is_file() else None
+
+    return {
+        "generated_at": utc_now(),
+        "repo": cfg.get("repo", "K0V4C/Erwin"),
+        "base_branch": cfg.get("base_branch", "main"),
+        "supported_platforms": cfg.get("supported_platforms", []),
+        "escalation": cfg.get("escalation", {}),
+        "steps": cfg.get("steps", {}),
+        "review_panel": cfg.get("review_panel", {}),
+        "checkpoint": {
+            "interval_minutes": cfg.get("checkpoint", {}).get("interval_minutes", 30),
+            "path": str(latest_cp_path),
+            "content": latest_cp,
+        },
+        "jobs": jobs,
+        "worktrees": wt_list,
+    }
+
+
+def build_usage_payload(repo: Path, db_override: str | None = None) -> dict[str, Any]:
+    usage_script = repo / "factory" / "bin" / "usage"
+    cmd = [sys.executable, str(usage_script), "--repo", str(repo)]
+    if db_override:
+        cmd.extend(["--db", db_override])
+    cmd.append("combined")
+    res = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        return json.loads(res.stdout)
+    return {"error": res.stderr or res.stdout or "Failed to load usage data"}
+
+
+def read_safe_artifact(repo: Path, job_id: str, rel_path: str) -> str:
+    clean_id = validate_job_id(job_id)
+    job_root = (repo / "factory" / "jobs" / clean_id).resolve()
+    target = (job_root / rel_path).resolve()
+    if job_root not in target.parents or not target.is_file():
+        raise FileNotFoundError(f"Artifact not found: {rel_path}")
+    return target.read_text(encoding="utf-8", errors="replace")
+
+
+def make_handler(repo: Path, db_override: str | None) -> type[BaseHTTPRequestHandler]:
+    class DashboardHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
+            raw = json.dumps(payload, indent=2).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def send_text(self, text: str, content_type: str = "text/plain; charset=utf-8", status: int = HTTPStatus.OK) -> None:
+            raw = text.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
+                html_path = repo / "factory" / "dashboard.html"
+                if not html_path.is_file():
+                    self.send_text("Missing factory/dashboard.html", status=HTTPStatus.NOT_FOUND)
+                    return
+                self.send_text(html_path.read_text(encoding="utf-8"), "text/html; charset=utf-8")
+                return
+
+            if parsed.path == "/api/state":
+                cfg = load_config(repo)
+                self.send_json(build_state_payload(repo, cfg))
+                return
+
+            if parsed.path == "/api/usage":
+                self.send_json(build_usage_payload(repo, db_override))
+                return
+
+            if parsed.path == "/api/artifact":
+                qs = urllib.parse.parse_qs(parsed.query)
+                job_id = (qs.get("job") or [""])[0]
+                rel_file = (qs.get("file") or [""])[0]
+                if not job_id or not rel_file:
+                    self.send_json({"error": "Provide ?job=<id>&file=<path>"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    content = read_safe_artifact(repo, job_id, rel_file)
+                    self.send_json({"job": job_id, "file": rel_file, "content": content})
+                except (FileNotFoundError, SystemExit) as exc:
+                    self.send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                return
+
+            self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+
+    return DashboardHandler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Serve Erwin Software Factory live dashboard.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    parser.add_argument("--host", help="Bind host (defaults to config dashboard.host)")
+    parser.add_argument("--port", type=int, help="Bind port (defaults to config dashboard.port)")
+    parser.add_argument("--db", help="Override path to Copilot CLI session-store.db")
+    parser.add_argument("--snapshot", action="store_true", help="Print combined state+usage JSON and exit")
+    args = parser.parse_args()
+
+    repo = resolve_repo(args.repo)
+    cfg = load_config(repo)
+
+    if args.snapshot:
+        print(
+            json.dumps(
+                {
+                    "state": build_state_payload(repo, cfg),
+                    "usage": build_usage_payload(repo, args.db),
+                },
+                indent=2,
+            )
+        )
+        return
+
+    dash_cfg = cfg.get("dashboard", {})
+    host = args.host or dash_cfg.get("host", "127.0.0.1")
+    port = args.port or int(dash_cfg.get("port", 8787))
+
+    server = ThreadingHTTPServer((host, port), make_handler(repo, args.db))
+    print(f"Erwin Software Factory Dashboard running at http://{host}:{port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

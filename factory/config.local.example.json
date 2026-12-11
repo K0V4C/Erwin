@@ -1,0 +1,11 @@
+{
+  "_comment": "Copy to factory/config.local.json (gitignored) for personal/machine-local overrides. Only include keys you want to override from factory/config.json.",
+  "contributor": "YOUR_GITHUB_HANDLE",
+  "worktree_root": "../Erwin-worktrees",
+  "usage": {
+    "session_db_path": "~/.copilot/session-store.db"
+  },
+  "dashboard": {
+    "port": 8787
+  }
+}

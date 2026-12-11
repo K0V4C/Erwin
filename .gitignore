@@ -1,0 +1,12 @@
+# Factory runtime state and personal overrides (local to each developer machine)
+/factory/jobs/
+/factory/config.local.json
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# OS / editor noise
+.DS_Store
+*.swp
+*.swo

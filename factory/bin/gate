@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Deterministic validation gate for Erwin software factory jobs.
+
+Runs protected-path checks, main checkout's factory/checks.sh (format, analyze,
+tests), and multi-platform Flutter build validation (android, ios, macos,
+linux, windows) inside a job's isolated worktree.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import atomic_write_json, atomic_write_text, load_config, resolve_repo
+
+
+def changed_files(worktree: Path, base_ref: str) -> list[str]:
+    files: set[str] = set()
+    for diff_args in (
+        ["diff", "--name-only", f"{base_ref}...HEAD"],
+        ["diff", "--name-only"],
+        ["diff", "--name-only", "--cached"],
+    ):
+        res = subprocess.run(
+            ["git", "-C", str(worktree), *diff_args],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                if line.strip():
+                    files.add(line.strip())
+    return sorted(files)
+
+
+def find_protected_violations(files: list[str], protected_paths: list[str]) -> list[str]:
+    violations: list[str] = []
+    for path in files:
+        for rule in protected_paths:
+            if rule.endswith("/") and path.startswith(rule):
+                violations.append(path)
+                break
+            if path == rule:
+                violations.append(path)
+                break
+    return violations
+
+
+def format_platform_table(builds_report: dict[str, Any] | None) -> list[str]:
+    if not builds_report:
+        return []
+    lines = [
+        "",
+        f"## Multi-Platform Build Validation (host: `{builds_report.get('host_os', 'unknown')}`)",
+        "| Platform | Status | Note |",
+        "| --- | --- | --- |",
+    ]
+    for item in builds_report.get("platforms", []):
+        note = str(item.get("note", "")).splitlines()[0] if item.get("note") else ""
+        lines.append(f"| `{item['platform']}` | `{item['status']}` | {note} |")
+    return lines
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run deterministic validation gate for a job.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    parser.add_argument("job_id")
+    parser.add_argument("--round", type=int, help="Review round number (defaults to job.json)")
+    parser.add_argument("--base", help="Base ref for protected-path diff check")
+    parser.add_argument("--skip-builds", action="store_true", help="Skip native flutter build validation")
+    parser.add_argument("--skip-compile", action="store_true", help="Check platform scaffolds only without compiling")
+    args = parser.parse_args()
+
+    repo = resolve_repo(args.repo)
+    cfg = load_config(repo)
+    job_dir = repo / "factory" / "jobs" / args.job_id
+    job_path = job_dir / "job.json"
+    if not job_path.exists():
+        raise SystemExit(f"Job '{args.job_id}' not found at {job_path}")
+
+    job_data = json.loads(job_path.read_text(encoding="utf-8"))
+    worktree = Path(job_data["worktree"])
+    if not worktree.exists():
+        raise SystemExit(f"Worktree does not exist: {worktree}")
+
+    round_num = args.round or int(job_data.get("round", 1))
+    base_ref = args.base or cfg.get("base_branch", "main")
+    round_dir = job_dir / f"round-{round_num}"
+    round_dir.mkdir(parents=True, exist_ok=True)
+    report_path = round_dir / "checks.md"
+
+    diff_res = subprocess.run(
+        ["git", "-C", str(worktree), "diff", f"{base_ref}...HEAD"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    atomic_write_text(round_dir / "diff.patch", diff_res.stdout)
+
+    touched = changed_files(worktree, base_ref)
+    violations = find_protected_violations(touched, cfg.get("protected_paths", []))
+    if violations:
+        report = [
+            "VERDICT: FAIL",
+            "",
+            "## Summary",
+            "- Gate blocked: branch modified protected factory paths.",
+            *[f"- Protected file touched: `{v}`" for v in violations],
+            "",
+        ]
+        atomic_write_text(report_path, "\n".join(report))
+        print(json.dumps({"job_id": args.job_id, "round": round_num, "verdict": "FAIL", "violations": violations}))
+        raise SystemExit(1)
+
+    checks_script = repo / "factory" / "checks.sh"
+    res = subprocess.run(
+        [str(checks_script), str(worktree)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    checks_ok = res.returncode == 0
+    output = (res.stdout + "\n" + res.stderr).strip()
+
+    builds_report: dict[str, Any] | None = None
+    builds_ok = True
+    validate_builds_script = repo / "factory" / "bin" / "validate-builds"
+    if not args.skip_builds and validate_builds_script.is_file() and (worktree / cfg.get("project_dir", "app")).is_dir():
+        b_cmd = [
+            sys.executable,
+            str(validate_builds_script),
+            "--repo",
+            str(repo),
+            "--target",
+            str(worktree),
+            "--output-json",
+            str(round_dir / "builds.json"),
+        ]
+        if args.skip_compile:
+            b_cmd.append("--skip-compile")
+        b_res = subprocess.run(b_cmd, text=True, capture_output=True, check=False)
+        builds_ok = b_res.returncode == 0
+        builds_json_path = round_dir / "builds.json"
+        if builds_json_path.is_file():
+            builds_report = json.loads(builds_json_path.read_text(encoding="utf-8"))
+            job_data.setdefault("builds", {})[f"round-{round_num}"] = {
+                p["platform"]: p["status"] for p in builds_report.get("platforms", [])
+            }
+            atomic_write_json(job_path, job_data)
+
+    overall_ok = checks_ok and builds_ok
+    verdict = "PASS" if overall_ok else "FAIL"
+
+    report = [
+        f"VERDICT: {verdict}",
+        "",
+        "## Summary",
+        f"- Ran main's `factory/checks.sh` against `{worktree}` (exit code `{res.returncode}`).",
+        f"- Multi-platform build validation: `{'PASS' if builds_ok else 'FAIL'}`"
+        + (" (skipped)." if args.skip_builds else "."),
+        f"- Changed files checked against protected paths: `{len(touched)}`.",
+        *format_platform_table(builds_report),
+        "",
+        "## Checks Output",
+        "```text",
+        output,
+        "```",
+        "",
+    ]
+    atomic_write_text(report_path, "\n".join(report))
+    print(
+        json.dumps(
+            {
+                "job_id": args.job_id,
+                "round": round_num,
+                "verdict": verdict,
+                "checks_ok": checks_ok,
+                "builds_ok": builds_ok,
+                "report": str(report_path),
+            }
+        )
+    )
+    if not overall_ok:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

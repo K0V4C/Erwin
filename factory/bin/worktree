@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Deterministic git worktree manager for Erwin software factory jobs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import load_config, resolve_repo, validate_job_id
+
+
+def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def worktree_path_for(repo: Path, cfg: dict, job_id: str) -> Path:
+    root = (repo / cfg.get("worktree_root", "../Erwin-worktrees")).resolve()
+    return root / job_id
+
+
+def branch_for(cfg: dict, job_id: str) -> str:
+    return f"{cfg.get('branch_prefix', 'factory/')}{job_id}"
+
+
+def branch_exists(repo: Path, branch: str) -> bool:
+    res = run_git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
+    return res.returncode == 0
+
+
+def cmd_create(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
+    job_id = validate_job_id(args.job_id)
+    wt_path = worktree_path_for(repo, cfg, job_id)
+    branch = branch_for(cfg, job_id)
+    base_ref = args.base or cfg.get("base_branch", "main")
+
+    if wt_path.exists():
+        print(json.dumps({"job_id": job_id, "branch": branch, "path": str(wt_path), "reused": True}))
+        return
+
+    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    if branch_exists(repo, branch):
+        cmd = ["worktree", "add", str(wt_path), branch]
+    else:
+        cmd = ["worktree", "add", "-b", branch, str(wt_path), base_ref]
+
+    res = run_git(repo, *cmd, check=False)
+    if res.returncode != 0:
+        sys.stderr.write(res.stderr or res.stdout)
+        raise SystemExit(res.returncode)
+
+    print(json.dumps({"job_id": job_id, "branch": branch, "path": str(wt_path), "reused": False}))
+
+
+def cmd_path(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
+    job_id = validate_job_id(args.job_id)
+    print(worktree_path_for(repo, cfg, job_id))
+
+
+def cmd_list(repo: Path, cfg: dict, _args: argparse.Namespace) -> None:
+    root = (repo / cfg.get("worktree_root", "../Erwin-worktrees")).resolve()
+    res = run_git(repo, "worktree", "list", "--porcelain")
+    items: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        if not line.strip():
+            if current:
+                items.append(current)
+                current = {}
+            continue
+        key, _, val = line.partition(" ")
+        current[key] = val
+    if current:
+        items.append(current)
+
+    factory_items = []
+    for item in items:
+        p = Path(item.get("worktree", "")).resolve()
+        if p.parent == root:
+            factory_items.append(
+                {
+                    "job_id": p.name,
+                    "path": str(p),
+                    "branch": item.get("branch", "").removeprefix("refs/heads/"),
+                    "head": item.get("HEAD", ""),
+                }
+            )
+    print(json.dumps(factory_items, indent=2))
+
+
+def cmd_remove(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
+    job_id = validate_job_id(args.job_id)
+    wt_path = worktree_path_for(repo, cfg, job_id)
+    branch = branch_for(cfg, job_id)
+
+    if wt_path.exists():
+        cmd = ["worktree", "remove"]
+        if args.force:
+            cmd.append("--force")
+        cmd.append(str(wt_path))
+        res = run_git(repo, *cmd, check=False)
+        if res.returncode != 0:
+            sys.stderr.write(res.stderr or res.stdout)
+            raise SystemExit(res.returncode)
+
+    run_git(repo, "worktree", "prune", check=False)
+
+    if args.delete_branch and branch_exists(repo, branch):
+        flag = "-D" if args.force else "-d"
+        res = run_git(repo, "branch", flag, branch, check=False)
+        if res.returncode != 0:
+            sys.stderr.write(res.stderr or res.stdout)
+            raise SystemExit(res.returncode)
+
+    print(json.dumps({"job_id": job_id, "removed": True, "deleted_branch": args.delete_branch}))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Manage Erwin factory git worktrees.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_create = sub.add_parser("create", help="Create a worktree for a job")
+    p_create.add_argument("job_id")
+    p_create.add_argument("--base", help="Base git ref (defaults to config base_branch)")
+
+    p_path = sub.add_parser("path", help="Print worktree path for a job")
+    p_path.add_argument("job_id")
+
+    sub.add_parser("list", help="List active factory worktrees")
+
+    p_rm = sub.add_parser("remove", help="Remove a job worktree")
+    p_rm.add_argument("job_id")
+    p_rm.add_argument("--delete-branch", action="store_true")
+    p_rm.add_argument("--force", action="store_true")
+
+    args = parser.parse_args()
+    repo = resolve_repo(args.repo)
+    cfg = load_config(repo)
+
+    handlers = {
+        "create": cmd_create,
+        "path": cmd_path,
+        "list": cmd_list,
+        "remove": cmd_remove,
+    }
+    handlers[args.command](repo, cfg, args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,156 @@
+# Open Factory Spec (v0.1) — Erwin Software Factory Blueprint
+# Spec: https://github.com/warpdotdev/open-factory-spec (MIT)
+# Runtime overrides live in factory/config.json (shared) and gitignored factory/config.local.json (personal).
+
+schemaVersion: "0.1"
+name: erwin-software-factory
+description: >-
+  Issue-driven, single-queue Flutter software factory for K0V4C/Erwin targeting
+  Android, iOS, macOS, Linux, and Windows with prompt-injection guards,
+  scripted routing, 3-model parallel review, and automated or human-gated merges.
+
+repositories:
+  - owner: K0V4C
+    name: Erwin
+
+workerDefaults:
+  harness:
+    type: copilot-cli
+    model: gemini-4-neon
+    reasoningLevel: medium
+
+blueprint:
+  worker: foreman
+  start:
+    to: prompt_guard
+  stages:
+    prompt_guard:
+      worker: foreman
+      inputs: Pulled git commit diff (ORIG_HEAD..HEAD) or target issue payload.
+      outputs: Prompt-injection audit report (factory/jobs/last-prompt-guard.json) with PASS, WARN, or BLOCK.
+      prompt:
+        file: stages/prompt-guard.md
+      to:
+        - stage: intake
+          when: Prompt-injection validation returned PASS or WARN with no active exploit.
+        - stage: end
+          when: Prompt-injection validation returned BLOCK; halt and alert owners.
+
+    intake:
+      worker: intake
+      inputs: Open untriaged GitHub issue from K0V4C/Erwin or local request.md.
+      outputs: factory/jobs/<job-id>/intake.md with VERDICT (ACCEPT | NEEDS-INFO | INVALID), RISK, and SURFACES.
+      prompt:
+        file: stages/intake.md
+      to: route
+
+    route:
+      worker: foreman
+      inputs: factory/jobs/<job-id>/intake.md
+      outputs: Deterministic dispatch plan from ./factory/bin/route (close_invalid_issue | request_info | run_pipeline).
+      prompt:
+        file: stages/route.md
+      to:
+        - stage: spec
+          when: Route returned next_action=run_pipeline (VERDICT=ACCEPT) and worktree was created.
+        - stage: end
+          when: Route returned close_invalid_issue (issue closed with comment) or request_info (awaiting human reply).
+
+    spec:
+      worker: spec-writer
+      inputs: request.md, intake.md, AGENTS.md, .agents/*, and existing app/ code in worktree.
+      outputs: factory/jobs/<job-id>/spec.md with Summary, Requirements, Non-Goals, Assumptions, Acceptance Criteria, and Test Plan.
+      prompt:
+        file: stages/spec.md
+      to: build
+
+    build:
+      worker: builder
+      inputs: spec.md and (on rework rounds) round-N/checks.md, round-N/builds.json, and 3-panel review-*.md comments.
+      outputs: Commit on factory/<job-id> branch, draft/updated GitHub PR, and factory/jobs/<job-id>/build.md.
+      prompt:
+        file: stages/build.md
+      to: validate
+
+    validate:
+      worker: foreman
+      inputs: Worktree branch factory/<job-id>
+      outputs: round-N/checks.md, round-N/builds.json (5 platforms), and round-N/diff.patch via ./factory/bin/gate.
+      prompt:
+        file: stages/validate.md
+      to:
+        - stage: review
+          when: Deterministic gate and supported platform builds passed.
+        - stage: build
+          when: Gate or build failed and round < max_rounds.
+        - stage: approve
+          when: Gate or build failed and round >= max_rounds (escalate to human owners).
+
+    review:
+      worker: reviewer-code
+      inputs: spec.md, build.md, round-N/diff.patch, round-N/checks.md, round-N/builds.json.
+      outputs: >-
+        Three fresh parallel review artifacts (review-gemini.md, review-opus.md, review-sol.md)
+        plus optional surface reviews (ux, ui, security) and PR comments on CHANGES.
+      prompt:
+        file: stages/review.md
+      to:
+        - stage: approve
+          when: All 3 mandatory panel reviewers (and any routed surface reviewers) returned PASS.
+        - stage: build
+          when: Any reviewer returned CHANGES and round < max_rounds (comments posted back to builder).
+        - stage: approve
+          when: Any reviewer returned CHANGES and round >= max_rounds (escalate to human owners).
+
+    approve:
+      worker: approver
+      inputs: job.json, intake.md, spec.md, build.md, latest checks.md, builds.json, all review-*.md, and budget status.
+      outputs: factory/jobs/<job-id>/decision.md (VERDICT: APPROVE | ESCALATE).
+      prompt:
+        file: stages/approve.md
+      gates:
+        human_escalation:
+          when: Approver returned ESCALATE (high risk, assumptions, native/dependency change, budget exceeded, or max rounds hit).
+          prompt: Ping @K0V4C and @TeodorDjelic on the GitHub issue/PR with decision.md and wait for human decision.
+          outputs: "'approved' to merge, 'rework' with feedback, or 'close' to abort."
+      to:
+        - stage: end
+          when: Auto-approved (or human gate approved) and merged to main after final sync + re-gate, or aborted.
+        - stage: build
+          when: Human gate returned 'rework' with feedback.
+
+x-erwin:
+  runtimeConfig: factory/config.json
+  localOverrideConfig: factory/config.local.json
+  copilotAgentsDir: .github/agents
+  copilotSkillsDir: .github/skills
+  concurrency: 1
+  maxRounds: 3
+  supportedPlatforms:
+    - android
+    - ios
+    - macos
+    - linux
+    - windows
+  reviewPanel:
+    - slot: gemini
+      model: gemini-4-neon
+      reasoningEffort: high
+    - slot: opus
+      model: claude-opus-5.5
+      reasoningEffort: high
+    - slot: sol
+      model: gpt-6.2-sol
+      reasoningEffort: high
+  modelUpgradeRule:
+    from: gemini-4-neon
+    toPattern: "(?i)(astra.*6\\.3|6\\.3.*astra)"
+  escalationOwners:
+    - "@K0V4C"
+    - "@TeodorDjelic"
+  checkpoint:
+    intervalMinutes: 30
+    latestFile: factory/jobs/LATEST_CHECKPOINT.md
+  metricsLedgerDir: factory/metrics
+  dashboardScript: factory/bin/dashboard
+  visualizerSkill: .github/skills/factory-visualize/SKILL.md

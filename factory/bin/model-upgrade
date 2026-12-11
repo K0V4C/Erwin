@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Check available models at startup and upgrade configured models (e.g. gemini-4-neon -> Astra 6.3).
+
+Updates factory/config.json (plus optional factory/config.local.json) and ALL
+markdown (*.md) files in the repository when --apply is passed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import atomic_write_json, atomic_write_text, load_config, resolve_repo
+
+SKIP_DIRS = {
+    ".git",
+    ".dart_tool",
+    "build",
+    "node_modules",
+    "__pycache__",
+    "jobs",
+}
+
+
+def find_matching_model(available: list[str], pattern: str) -> str | None:
+    regex = re.compile(pattern)
+    for model_id in available:
+        if regex.search(model_id):
+            return model_id
+    return None
+
+
+def replace_in_json_value(value: Any, old_model: str, new_model: str, *, skip_key: str | None = None) -> tuple[Any, int]:
+    if isinstance(value, str):
+        if value == old_model:
+            return new_model, 1
+        return value, 0
+    if isinstance(value, list):
+        count = 0
+        out = []
+        for item in value:
+            new_item, c = replace_in_json_value(item, old_model, new_model)
+            out.append(new_item)
+            count += c
+        return out, count
+    if isinstance(value, dict):
+        count = 0
+        out_dict: dict[str, Any] = {}
+        for k, v in value.items():
+            if k == skip_key:
+                out_dict[k] = v
+                continue
+            new_v, c = replace_in_json_value(v, old_model, new_model)
+            out_dict[k] = new_v
+            count += c
+        return out_dict, count
+    return value, 0
+
+
+def iter_markdown_files(repo: Path) -> list[Path]:
+    found: list[Path] = []
+    for root, dirs, files in os.walk(repo):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for fname in sorted(files):
+            if fname.lower().endswith(".md"):
+                found.append(Path(root) / fname)
+    return found
+
+
+def format_display_name(model_id: str) -> str:
+    if re.search(r"(?i)astra.*6\.3|6\.3.*astra", model_id):
+        return "Astra 6.3"
+    return model_id
+
+
+def check_and_upgrade(repo: Path, available_models: list[str], *, apply: bool = False) -> dict[str, Any]:
+    cfg = load_config(repo)
+    rules = cfg.get("model_upgrade_rules", [])
+    planned_upgrades: list[dict[str, Any]] = []
+
+    for rule in rules:
+        from_model = rule["from"]
+        to_pattern = rule["to_pattern"]
+        matched = find_matching_model(available_models, to_pattern)
+        if not matched or matched == from_model:
+            continue
+
+        display_replacement = format_display_name(matched)
+        display_names = list(rule.get("display_names", []))
+        changed_files: list[str] = []
+
+        # 1. Config files (shared + optional local override)
+        for rel_cfg in ("factory/config.json", "factory/config.local.json"):
+            cfg_path = repo / rel_cfg
+            if not cfg_path.is_file():
+                continue
+            raw_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            updated_data, count = replace_in_json_value(
+                raw_data, from_model, matched, skip_key="model_upgrade_rules"
+            )
+            if count > 0:
+                changed_files.append(rel_cfg)
+                if apply:
+                    atomic_write_json(cfg_path, updated_data)
+
+        # 2. Open Factory Spec blueprint (factory/factory.yaml), preserving modelUpgradeRule.from
+        yaml_path = repo / "factory" / "factory.yaml"
+        if yaml_path.is_file():
+            original_yaml = yaml_path.read_text(encoding="utf-8")
+            updated_lines = []
+            for line in original_yaml.splitlines(keepends=True):
+                if re.match(r"^\s*from:\s*", line):
+                    updated_lines.append(line)
+                else:
+                    new_line = line.replace(from_model, matched)
+                    for disp in display_names:
+                        new_line = new_line.replace(disp, display_replacement)
+                    updated_lines.append(new_line)
+            updated_yaml = "".join(updated_lines)
+            if updated_yaml != original_yaml:
+                changed_files.append("factory/factory.yaml")
+                if apply:
+                    atomic_write_text(yaml_path, updated_yaml)
+
+        # 3. All markdown (*.md) files in the repository
+        for md_path in iter_markdown_files(repo):
+            original = md_path.read_text(encoding="utf-8")
+            updated = original.replace(from_model, matched)
+            for disp in display_names:
+                updated = updated.replace(disp, display_replacement)
+            if updated != original:
+                changed_files.append(str(md_path.relative_to(repo)))
+                if apply:
+                    atomic_write_text(md_path, updated)
+
+        planned_upgrades.append(
+            {
+                "from": from_model,
+                "to": matched,
+                "applied": apply,
+                "changed_files": changed_files,
+            }
+        )
+
+    return {
+        "upgrade_available": bool(planned_upgrades),
+        "applied": apply and bool(planned_upgrades),
+        "upgrades": planned_upgrades,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Check for model upgrades (e.g. Astra 6.3) and apply across config & .md files.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    parser.add_argument(
+        "--available",
+        "--available-models",
+        dest="available",
+        required=True,
+        help="Comma-separated list of currently available model IDs",
+    )
+    parser.add_argument("--apply", action="store_true", help="Apply upgrades to config.json and all .md files")
+    args = parser.parse_args()
+
+    repo = resolve_repo(args.repo)
+    available = [m.strip() for m in args.available.split(",") if m.strip()]
+    result = check_and_upgrade(repo, available, apply=args.apply)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()
