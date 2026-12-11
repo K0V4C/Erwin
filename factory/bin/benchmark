@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Open Factory Spec Benchmark suite validator and trial comparator (factory/benchmarks/)."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import atomic_write_text, resolve_repo, utc_now
+
+SHA_RE = re.compile(r"@([0-9a-f]{40})\b")
+
+
+def parse_suite_yaml(path: Path) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
+    name_m = re.search(r"^name:\s*(.+)$", text, re.MULTILINE)
+    desc_m = re.search(r"^description:\s*(.+)$", text, re.MULTILINE)
+    stage_m = re.search(r"^stage:\s*(.+)$", text, re.MULTILINE)
+    scope_m = re.search(r"^scopeMode:\s*(.+)$", text, re.MULTILINE)
+
+    configs = re.findall(r"^\s*-\s+name:\s*(\S+)", text, re.MULTILINE)
+
+    tasks: list[str] = []
+    in_tasks = False
+    for line in text.splitlines():
+        if re.match(r"^tasks:\s*$", line):
+            in_tasks = True
+            continue
+        if in_tasks:
+            m = re.match(r"^\s*-\s+([a-z0-9._-]+)\s*$", line)
+            if m:
+                tasks.append(m.group(1))
+            elif line.strip() and not line.startswith(" ") and not line.startswith("#"):
+                in_tasks = False
+
+    return {
+        "slug": path.parent.name,
+        "name": name_m.group(1).strip().strip('"') if name_m else path.parent.name,
+        "description": desc_m.group(1).strip().strip('"') if desc_m else "",
+        "stage": stage_m.group(1).strip() if stage_m else None,
+        "scopeMode": scope_m.group(1).strip() if scope_m else None,
+        "configurations": configs,
+        "tasks": tasks,
+    }
+
+
+def validate_suites(repo: Path) -> dict[str, Any]:
+    root = repo / "factory" / "benchmarks"
+    suites: list[dict[str, Any]] = []
+    errors: list[str] = []
+    if not root.is_dir():
+        return {"valid": True, "suites": [], "errors": []}
+
+    for suite_file in sorted(root.glob("*/suite.yaml")):
+        suite = parse_suite_yaml(suite_file)
+        tasks_dir = suite_file.parent / "tasks"
+        disk_tasks = sorted(p.stem for p in tasks_dir.glob("*.yaml")) if tasks_dir.is_dir() else []
+
+        if sorted(suite["tasks"]) != disk_tasks:
+            errors.append(
+                f"Suite '{suite['slug']}' tasks mismatch: suite.yaml={suite['tasks']} vs disk={disk_tasks}"
+            )
+        if len(set(suite["configurations"])) != len(suite["configurations"]):
+            errors.append(f"Suite '{suite['slug']}' has duplicate configuration names")
+
+        task_details: list[dict[str, Any]] = []
+        for slug in disk_tasks:
+            tfile = tasks_dir / f"{slug}.yaml"
+            ttext = tfile.read_text(encoding="utf-8")
+            title_m = re.search(r"^title:\s*(.+)$", ttext, re.MULTILINE)
+            shas = SHA_RE.findall(ttext)
+            if not shas:
+                errors.append(f"Benchmark task '{slug}' must pin startingRepoRefs to a 40-char git SHA")
+            task_details.append(
+                {
+                    "slug": slug,
+                    "title": title_m.group(1).strip().strip('"') if title_m else slug,
+                    "pinned_shas": shas,
+                }
+            )
+        suite["task_details"] = task_details
+        suites.append(suite)
+
+    return {"valid": not errors, "suites": suites, "errors": errors}
+
+
+def results_path(repo: Path) -> Path:
+    return repo / "factory" / "metrics" / "benchmarks.jsonl"
+
+
+def cmd_record(repo: Path, args: argparse.Namespace) -> None:
+    record = {
+        "recorded_at": utc_now(),
+        "suite": args.suite,
+        "task": args.task,
+        "configuration": args.config,
+        "passed": args.passed == "true",
+        "rework_rounds": args.rework_rounds,
+        "duration_seconds": args.duration_seconds,
+        "estimated_usd": round(args.usd, 4),
+        "notes": args.notes.strip(),
+    }
+    path = results_path(repo)
+    existing = path.read_text(encoding="utf-8") if path.is_file() else ""
+    atomic_write_text(path, existing + json.dumps(record, sort_keys=True) + "\n")
+    print(json.dumps(record, indent=2))
+
+
+def cmd_compare(repo: Path, suite_filter: str | None) -> None:
+    path = results_path(repo)
+    rows = (
+        [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if path.is_file()
+        else []
+    )
+    if suite_filter:
+        rows = [r for r in rows if r.get("suite") == suite_filter]
+
+    by_cfg: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        cfg = r["configuration"]
+        b = by_cfg.setdefault(cfg, {"trials": 0, "passed": 0, "usd": 0.0, "duration": 0.0, "rework": 0})
+        b["trials"] += 1
+        b["passed"] += 1 if r.get("passed") else 0
+        b["usd"] += float(r.get("estimated_usd", 0.0))
+        b["duration"] += float(r.get("duration_seconds", 0.0))
+        b["rework"] += int(r.get("rework_rounds", 0))
+
+    comparison = {}
+    for cfg, b in sorted(by_cfg.items()):
+        t = b["trials"]
+        comparison[cfg] = {
+            "trials": t,
+            "pass_rate": round(b["passed"] / t, 4) if t else 0.0,
+            "avg_usd": round(b["usd"] / t, 4) if t else 0.0,
+            "avg_duration_seconds": round(b["duration"] / t, 1) if t else 0.0,
+            "avg_rework_rounds": round(b["rework"] / t, 2) if t else 0.0,
+        }
+    print(json.dumps({"suite": suite_filter or "all", "total_trials": len(rows), "by_configuration": comparison}, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Validate OFS benchmark suites and compare model configurations.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("validate", help="Validate benchmark suite manifests and pinned SHAs")
+    p_rec = sub.add_parser("record", help="Record a benchmark trial result")
+    p_rec.add_argument("--suite", required=True)
+    p_rec.add_argument("--task", required=True)
+    p_rec.add_argument("--config", required=True)
+    p_rec.add_argument("--passed", choices=["true", "false"], required=True)
+    p_rec.add_argument("--rework-rounds", type=int, default=0)
+    p_rec.add_argument("--duration-seconds", type=float, default=0.0)
+    p_rec.add_argument("--usd", type=float, default=0.0)
+    p_rec.add_argument("--notes", default="")
+
+    p_cmp = sub.add_parser("compare", help="Compare recorded benchmark configurations")
+    p_cmp.add_argument("--suite")
+
+    args = parser.parse_args()
+    repo = resolve_repo(args.repo)
+    if args.command == "validate":
+        res = validate_suites(repo)
+        print(json.dumps(res, indent=2))
+        if not res["valid"]:
+            raise SystemExit(1)
+    elif args.command == "record":
+        cmd_record(repo, args)
+    else:
+        cmd_compare(repo, args.suite)
+
+
+if __name__ == "__main__":
+    main()

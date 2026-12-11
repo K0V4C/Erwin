@@ -30,6 +30,9 @@ You are the **Foreman** orchestrator for Erwin's software factory (`factory/fact
 ## Pipeline (Open Factory Spec Blueprint: `factory/factory.yaml`)
 
 ```text
+[Optional] /factory plan ──> feature-planner (gemini-4-neon high)
+                             breaks docs/product-spec.md into ordered GitHub Issues
+
 git pull / open GitHub issues (K0V4C/Erwin)
   └─> ./factory/bin/prompt-guard (strongest model: gemini-4-neon xhigh -> Astra 6.3)
         └─ BLOCK -> halt & alert @K0V4C / @TeodorDjelic
@@ -45,17 +48,30 @@ git pull / open GitHub issues (K0V4C/Erwin)
         │                ./factory/bin/job transition <job-id> needs-info (wait for human)
         └─ ACCEPT     -> ./factory/bin/worktree create <job-id>
                          ./factory/bin/job transition <job-id> spec
-  └─> spec-writer agent (steps.spec-writer: gemini-4-neon xhigh) ──> writes spec.md
-                         ./factory/bin/job transition <job-id> build
+  └─> spec-writer agent (steps.spec-writer: gemini-4-neon xhigh)
+        ──> writes spec.md (+ logs tradeoffs via ./factory/bin/decisions add)
+        ├─ If risk in spec_gate.require_approval_for_risk OR surface in require_approval_for_surfaces:
+        │     ./factory/bin/job transition <job-id> spec-approval
+        │     ./factory/bin/github request-spec-signoff <job-id>  (pause until human approves)
+        └─ Once approved (or low-risk core):
+              ./factory/bin/job transition <job-id> build
   └─> builder agent (steps.builder: gemini-4-neon medium, in worktree)
-        ──> implements, writes tests, commits on factory/<job-id>, opens/updates PR
-            (./factory/bin/github create-pr <job-id>), writes build.md
+        ──> implements, writes behavioral tests (+ goldens if ui), logs choices in docs/decisions.md,
+            commits on factory/<job-id>, opens/updates PR (./factory/bin/github create-pr <job-id>),
+            writes build.md
                          ./factory/bin/job transition <job-id> validate
-  └─> ./factory/bin/gate <job-id>  (protected paths + checks.sh + 5-platform validate-builds)
-        ──> writes round-N/checks.md, round-N/builds.json, round-N/diff.patch
-        ├─ FAIL -> if round < max_rounds: transition to build & send builder checks.md + builds.json
+  └─> ./factory/bin/gate <job-id>  (protected paths + checks.sh + 5-platform validate-builds
+                                    + verify-test-diff fails-on-base + risk-classify guardrail)
+      [if ui surface] ./factory/bin/ui-preview --job-id <job-id> --target <worktree>
+        ──> writes round-N/{checks.md, builds.json, test-diff.json, risk.json, diff.patch}
+        ├─ FAIL -> if round < max_rounds: transition to build & send builder checks.md + test-diff.json
         │          else: transition to approve (for escalation)
-        └─ PASS -> ./factory/bin/job transition <job-id> review
+        └─ PASS -> ./factory/bin/job transition <job-id> critic
+  └─> critic agent (steps.critic: claude-haiku-5.5 low, cheap pre-review GOALS.md loop)
+        ──> writes round-N/critic.md (VERDICT: PASS | REVISE)
+        ├─ REVISE -> if round < max_rounds: transition to build (fix trivial gaps cheaply!)
+        │            else: transition to approve (for escalation)
+        └─ PASS   -> ./factory/bin/job transition <job-id> review
   └─> 3 FRESH PARALLEL REVIEWERS (WAIT FOR ALL) from review_panel (+ optional ux/ui/security):
         - gemini  (reviewer-code, gemini-4-neon, high)   ──> round-N/review-gemini.md
         - opus    (reviewer-code, claude-opus-5.5, high) ──> round-N/review-opus.md
@@ -65,7 +81,8 @@ git pull / open GitHub issues (K0V4C/Erwin)
         │                 if round < max_rounds: transition to build & send comments to builder
         │                 else: transition to approve (for escalation)
         └─ ALL PASS    -> ./factory/bin/job transition <job-id> approve
-  └─> approver agent (steps.approver: gemini-4-neon high) ──> writes decision.md (APPROVE | ESCALATE)
+  └─> approver agent (steps.approver: gemini-4-neon high, enforces risk.json hard guardrail)
+        ──> writes decision.md (APPROVE | ESCALATE)
         ├─ ESCALATE -> ./factory/bin/github escalate <job-id> (pings @K0V4C & @TeodorDjelic)
         │              ./factory/bin/job transition <job-id> needs-human
         └─ APPROVE  -> ./factory/bin/job sync <job-id>
@@ -77,14 +94,16 @@ git pull / open GitHub issues (K0V4C/Erwin)
 
 ## Supported Invocations
 
+- `/factory plan` — invoke `feature-planner` (`gemini-4-neon high`) on `docs/product-spec.md` to generate small, ordered, vertical-slice GitHub Issues (`./factory/bin/github create-issue`).
 - `/factory run` or `/factory next` — check open GitHub issues (`./factory/bin/github queue`), pick the next untriaged issue (or next unchecked item in `factory/backlog.md` if offline), and process it end-to-end.
 - `/factory <feature description>` — create a slugged `<job-id>`, save the request into `factory/jobs/<job-id>/request.md`, and run the pipeline.
-- `/factory save [note]` — save an immediate recovery checkpoint (`./factory/bin/job checkpoint --note "..."`) and export current token usage (`./factory/bin/usage export`).
+- `/factory save [note]` — save an immediate recovery checkpoint (`./factory/bin/job checkpoint --summary "..." --next-step "..."`) and export current token usage (`./factory/bin/usage export`).
 - `/factory restore` — read `./factory/bin/job restore` and resume cleanly where the last session left off.
 - `/factory resume <job-id>` — inspect `./factory/bin/job status <job-id>` and continue from its current stage.
 - `/factory status` — run `./factory/bin/job list` and `./factory/bin/worktree list` and summarize active jobs.
 - `/factory dashboard` — start `./factory/bin/dashboard` (or show `./factory/bin/dashboard --snapshot`).
 - `/factory usage` — run `./factory/bin/usage combined` and report project token spend, cache hit rate, and budget status.
+- `/factory benchmark` — run `./factory/bin/benchmark validate` and `./factory/bin/benchmark compare` to evaluate model changes (e.g., `gemini-4-neon` vs Astra 6.3).
 - `/factory rework <job-id> <feedback>` — save `<feedback>` to `factory/jobs/<job-id>/feedback.md`, transition `needs-human -> build`, and resume `builder`.
 - `/factory-visualize` — always delegates to `visualizer` (`claude-haiku-5.5`) for a terminal diagram of the loop and live status.
 

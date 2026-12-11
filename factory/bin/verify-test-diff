@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Behavioral diff-testing verifier ("fails on base, passes on branch").
+
+Inspired by Strands Factory: catches hollow/no-op tests by copying newly added or
+modified test files onto a clean temporary worktree of the base branch (`main`) and
+verifying that they fail without the implementation change (while passing on HEAD).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import atomic_write_json, load_config, resolve_repo
+
+
+def run_cmd(cmd: list[str], cwd: Path, timeout: int = 180) -> subprocess.CompletedProcess[str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        }
+    }
+    return subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True, check=False, timeout=timeout, env=env)
+
+
+def classify_changed_files(target: Path, base_ref: str) -> tuple[list[str], list[str]]:
+    res = run_cmd(["git", "diff", "--name-only", f"{base_ref}...HEAD"], target)
+    if res.returncode != 0:
+        res = run_cmd(["git", "diff", "--name-only", f"{base_ref}..HEAD"], target)
+    changed = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    test_files: list[str] = []
+    prod_files: list[str] = []
+    for path in changed:
+        if (path.startswith("app/test/") and path.endswith("_test.dart")) or (
+            path.startswith("factory/tests/") and Path(path).name.startswith("test_") and path.endswith(".py")
+        ):
+            if (target / path).is_file():
+                test_files.append(path)
+        elif path.startswith("app/lib/") or path.startswith("factory/bin/"):
+            prod_files.append(path)
+    return test_files, prod_files
+
+
+def run_single_test(checkout: Path, rel_test: str) -> subprocess.CompletedProcess[str]:
+    if rel_test.endswith("_test.dart"):
+        flutter = shutil.which("flutter") or "flutter"
+        rel_in_app = rel_test.removeprefix("app/")
+        return run_cmd([flutter, "test", "--no-pub", rel_in_app], checkout / "app")
+    if rel_test.endswith(".py"):
+        return run_cmd([sys.executable, "-m", "unittest", rel_test], checkout)
+    raise SystemExit(f"Unsupported test file type: {rel_test}")
+
+
+def verify_test_diff(
+    repo: Path,
+    target: Path,
+    base_ref: str,
+    *,
+    max_files: int = 3,
+    allow_refactor_only: bool = True,
+) -> dict:
+    test_files, prod_files = classify_changed_files(target, base_ref)
+
+    if not prod_files:
+        return {
+            "verdict": "SKIP",
+            "reason": "No production code files changed under app/lib/ or factory/bin/.",
+            "base_ref": base_ref,
+            "prod_files": prod_files,
+            "test_files": test_files,
+            "results": [],
+        }
+
+    if not test_files:
+        return {
+            "verdict": "WARN",
+            "reason": "Production code changed without adding or modifying any test files.",
+            "base_ref": base_ref,
+            "prod_files": prod_files,
+            "test_files": test_files,
+            "results": [],
+        }
+
+    selected = test_files[:max_files]
+    results: list[dict] = []
+    overall_pass = True
+
+    with tempfile.TemporaryDirectory(prefix="erwin-testdiff-") as td:
+        base_wt = Path(td) / "base"
+        add_wt = run_cmd(["git", "worktree", "add", "--detach", str(base_wt), base_ref], repo)
+        if add_wt.returncode != 0:
+            return {
+                "verdict": "WARN",
+                "reason": f"Could not create detached base worktree for {base_ref}: {add_wt.stderr.strip()}",
+                "base_ref": base_ref,
+                "prod_files": prod_files,
+                "test_files": test_files,
+                "results": [],
+            }
+        try:
+            # Copy pub cache metadata if needed so --no-pub works smoothly for Flutter
+            for rel_meta in ("app/.dart_tool",):
+                src_meta = target / rel_meta
+                dst_meta = base_wt / rel_meta
+                if src_meta.is_dir() and not dst_meta.exists():
+                    shutil.copytree(src_meta, dst_meta, symlinks=True)
+
+            for rel_test in selected:
+                src_test = target / rel_test
+                text = src_test.read_text(encoding="utf-8", errors="ignore")
+                if allow_refactor_only and "@refactor-only" in text:
+                    results.append(
+                        {
+                            "test_file": rel_test,
+                            "status": "SKIP_REFACTOR",
+                            "note": "Marked @refactor-only; skipped base-failure assertion.",
+                        }
+                    )
+                    continue
+
+                head_run = run_single_test(target, rel_test)
+                if head_run.returncode != 0:
+                    overall_pass = False
+                    results.append(
+                        {
+                            "test_file": rel_test,
+                            "status": "FAIL_ON_HEAD",
+                            "head_exit": head_run.returncode,
+                            "base_exit": None,
+                            "note": "Test does not pass on the feature branch.",
+                        }
+                    )
+                    continue
+
+                dst_test = base_wt / rel_test
+                dst_test.parent.mkdir(parents=True, exist_ok=True)
+                existed = dst_test.exists()
+                backup = dst_test.read_bytes() if existed else None
+                shutil.copy2(src_test, dst_test)
+                try:
+                    base_run = run_single_test(base_wt, rel_test)
+                finally:
+                    if existed and backup is not None:
+                        dst_test.write_bytes(backup)
+                    elif dst_test.exists():
+                        dst_test.unlink()
+
+                if base_run.returncode == 0:
+                    overall_pass = False
+                    results.append(
+                        {
+                            "test_file": rel_test,
+                            "status": "NOOP_TEST",
+                            "head_exit": 0,
+                            "base_exit": 0,
+                            "note": (
+                                f"Test passes identically on {base_ref} without the code change — "
+                                "it cannot catch a regression of the new behavior."
+                            ),
+                        }
+                    )
+                else:
+                    results.append(
+                        {
+                            "test_file": rel_test,
+                            "status": "VERIFIED_REGRESSION_GUARD",
+                            "head_exit": 0,
+                            "base_exit": base_run.returncode,
+                            "note": f"Fails on {base_ref} (exit {base_run.returncode}) and passes on HEAD.",
+                        }
+                    )
+        finally:
+            run_cmd(["git", "worktree", "remove", "--force", str(base_wt)], repo)
+
+    return {
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "reason": (
+            "All spot-checked tests fail on base and pass on HEAD."
+            if overall_pass
+            else "One or more tests passed on base without the implementation change (no-op test) or failed on HEAD."
+        ),
+        "base_ref": base_ref,
+        "prod_files": prod_files,
+        "test_files": test_files,
+        "results": results,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Verify changed tests fail on base branch and pass on HEAD.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    parser.add_argument("--target", help="Target worktree path (defaults to repo)")
+    parser.add_argument("--base", help="Base ref (defaults to config base_branch)")
+    parser.add_argument("--max-files", type=int, default=3, help="Max changed test files to spot-check")
+    parser.add_argument("--output-json", help="Optional path to write JSON report")
+    args = parser.parse_args()
+
+    repo = resolve_repo(args.repo)
+    cfg = load_config(repo)
+    target = Path(args.target).resolve() if args.target else repo
+    base_ref = args.base or cfg.get("base_branch", "main")
+
+    report = verify_test_diff(repo, target, base_ref, max_files=args.max_files)
+    if args.output_json:
+        atomic_write_json(Path(args.output_json), report)
+    print(json.dumps(report, indent=2))
+    if report["verdict"] == "FAIL":
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

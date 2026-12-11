@@ -1,0 +1,15 @@
+name: Erwin Core Factory Benchmark
+description: Reproducible mini-benchmark suite for comparing Erwin factory models (e.g., gemini-4-neon vs Astra 6.3) on real Flutter + factory tasks.
+stage: build
+scopeMode: isolated_worktree
+
+configurations:
+  - name: gemini-4-neon-default
+    description: Baseline configuration using gemini-4-neon (xhigh spec, medium build, high review/approve)
+  - name: astra-6.3-candidate
+    description: Candidate configuration replacing gemini-4-neon with Astra 6.3 once available
+
+tasks:
+  - 01-theme-token-unit-test
+  - 02-empty-state-widget
+  - 03-route-script-surface

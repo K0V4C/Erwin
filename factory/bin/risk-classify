@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Deterministic risk classifier & auto-merge guardrail for Erwin approver.
+
+Analyzes git diff stats, touched paths, deleted/skipped tests, and config thresholds
+to produce an objective auto_merge_eligible verdict before approver runs.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import atomic_write_json, load_config, resolve_repo
+
+NATIVE_PREFIXES = (
+    "app/android/",
+    "app/ios/",
+    "app/macos/",
+    "app/linux/",
+    "app/windows/",
+)
+
+SKIP_TEST_RE = re.compile(r"^\+.*(\bskip:\s*true\b|@unittest\.skip|pytest\.mark\.skip)", re.MULTILINE)
+REMOVED_TEST_RE = re.compile(r"^-\s*(testWidgets|test|def test_)\s*\(", re.MULTILINE)
+ADDED_TEST_RE = re.compile(r"^\+\s*(testWidgets|test|def test_)\s*\(", re.MULTILINE)
+
+
+def run_git(target: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        }
+    }
+    return subprocess.run(["git", "-C", str(target), *args], text=True, capture_output=True, check=False, env=env)
+
+
+def classify_diff(cfg: dict[str, Any], target: Path, base_ref: str) -> dict[str, Any]:
+    policy = cfg.get("risk_policy", {})
+    max_lines = int(policy.get("max_auto_merge_lines", 400))
+    max_files = int(policy.get("max_auto_merge_files", 12))
+    protected = list(cfg.get("protected_paths", []))
+
+    numstat = run_git(target, ["diff", "--numstat", f"{base_ref}...HEAD"])
+    if numstat.returncode != 0:
+        numstat = run_git(target, ["diff", "--numstat", f"{base_ref}..HEAD"])
+
+    files: list[str] = []
+    additions = 0
+    deletions = 0
+    for line in numstat.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        add_s, del_s, fpath = parts[0], parts[1], parts[2]
+        files.append(fpath)
+        if add_s.isdigit():
+            additions += int(add_s)
+        if del_s.isdigit():
+            deletions += int(del_s)
+
+    diff_proc = run_git(target, ["diff", "--no-color", f"{base_ref}...HEAD"])
+    if diff_proc.returncode != 0:
+        diff_proc = run_git(target, ["diff", "--no-color", f"{base_ref}..HEAD"])
+    diff_text = diff_proc.stdout
+
+    triggers: list[str] = []
+    total_lines = additions + deletions
+
+    if total_lines > max_lines:
+        triggers.append(f"diff_lines_exceeded ({total_lines} > {max_lines})")
+    if len(files) > max_files:
+        triggers.append(f"files_changed_exceeded ({len(files)} > {max_files})")
+
+    if any(f in {"app/pubspec.yaml", "app/pubspec.lock"} for f in files):
+        triggers.append("dependency_manifest_changed")
+
+    native_hits = [f for f in files if f.startswith(NATIVE_PREFIXES)]
+    if native_hits:
+        triggers.append(f"native_platform_config_changed ({len(native_hits)} files)")
+
+    prot_hits = [f for f in files if any(f == p or f.startswith(p) for p in protected)]
+    if prot_hits:
+        triggers.append(f"protected_paths_changed ({', '.join(prot_hits[:5])})")
+
+    infra_hits = [f for f in files if f.startswith(".github/") or f.startswith("factory/")]
+    if infra_hits:
+        triggers.append(f"factory_or_ci_files_changed ({len(infra_hits)} files)")
+
+    if SKIP_TEST_RE.search(diff_text):
+        triggers.append("skipped_test_added")
+
+    removed_tests = len(REMOVED_TEST_RE.findall(diff_text))
+    added_tests = len(ADDED_TEST_RE.findall(diff_text))
+    if removed_tests > added_tests:
+        triggers.append(f"net_test_deletion (removed={removed_tests}, added={added_tests})")
+
+    if triggers:
+        computed_risk = "high" if any(
+            t.startswith(("protected_paths", "dependency_manifest", "native_platform", "skipped_test", "net_test_deletion"))
+            for t in triggers
+        ) else "medium"
+    elif total_lines > 120 or len(files) > 4:
+        computed_risk = "medium"
+    else:
+        computed_risk = "low"
+
+    return {
+        "base_ref": base_ref,
+        "files_changed": len(files),
+        "additions": additions,
+        "deletions": deletions,
+        "total_lines": total_lines,
+        "computed_risk": computed_risk,
+        "auto_merge_eligible": len(triggers) == 0,
+        "escalation_triggers": triggers,
+        "files": files[:50],
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Deterministic diff risk classifier & auto-merge guardrail.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    parser.add_argument("--target", help="Target worktree checkout (defaults to repo)")
+    parser.add_argument("--base", help="Base ref (defaults to config base_branch)")
+    parser.add_argument("--output-json", help="Optional path to write JSON report")
+    args = parser.parse_args()
+
+    repo = resolve_repo(args.repo)
+    cfg = load_config(repo)
+    target = Path(args.target).resolve() if args.target else repo
+    base_ref = args.base or cfg.get("base_branch", "main")
+
+    report = classify_diff(cfg, target, base_ref)
+    if args.output_json:
+        atomic_write_json(Path(args.output_json), report)
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

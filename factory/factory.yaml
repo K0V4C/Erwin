@@ -58,16 +58,25 @@ blueprint:
 
     spec:
       worker: spec-writer
-      inputs: request.md, intake.md, AGENTS.md, .agents/*, and existing app/ code in worktree.
+      inputs: request.md, intake.md, docs/decisions.md, AGENTS.md, .agents/*, and existing app/ code in worktree.
       outputs: factory/jobs/<job-id>/spec.md with Summary, Requirements, Non-Goals, Assumptions, Acceptance Criteria, and Test Plan.
       prompt:
         file: stages/spec.md
-      to: build
+      gates:
+        spec_signoff:
+          when: Risk is medium/high or surfaces include ui/security (configured via spec_gate in factory/config.json).
+          prompt: Post spec.md on the GitHub issue via ./factory/bin/github request-spec-signoff and pause until @K0V4C or @TeodorDjelic approves.
+          outputs: "'approved' to proceed to build, or 'revise' with requested edits."
+      to:
+        - stage: build
+          when: Low-risk core spec or spec_signoff gate returned 'approved'.
+        - stage: spec
+          when: spec_signoff gate returned 'revise'.
 
     build:
       worker: builder
-      inputs: spec.md and (on rework rounds) round-N/checks.md, round-N/builds.json, and 3-panel review-*.md comments.
-      outputs: Commit on factory/<job-id> branch, draft/updated GitHub PR, and factory/jobs/<job-id>/build.md.
+      inputs: spec.md, docs/decisions.md, and (on rework rounds) round-N/checks.md, round-N/critic.md, and 3-panel review-*.md comments.
+      outputs: Commit on factory/<job-id> branch, draft/updated GitHub PR, updated docs/decisions.md (if choices made), and build.md.
       prompt:
         file: stages/build.md
       to: validate
@@ -75,20 +84,37 @@ blueprint:
     validate:
       worker: foreman
       inputs: Worktree branch factory/<job-id>
-      outputs: round-N/checks.md, round-N/builds.json (5 platforms), and round-N/diff.patch via ./factory/bin/gate.
+      outputs: >-
+        round-N/checks.md, round-N/builds.json (5 platforms), round-N/test-diff.json
+        (behavioral fails-on-base regression guard), round-N/risk.json (deterministic
+        auto-merge guardrail), optional UI golden screenshots, and round-N/diff.patch.
       prompt:
         file: stages/validate.md
       to:
-        - stage: review
-          when: Deterministic gate and supported platform builds passed.
+        - stage: critic
+          when: Deterministic gate, platform builds, and behavioral test-diff passed.
         - stage: build
-          when: Gate or build failed and round < max_rounds.
+          when: Gate, build, or test-diff failed and round < max_rounds.
         - stage: approve
-          when: Gate or build failed and round >= max_rounds (escalate to human owners).
+          when: Gate, build, or test-diff failed and round >= max_rounds (escalate to human owners).
+
+    critic:
+      worker: critic
+      inputs: factory/stages/GOALS.md, spec.md, round-N/checks.md, round-N/test-diff.json, round-N/diff.patch.
+      outputs: factory/jobs/<job-id>/round-N/critic.md (VERDICT: PASS | REVISE).
+      prompt:
+        file: stages/critic.md
+      to:
+        - stage: review
+          when: Cheap pre-review critic (claude-haiku-5.5) returned PASS on all GOALS.md items.
+        - stage: build
+          when: Critic returned REVISE and round < max_rounds (fix trivial gaps before 3-model panel).
+        - stage: approve
+          when: Critic returned REVISE and round >= max_rounds (escalate to human owners).
 
     review:
       worker: reviewer-code
-      inputs: spec.md, build.md, round-N/diff.patch, round-N/checks.md, round-N/builds.json.
+      inputs: spec.md, build.md, round-N/diff.patch, round-N/checks.md, round-N/builds.json, round-N/test-diff.json, round-N/critic.md.
       outputs: >-
         Three fresh parallel review artifacts (review-gemini.md, review-opus.md, review-sol.md)
         plus optional surface reviews (ux, ui, security) and PR comments on CHANGES.
@@ -104,13 +130,13 @@ blueprint:
 
     approve:
       worker: approver
-      inputs: job.json, intake.md, spec.md, build.md, latest checks.md, builds.json, all review-*.md, and budget status.
+      inputs: job.json, intake.md, spec.md, build.md, latest checks.md, builds.json, risk.json, all review-*.md, and budget status.
       outputs: factory/jobs/<job-id>/decision.md (VERDICT: APPROVE | ESCALATE).
       prompt:
         file: stages/approve.md
       gates:
         human_escalation:
-          when: Approver returned ESCALATE (high risk, assumptions, native/dependency change, budget exceeded, or max rounds hit).
+          when: Approver returned ESCALATE (risk.json auto_merge_eligible=false, assumptions, native/dependency change, budget exceeded, or max rounds hit).
           prompt: Ping @K0V4C and @TeodorDjelic on the GitHub issue/PR with decision.md and wait for human decision.
           outputs: "'approved' to merge, 'rework' with feedback, or 'close' to abort."
       to:
@@ -124,6 +150,9 @@ x-erwin:
   localOverrideConfig: factory/config.local.json
   copilotAgentsDir: .github/agents
   copilotSkillsDir: .github/skills
+  decisionsLog: docs/decisions.md
+  goalsChecklist: factory/stages/GOALS.md
+  benchmarksDir: factory/benchmarks
   concurrency: 1
   maxRounds: 3
   supportedPlatforms:

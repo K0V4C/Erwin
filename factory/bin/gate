@@ -78,6 +78,7 @@ def main() -> None:
     parser.add_argument("--base", help="Base ref for protected-path diff check")
     parser.add_argument("--skip-builds", action="store_true", help="Skip native flutter build validation")
     parser.add_argument("--skip-compile", action="store_true", help="Check platform scaffolds only without compiling")
+    parser.add_argument("--skip-test-diff", action="store_true", help="Skip behavioral fails-on-base test-diff check")
     args = parser.parse_args()
 
     repo = resolve_repo(args.repo)
@@ -157,8 +158,88 @@ def main() -> None:
             }
             atomic_write_json(job_path, job_data)
 
-    overall_ok = checks_ok and builds_ok
+    test_diff_report: dict[str, Any] | None = None
+    test_diff_ok = True
+    verify_test_diff_script = repo / "factory" / "bin" / "verify-test-diff"
+    block_noop = bool(cfg.get("risk_policy", {}).get("block_on_test_diff_noop", True))
+    if not args.skip_test_diff and checks_ok and verify_test_diff_script.is_file():
+        td_res = subprocess.run(
+            [
+                sys.executable,
+                str(verify_test_diff_script),
+                "--repo",
+                str(repo),
+                "--target",
+                str(worktree),
+                "--base",
+                base_ref,
+                "--output-json",
+                str(round_dir / "test-diff.json"),
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        td_path = round_dir / "test-diff.json"
+        if td_path.is_file():
+            test_diff_report = json.loads(td_path.read_text(encoding="utf-8"))
+        if td_res.returncode != 0 and block_noop:
+            test_diff_ok = False
+
+    risk_report: dict[str, Any] | None = None
+    risk_script = repo / "factory" / "bin" / "risk-classify"
+    if risk_script.is_file():
+        r_res = subprocess.run(
+            [
+                sys.executable,
+                str(risk_script),
+                "--repo",
+                str(repo),
+                "--target",
+                str(worktree),
+                "--base",
+                base_ref,
+                "--output-json",
+                str(round_dir / "risk.json"),
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        r_path = round_dir / "risk.json"
+        if r_res.returncode == 0 and r_path.is_file():
+            risk_report = json.loads(r_path.read_text(encoding="utf-8"))
+            job_data.setdefault("risk_reports", {})[f"round-{round_num}"] = {
+                "computed_risk": risk_report.get("computed_risk"),
+                "auto_merge_eligible": risk_report.get("auto_merge_eligible"),
+                "escalation_triggers": risk_report.get("escalation_triggers", []),
+            }
+            atomic_write_json(job_path, job_data)
+
+    overall_ok = checks_ok and builds_ok and test_diff_ok
     verdict = "PASS" if overall_ok else "FAIL"
+
+    extra_sections: list[str] = []
+    if test_diff_report:
+        extra_sections.extend(
+            [
+                "",
+                "## Behavioral Test-Diff Check",
+                f"- Verdict: `{test_diff_report.get('verdict')}` — {test_diff_report.get('reason', '')}",
+            ]
+        )
+    if risk_report:
+        triggers = ", ".join(risk_report.get("escalation_triggers", [])) or "none"
+        extra_sections.extend(
+            [
+                "",
+                "## Deterministic Risk Guardrail",
+                f"- Computed Risk: `{risk_report.get('computed_risk')}`",
+                f"- Auto-Merge Eligible: `{risk_report.get('auto_merge_eligible')}`",
+                f"- Diff Size: `{risk_report.get('files_changed')}` files, `{risk_report.get('total_lines')}` lines",
+                f"- Escalation Triggers: `{triggers}`",
+            ]
+        )
 
     report = [
         f"VERDICT: {verdict}",
@@ -167,8 +248,11 @@ def main() -> None:
         f"- Ran main's `factory/checks.sh` against `{worktree}` (exit code `{res.returncode}`).",
         f"- Multi-platform build validation: `{'PASS' if builds_ok else 'FAIL'}`"
         + (" (skipped)." if args.skip_builds else "."),
+        f"- Behavioral test-diff check: `{'PASS' if test_diff_ok else 'FAIL'}`"
+        + (" (skipped)." if args.skip_test_diff else "."),
         f"- Changed files checked against protected paths: `{len(touched)}`.",
         *format_platform_table(builds_report),
+        *extra_sections,
         "",
         "## Checks Output",
         "```text",
@@ -185,6 +269,8 @@ def main() -> None:
                 "verdict": verdict,
                 "checks_ok": checks_ok,
                 "builds_ok": builds_ok,
+                "test_diff_ok": test_diff_ok,
+                "auto_merge_eligible": risk_report.get("auto_merge_eligible") if risk_report else None,
                 "report": str(report_path),
             }
         )

@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Run Flutter golden screenshot verification and collect UI preview artifacts for PRs."""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import atomic_write_text, load_config, resolve_repo, utc_now
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run Flutter golden tests and package UI preview screenshots.")
+    parser.add_argument("--repo", help="Path to main git repository root")
+    parser.add_argument("--target", help="Target worktree checkout (defaults to repo)")
+    parser.add_argument("--job-id", help="Optional job ID to copy golden screenshots into round artifacts")
+    parser.add_argument("--round", type=int, default=1, help="Round number for job artifacts")
+    parser.add_argument("--update-goldens", action="store_true", help="Regenerate golden PNG baselines")
+    parser.add_argument("--skip-flutter", action="store_true", help="Collect existing golden PNGs without invoking flutter")
+    args = parser.parse_args()
+
+    repo = resolve_repo(args.repo)
+    cfg = load_config(repo)
+    target = Path(args.target).resolve() if args.target else repo
+    app_dir = target / cfg.get("project_dir", "app")
+    golden_dir = app_dir / "test" / "golden"
+
+    passed = True
+    cmd_output = ""
+    if not args.skip_flutter and golden_dir.is_dir():
+        flutter = shutil.which("flutter")
+        if not flutter:
+            raise SystemExit("flutter binary not found in PATH.")
+        cmd = [flutter, "test", "test/golden"]
+        if args.update_goldens:
+            cmd.append("--update-goldens")
+        proc = subprocess.run(cmd, cwd=str(app_dir), text=True, capture_output=True, check=False)
+        passed = proc.returncode == 0
+        cmd_output = (proc.stdout + "\n" + proc.stderr).strip()
+
+    pngs = sorted(golden_dir.rglob("*.png")) if golden_dir.is_dir() else []
+    copied: list[str] = []
+    markdown_path: str | None = None
+
+    if args.job_id:
+        out_dir = repo / "factory" / "jobs" / args.job_id / f"round-{args.round}" / "screenshots"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for png in pngs:
+            dst = out_dir / png.name
+            shutil.copy2(png, dst)
+            copied.append(str(dst.relative_to(repo)))
+
+        md_lines = [
+            f"# UI Golden Preview ({args.job_id} / round-{args.round})",
+            f"- Generated: `{utc_now()}`",
+            f"- Verdict: `{'PASS' if passed else 'FAIL'}`",
+            f"- Golden PNGs captured: `{len(copied)}`",
+            "",
+        ]
+        for rel in copied:
+            md_lines.append(f"- `{rel}`")
+        if not passed and cmd_output:
+            md_lines.extend(["", "## Failure Output", "```text", cmd_output[-2000:], "```"])
+        md_file = out_dir / "ui-preview.md"
+        atomic_write_text(md_file, "\n".join(md_lines) + "\n")
+        markdown_path = str(md_file)
+
+    report = {
+        "verdict": "PASS" if passed else "FAIL",
+        "golden_count": len(pngs),
+        "goldens": [str(p.relative_to(target)) for p in pngs],
+        "copied_artifacts": copied,
+        "preview_markdown": markdown_path,
+    }
+    print(json.dumps(report, indent=2))
+    if not passed:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

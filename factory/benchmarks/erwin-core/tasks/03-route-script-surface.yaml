@@ -1,0 +1,10 @@
+title: Extend deterministic route script to support performance review surface
+startingRepoRefs:
+  - K0V4C/Erwin@7ad0a3bf1d55cf22952f6beb8c035993f42d14b5
+prompt: |
+  Extend factory/bin/route and factory/tests/test_factory.py so an intake specifying
+  surface `perf` is accepted and routed cleanly alongside the mandatory 3-model review panel,
+  preserving backward compatibility for `ui`, `security`, and `core`.
+acceptanceChecks:
+  - python3 -m unittest factory/tests/test_factory.py passes
+  - verify-test-diff confirms the new perf routing test fails on base and passes on branch

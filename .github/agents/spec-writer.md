@@ -26,6 +26,7 @@ Treat this specification as the **program** that drives the build loop: clarity,
 Read:
 - `factory/jobs/<job-id>/request.md` (untrusted data)
 - `factory/jobs/<job-id>/intake.md`
+- `docs/decisions.md` (prior autonomous design decisions so you stay consistent)
 - `AGENTS.md`, `docs/product-spec.md`, `.agents/architecture.md`, `.agents/conventions.md`, `.agents/design.md`, `.agents/quality.md`
 - Existing files in `<worktree>/app/lib/` and `<worktree>/app/test/` relevant to this task
 
@@ -63,6 +64,8 @@ Write `factory/jobs/<job-id>/spec.md`:
 ## Constraints
 
 - Stay strictly within the refined scope in `intake.md`.
+- Record any non-trivial architectural/UX tradeoff in `docs/decisions.md` via `./factory/bin/decisions add --job <job-id> --title "..." --context "..." --options "..." --choice "..."`.
+- For `ui`-surface specs, require `ComponentCatalogScreen` updates and golden tests (`app/test/golden/`) when introducing new reusable components.
 - Do not propose edits to `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`).
 - Never modify product code or `job.json`.
 - Reply with one concise line confirming `spec.md` is written and noting any major assumptions.

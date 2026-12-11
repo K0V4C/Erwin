@@ -33,14 +33,27 @@ TRANSITIONS: dict[str, set[str]] = {
     "intake": {"route", "spec", "needs-info", "rejected"},
     "needs-info": {"intake", "rejected"},
     "route": {"spec", "needs-human", "rejected"},
-    "spec": {"build", "needs-human", "rejected"},
+    "spec": {"spec-approval", "build", "needs-human", "rejected"},
+    "spec-approval": {"spec", "build", "needs-human", "rejected"},
     "build": {"validate", "gate", "needs-human", "rejected"},
-    "validate": {"build", "review", "needs-human"},
-    "gate": {"build", "review", "needs-human"},
+    "validate": {"build", "critic", "review", "needs-human"},
+    "gate": {"build", "critic", "review", "needs-human"},
+    "critic": {"build", "review", "needs-human"},
     "review": {"build", "approve", "needs-human"},
     "approve": {"merging", "needs-human", "rejected"},
     "merging": {"merged", "needs-human"},
-    "needs-human": {"intake", "route", "build", "approve", "merging", "merged", "rejected"},
+    "needs-human": {
+        "intake",
+        "route",
+        "spec",
+        "spec-approval",
+        "build",
+        "critic",
+        "approve",
+        "merging",
+        "merged",
+        "rejected",
+    },
     "merged": set(),
     "rejected": set(),
 }
@@ -50,6 +63,7 @@ STAGE_TO_STEP: dict[str, str] = {
     "route": "route",
     "spec": "spec-writer",
     "build": "builder",
+    "critic": "critic",
     "approve": "approver",
 }
 
@@ -175,7 +189,7 @@ def cmd_transition(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) ->
         if args.round < 1 or args.round > max_rounds:
             raise SystemExit(f"Round {args.round} out of bounds (1..{max_rounds}).")
         data["round"] = args.round
-    elif current in {"validate", "gate", "review"} and target == "build":
+    elif current in {"validate", "gate", "critic", "review"} and target == "build":
         next_round = int(data["round"]) + 1
         if next_round > max_rounds:
             raise SystemExit(

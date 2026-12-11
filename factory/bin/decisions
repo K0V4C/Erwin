@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Structured Autonomous Decision Log manager (docs/decisions.md).
+
+Inspired by Strands Factory: records every non-trivial autonomous design choice
+made by spec-writer or builder (Context / Options / Choice / Status) so human
+owners (@K0V4C, @TeodorDjelic) can audit and override choices in seconds.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from factory_lib import atomic_write_text, resolve_repo, utc_now
+
+ENTRY_HEADER_RE = re.compile(r"^##\s+(D-\d{3,}):\s+(.+)$", re.MULTILINE)
+
+
+def decisions_path(repo: Path) -> Path:
+    return repo / "docs" / "decisions.md"
+
+
+def ensure_header(path: Path) -> str:
+    if path.is_file():
+        return path.read_text(encoding="utf-8")
+    default = (
+        "# Autonomous Decision Log\n\n"
+        "Every non-trivial design choice made autonomously by `spec-writer` or `builder` is logged here\n"
+        "so `@K0V4C` and `@TeodorDjelic` can scan, accept, or revise decisions quickly.\n\n"
+        "Statuses: `proposed` | `accepted` | `revised` | `superseded`\n"
+    )
+    atomic_write_text(path, default)
+    return default
+
+
+def parse_entries(text: str) -> list[dict]:
+    matches = list(ENTRY_HEADER_RE.finditer(text))
+    entries: list[dict] = []
+    for idx, match in enumerate(matches):
+        start = match.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        block = text[start:end].strip()
+
+        def grab(field: str) -> str:
+            m = re.search(rf"^\-\s+\*\*{re.escape(field)}:\*\*\s*(.+)$", block, re.MULTILINE)
+            return m.group(1).strip() if m else ""
+
+        entries.append(
+            {
+                "id": match.group(1),
+                "title": match.group(2).strip(),
+                "status": grab("Status") or "proposed",
+                "job": grab("Job"),
+                "date": grab("Date"),
+                "context": grab("Context"),
+                "options": grab("Options"),
+                "choice": grab("Choice"),
+            }
+        )
+    return entries
+
+
+def next_id(entries: list[dict]) -> str:
+    nums = [int(e["id"].split("-")[1]) for e in entries if "-" in e["id"]]
+    return f"D-{(max(nums) + 1) if nums else 1:03d}"
+
+
+def cmd_add(repo: Path, args: argparse.Namespace) -> None:
+    path = decisions_path(repo)
+    text = ensure_header(path)
+    entries = parse_entries(text)
+    dec_id = next_id(entries)
+    now = utc_now()
+    block = (
+        f"\n## {dec_id}: {args.title.strip()}\n"
+        f"- **Date:** {now}\n"
+        f"- **Job:** {args.job}\n"
+        f"- **Status:** {args.status}\n"
+        f"- **Context:** {args.context.strip()}\n"
+        f"- **Options:** {args.options.strip()}\n"
+        f"- **Choice:** {args.choice.strip()}\n"
+    )
+    atomic_write_text(path, text.rstrip() + "\n" + block)
+    print(json.dumps({"id": dec_id, "file": str(path), "status": args.status}, indent=2))
+
+
+def cmd_list(repo: Path, args: argparse.Namespace) -> None:
+    path = decisions_path(repo)
+    text = ensure_header(path)
+    entries = parse_entries(text)
+    if args.status:
+        entries = [e for e in entries if e["status"] == args.status]
+    if args.job:
+        entries = [e for e in entries if e["job"] == args.job]
+    print(json.dumps({"count": len(entries), "decisions": entries}, indent=2))
+
+
+def cmd_review(repo: Path, args: argparse.Namespace) -> None:
+    path = decisions_path(repo)
+    text = ensure_header(path)
+    pattern = re.compile(
+        rf"(^##\s+{re.escape(args.decision_id)}:.*?(?=^##\s+D-\d+|\Z))",
+        re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(text)
+    if not match:
+        raise SystemExit(f"Decision '{args.decision_id}' not found in {path}")
+    block = match.group(1)
+    updated_block = re.sub(
+        r"^(\-\s+\*\*Status:\*\*)\s*.+$",
+        rf"\1 {args.status}",
+        block,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if args.note:
+        updated_block = updated_block.rstrip() + f"\n- **Review Note ({utc_now()}):** {args.note.strip()}\n"
+    updated_text = text[: match.start()] + updated_block + text[match.end() :]
+    atomic_write_text(path, updated_text)
+    print(json.dumps({"id": args.decision_id, "status": args.status, "file": str(path)}, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Manage Erwin's structured autonomous decision log.")
+    parser.add_argument("--repo", help="Path to git repository root")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_add = sub.add_parser("add", help="Append a new numbered autonomous decision")
+    p_add.add_argument("--title", required=True)
+    p_add.add_argument("--job", default="manual")
+    p_add.add_argument("--context", required=True)
+    p_add.add_argument("--options", required=True)
+    p_add.add_argument("--choice", required=True)
+    p_add.add_argument("--status", choices=["proposed", "accepted", "revised", "superseded"], default="proposed")
+
+    p_list = sub.add_parser("list", help="List decisions")
+    p_list.add_argument("--status", choices=["proposed", "accepted", "revised", "superseded"])
+    p_list.add_argument("--job")
+
+    p_rev = sub.add_parser("review", help="Update decision status after human review")
+    p_rev.add_argument("decision_id", help="Decision ID, e.g. D-001")
+    p_rev.add_argument("--status", required=True, choices=["accepted", "revised", "superseded"])
+    p_rev.add_argument("--note", default="")
+
+    args = parser.parse_args()
+    repo = resolve_repo(args.repo)
+    if args.command == "add":
+        cmd_add(repo, args)
+    elif args.command == "list":
+        cmd_list(repo, args)
+    else:
+        cmd_review(repo, args)
+
+
+if __name__ == "__main__":
+    main()

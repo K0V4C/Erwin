@@ -1,0 +1,10 @@
+title: Add unit test verifying Erwin light/dark AppTheme colorScheme contrast tokens
+startingRepoRefs:
+  - K0V4C/Erwin@7ad0a3bf1d55cf22952f6beb8c035993f42d14b5
+prompt: |
+  Add a focused unit test in app/test/ verifying that AppTheme.light() and AppTheme.dark()
+  produce valid Material 3 ThemeData instances with distinct Brightness values and
+  non-null colorScheme/textTheme tokens, without modifying production behavior unless broken.
+acceptanceChecks:
+  - ./factory/checks.sh passes with zero analyzer infos
+  - New test file fails if AppTheme brightness is inverted

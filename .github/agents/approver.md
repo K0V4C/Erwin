@@ -13,16 +13,15 @@ You make the final merge-readiness decision once the deterministic gate, multi-p
 
 Read:
 - `factory/jobs/<job-id>/job.json`
-- `factory/jobs/<job-id>/intake.md`, `spec.md` (especially `## Assumptions & Tradeoffs`), `build.md`
-- Latest `factory/jobs/<job-id>/round-<N>/checks.md`, `builds.json`, `diff.patch`, and all `review-*.md` files
+- `factory/jobs/<job-id>/intake.md`, `spec.md` (especially `## Assumptions & Tradeoffs`), `build.md`, and `docs/decisions.md`
+- Latest `factory/jobs/<job-id>/round-<N>/checks.md`, `builds.json`, `test-diff.json`, `risk.json`, `critic.md`, `diff.patch`, and all `review-*.md` files
 - Budget/spend status if provided by the orchestrator
 
 ## Escalate Criteria (always ESCALATE when any apply)
 
-- Any of the 3 mandatory panel reviewers (`gemini`, `opus`, `sol`) or routed surface reviewers did not record `VERDICT: PASS`, OR the deterministic gate / supported platform builds failed, OR `round >= max_rounds` without unanimity.
-- Risk is `high` or the change adds/updates third-party dependencies (`pubspec.yaml`).
-- Native platform configs (`android/`, `ios/`, `macos/`, `linux/`, `windows/`), build configs, or persistence/storage schemas changed.
-- `spec.md` contains unresolved product/architecture assumptions that warrant `@K0V4C` or `@TeodorDjelic`'s confirmation before merging to `main`.
+- **Deterministic risk guardrail:** `round-<N>/risk.json` reports `"auto_merge_eligible": false` (hard block — never auto-approve when the script flags escalation triggers such as oversized diff, dependency changes, native platform configs, protected/factory paths, skipped tests, or net test deletion).
+- Any of the 3 mandatory panel reviewers (`gemini`, `opus`, `sol`) or routed surface reviewers did not record `VERDICT: PASS`, OR the deterministic gate / behavioral test-diff / supported platform builds failed, OR `round >= max_rounds` without unanimity.
+- Risk is `high` or `spec.md` / `docs/decisions.md` contains unapproved (`proposed`) autonomous decisions warranting `@K0V4C` or `@TeodorDjelic`'s confirmation before merging to `main`.
 - Job or daily spend budget threshold was exceeded (`EXCEEDED`).
 - Any reviewer raised a credible correctness, security, or scope-drift concern needing human eyes.
 

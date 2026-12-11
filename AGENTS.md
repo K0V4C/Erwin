@@ -23,26 +23,29 @@ Instructions for AI agents working in **Erwin**.
 ## Repository Layout
 
 ```
-app/                              Flutter application (lib/, test/, android/, ios/, macos/, linux/, windows/, web/)
+app/                              Flutter application (lib/, test/golden/, android/, ios/, macos/, linux/, windows/, web/)
 factory/
   factory.yaml                    Open Factory Spec (v0.1) declarative blueprint
-  stages/*.md                     Blueprint stage prompt contracts
-  config.json                     Shared factory config (steps, 3-agent review_panel, platforms, pricing, budgets)
+  stages/*.md                     Blueprint stage prompt contracts + GOALS.md (pre-review critic checklist)
+  benchmarks/erwin-core/          OFS reproducible mini-benchmark suite pinned to commit SHAs
+  config.json                     Shared factory config (steps, 3-agent review_panel, spec_gate, risk_policy, pricing, budgets)
   config.local.example.json       Template for gitignored personal overrides (factory/config.local.json)
   dashboard.html                  Live Kanban + artifact viewer + token/spend dashboard UI
   checks.sh                       Deterministic quality gate (format, analyze, flutter test, factory tests)
-  backlog.md                      Local fallback task queue
-  metrics/                        Shared multi-dev spend ledger (usage-<handle>.jsonl, tracked in git)
-  bin/                            Deterministic scripts (job, route, gate, validate-builds, github, usage,
+  backlog.md                      Local fallback task queue & deferred infrastructure items
+  metrics/                        Shared multi-dev spend and benchmark ledgers (tracked in git)
+  bin/                            Deterministic scripts (job, route, gate, validate-builds, verify-test-diff,
+                                  risk-classify, decisions, ui-preview, benchmark, github, usage,
                                   dashboard, model-upgrade, prompt-guard, worktree, setup-hooks)
   tests/                          Unit tests for factory scripts
   jobs/                           Gitignored runtime state & checkpoints for active/completed jobs
-.agents/                          Architecture, conventions, design tokens, quality scorecard
+.agents/                          Architecture, conventions, design tokens & visual taste rules, quality scorecard
 .github/
   skills/factory/SKILL.md         Orchestrator skill (/factory)
   skills/factory-visualize/       Terminal loop visualizer skill (/factory-visualize -> claude-haiku-5.5)
-  agents/*.md                     Role-specific custom agents (intake, spec-writer, builder, reviewer-*, approver, visualizer)
-docs/                             Product spec and decisions
+  agents/*.md                     Role-specific custom agents (feature-planner, intake, spec-writer, builder,
+                                  critic, reviewer-*, approver, visualizer)
+docs/                             Product spec and structured autonomous decision log (docs/decisions.md)
 ```
 
 ## Mandatory Commands
@@ -59,6 +62,11 @@ Useful factory commands:
 ./factory/bin/setup-hooks                     # Install pre-commit, pre-push, and git-pull prompt-guard hooks
 ./factory/bin/prompt-guard --full             # Validate repo files for prompt injections (strongest model)
 ./factory/bin/validate-builds                 # Validate all 5 platform scaffolds + build host-supported targets
+./factory/bin/verify-test-diff                # Verify new/changed tests fail on main and pass on HEAD
+./factory/bin/risk-classify                   # Compute deterministic risk & auto-merge eligibility
+./factory/bin/decisions list                  # Inspect autonomous design decisions in docs/decisions.md
+./factory/bin/ui-preview                      # Verify Flutter golden screenshots & package UI preview artifacts
+./factory/bin/benchmark validate              # Validate pinned OFS benchmark suite (erwin-core)
 ./factory/bin/job checkpoint --summary "..." --next-step "..."  # Save recovery checkpoint (also every 30m)
 ./factory/bin/job restore                     # View latest recovery checkpoint
 ./factory/bin/usage combined                  # View project-wide tokens, USD spend, cache hit %, and budgets

@@ -58,6 +58,11 @@ def init_temp_repo(root: Path, *, with_platforms: bool = False) -> Path:
         "job",
         "gate",
         "validate-builds",
+        "verify-test-diff",
+        "risk-classify",
+        "decisions",
+        "ui-preview",
+        "benchmark",
         "model-upgrade",
         "github",
         "usage",
@@ -517,8 +522,216 @@ class FactoryBuildsGithubUsageDashboardTests(unittest.TestCase):
         yaml_text = (REPO_ROOT / "factory" / "factory.yaml").read_text(encoding="utf-8")
         self.assertIn('schemaVersion: "0.1"', yaml_text)
         self.assertIn("blueprint:", yaml_text)
-        for stage in ("prompt-guard", "intake", "route", "spec", "build", "validate", "review", "approve"):
+        self.assertIn("spec_signoff:", yaml_text)
+        self.assertIn("critic:", yaml_text)
+        for stage in ("prompt-guard", "intake", "route", "spec", "build", "validate", "critic", "review", "approve"):
             self.assertTrue((REPO_ROOT / "factory" / "stages" / f"{stage}.md").is_file(), f"Missing stage file: {stage}.md")
+        self.assertTrue((REPO_ROOT / "factory" / "stages" / "GOALS.md").is_file())
+
+
+class FactoryUpgradesTests(unittest.TestCase):
+    def test_spec_approval_and_critic_stage_transitions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td))
+            run_script("job", "--repo", str(repo), "init", "010-critic", "--title", "Critic loop", "--issue", "7")
+
+            for stage in ("route", "spec", "spec-approval", "build", "validate", "critic"):
+                step = run_script("job", "--repo", str(repo), "transition", "010-critic", stage)
+                self.assertEqual(step.returncode, 0, step.stderr)
+
+            # Critic REVISE loops back to build and increments round to 2
+            rework = run_script("job", "--repo", str(repo), "transition", "010-critic", "build", "--note", "critic revise")
+            self.assertEqual(rework.returncode, 0, rework.stderr)
+            self.assertEqual(json.loads(rework.stdout)["round"], 2)
+
+            for stage in ("validate", "critic", "review", "approve"):
+                step = run_script("job", "--repo", str(repo), "transition", "010-critic", stage)
+                self.assertEqual(step.returncode, 0, step.stderr)
+
+    def test_github_create_issue_and_request_spec_signoff_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td))
+            ci = run_script(
+                "github",
+                "--repo",
+                str(repo),
+                "create-issue",
+                "--title",
+                "feat: add notes list",
+                "--body",
+                "Vertical slice 1",
+                "--labels",
+                "factory,ui",
+                "--dry-run",
+            )
+            self.assertEqual(ci.returncode, 0, ci.stderr)
+            ci_data = json.loads(ci.stdout)
+            self.assertEqual(ci_data["labels"], ["factory", "ui"])
+            self.assertTrue(ci_data["dry_run"])
+
+            run_script("job", "--repo", str(repo), "init", "011-specgate", "--title", "Spec Gate", "--issue", "15")
+            spec_path = repo / "factory" / "jobs" / "011-specgate" / "spec.md"
+            spec_path.write_text("## Summary\n- Build feature X\n", encoding="utf-8")
+
+            ss = run_script("github", "--repo", str(repo), "request-spec-signoff", "011-specgate", "--dry-run")
+            self.assertEqual(ss.returncode, 0, ss.stderr)
+            ss_data = json.loads(ss.stdout)
+            self.assertEqual(ss_data["label"], "factory:spec-review")
+            self.assertIn("Build feature X", ss_data["comment_body"])
+
+    def test_verify_test_diff_catches_noop_and_accepts_real_regression_test(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td))
+            env = clean_git_env()
+            (repo / "factory" / "tests").mkdir(parents=True, exist_ok=True)
+            (repo / "factory" / "bin" / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: calc"], check=True, capture_output=True, env=env)
+
+            # Create feature branch with a production change + hollow NOOP test
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/mul"], check=True, capture_output=True, env=env)
+            (repo / "factory" / "bin" / "calc.py").write_text(
+                "def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n", encoding="utf-8"
+            )
+            test_file = repo / "factory" / "tests" / "test_calc.py"
+            test_file.write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_noop(self):\n        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: noop test"], check=True, capture_output=True, env=env)
+
+            noop_res = run_script("verify-test-diff", "--repo", str(repo), "--target", str(repo), "--base", "main")
+            self.assertNotEqual(noop_res.returncode, 0)
+            noop_data = json.loads(noop_res.stdout)
+            self.assertEqual(noop_data["verdict"], "FAIL")
+            self.assertEqual(noop_data["results"][0]["status"], "NOOP_TEST")
+
+            # Replace with a real behavioral test that fails on main and passes on feat/mul
+            test_file.write_text(
+                "import sys, unittest\nfrom pathlib import Path\n"
+                "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))\n"
+                "import calc\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_mul(self):\n"
+                "        self.assertEqual(calc.mul(3, 4), 12)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "test: real mul test"], check=True, capture_output=True, env=env)
+
+            real_res = run_script("verify-test-diff", "--repo", str(repo), "--target", str(repo), "--base", "main")
+            self.assertEqual(real_res.returncode, 0, real_res.stderr)
+            real_data = json.loads(real_res.stdout)
+            self.assertEqual(real_data["verdict"], "PASS")
+            self.assertEqual(real_data["results"][0]["status"], "VERIFIED_REGRESSION_GUARD")
+
+    def test_decisions_add_list_and_review(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td))
+            add_res = run_script(
+                "decisions",
+                "--repo",
+                str(repo),
+                "add",
+                "--title",
+                "Use SQLite for local offline cache",
+                "--job",
+                "012-cache",
+                "--context",
+                "Need cross-platform persistence.",
+                "--options",
+                "JSON file vs SQLite",
+                "--choice",
+                "SQLite",
+            )
+            self.assertEqual(add_res.returncode, 0, add_res.stderr)
+            self.assertEqual(json.loads(add_res.stdout)["id"], "D-001")
+
+            rev_res = run_script(
+                "decisions", "--repo", str(repo), "review", "D-001", "--status", "accepted", "--note", "Looks great"
+            )
+            self.assertEqual(rev_res.returncode, 0, rev_res.stderr)
+
+            list_res = run_script("decisions", "--repo", str(repo), "list", "--status", "accepted")
+            self.assertEqual(list_res.returncode, 0, list_res.stderr)
+            listed = json.loads(list_res.stdout)
+            self.assertEqual(listed["count"], 1)
+            self.assertEqual(listed["decisions"][0]["id"], "D-001")
+
+    def test_risk_classify_low_vs_escalation_triggers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td), with_platforms=True)
+            env = clean_git_env()
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/small"], check=True, capture_output=True, env=env)
+            (repo / "app" / "lib").mkdir(parents=True, exist_ok=True)
+            (repo / "app" / "lib" / "hello.dart").write_text("String hi() => 'hi';\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: small"], check=True, capture_output=True, env=env)
+
+            ok = run_script("risk-classify", "--repo", str(repo), "--target", str(repo), "--base", "main")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            ok_data = json.loads(ok.stdout)
+            self.assertTrue(ok_data["auto_merge_eligible"])
+            self.assertEqual(ok_data["computed_risk"], "low")
+
+            # Touching pubspec.yaml + adding a skipped test must block auto-merge
+            (repo / "app" / "pubspec.yaml").write_text("name: erwin\ndependencies:\n  http: ^1.0.0\n", encoding="utf-8")
+            (repo / "app" / "test").mkdir(parents=True, exist_ok=True)
+            (repo / "app" / "test" / "bad_test.dart").write_text("void main() { test('x', () {}, skip: true); }\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "chore: dep and skip"], check=True, capture_output=True, env=env)
+
+            blocked = run_script("risk-classify", "--repo", str(repo), "--target", str(repo), "--base", "main")
+            self.assertEqual(blocked.returncode, 0, blocked.stderr)
+            b_data = json.loads(blocked.stdout)
+            self.assertFalse(b_data["auto_merge_eligible"])
+            self.assertEqual(b_data["computed_risk"], "high")
+            self.assertTrue(any("dependency_manifest_changed" in t for t in b_data["escalation_triggers"]))
+            self.assertTrue(any("skipped_test_added" in t for t in b_data["escalation_triggers"]))
+
+    def test_ofs_benchmarks_real_repo_and_ledger(self) -> None:
+        # Validate real repository benchmarks
+        bm_val = run_script("benchmark", "--repo", str(REPO_ROOT), "validate")
+        self.assertEqual(bm_val.returncode, 0, bm_val.stderr)
+        bm_data = json.loads(bm_val.stdout)
+        self.assertTrue(bm_data["valid"])
+        self.assertEqual(len(bm_data["suites"][0]["tasks"]), 3)
+
+        # Record & compare inside temp repo so we don't dirty tracked ledgers
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td))
+            shutil.copytree(REPO_ROOT / "factory" / "benchmarks", repo / "factory" / "benchmarks")
+
+            brec = run_script(
+                "benchmark",
+                "--repo",
+                str(repo),
+                "record",
+                "--suite",
+                "erwin-core",
+                "--task",
+                "01-theme-token-unit-test",
+                "--config",
+                "gemini-4-neon-default",
+                "--passed",
+                "true",
+                "--usd",
+                "0.42",
+                "--duration-seconds",
+                "45",
+            )
+            self.assertEqual(brec.returncode, 0, brec.stderr)
+            bcmp = run_script("benchmark", "--repo", str(repo), "compare", "--suite", "erwin-core")
+            self.assertEqual(bcmp.returncode, 0, bcmp.stderr)
+            self.assertEqual(json.loads(bcmp.stdout)["by_configuration"]["gemini-4-neon-default"]["pass_rate"], 1.0)
+
+    def test_ui_preview_verifies_existing_golden_pngs(self) -> None:
+        res = run_script("ui-preview", "--repo", str(REPO_ROOT), "--skip-flutter")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["verdict"], "PASS")
+        self.assertGreaterEqual(data["golden_count"], 2)
 
 
 if __name__ == "__main__":

@@ -17,9 +17,28 @@
   "labels": {
     "queue": "factory",
     "in_progress": "factory:in-progress",
+    "spec_review": "factory:spec-review",
+    "spec_approved": "factory:spec-approved",
     "in_review": "factory:in-review",
     "needs_info": "factory:needs-info",
     "needs_human": "factory:needs-human"
+  },
+  "spec_gate": {
+    "enabled": true,
+    "require_approval_for_risk": [
+      "medium",
+      "high"
+    ],
+    "require_approval_for_surfaces": [
+      "ui",
+      "security"
+    ],
+    "approval_label": "factory:spec-approved"
+  },
+  "risk_policy": {
+    "max_auto_merge_lines": 400,
+    "max_auto_merge_files": 12,
+    "block_on_test_diff_noop": true
   },
   "escalation": {
     "owners": [
@@ -33,6 +52,11 @@
     "latest_file": "factory/jobs/LATEST_CHECKPOINT.md"
   },
   "steps": {
+    "feature-planner": {
+      "agent": "feature-planner",
+      "model": "gemini-4-neon",
+      "reasoning_effort": "high"
+    },
     "intake": {
       "agent": "intake",
       "model": "gemini-4-neon",
@@ -51,6 +75,11 @@
       "agent": "builder",
       "model": "gemini-4-neon",
       "reasoning_effort": "medium"
+    },
+    "critic": {
+      "agent": "critic",
+      "model": "claude-haiku-5.5",
+      "reasoning_effort": "low"
     },
     "approver": {
       "agent": "approver",

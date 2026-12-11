@@ -489,6 +489,96 @@ def cmd_close(_repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> Non
     )
 
 
+def cmd_create_issue(_repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    """Create a new GitHub Issue (used by feature-planner to seed the MVP queue)."""
+    slug = get_repo_slug(cfg)
+    body = Path(args.body_file).read_text(encoding="utf-8") if args.body_file else (args.body or "")
+    labels = [x.strip() for x in (args.labels or "").split(",") if x.strip()]
+    if not labels:
+        labels = [cfg.get("labels", {}).get("queue", "factory")]
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "repo": slug,
+                    "title": args.title,
+                    "labels": labels,
+                    "body": body,
+                    "dry_run": True,
+                },
+                indent=2,
+            )
+        )
+        return
+
+    if shutil.which("gh"):
+        cmd = ["issue", "create", "--repo", slug, "--title", args.title, "--body", body]
+        for lbl in labels:
+            cmd.extend(["--label", lbl])
+        url = run_gh(cmd).strip()
+        num = int(url.rstrip("/").split("/")[-1]) if url.rstrip("/").split("/")[-1].isdigit() else None
+        print(json.dumps({"number": num, "url": url, "title": args.title, "labels": labels}, indent=2))
+    else:
+        res = api_request("POST", f"/repos/{slug}/issues", {"title": args.title, "body": body, "labels": labels})
+        print(
+            json.dumps(
+                {"number": res.get("number"), "url": res.get("html_url", ""), "title": args.title, "labels": labels},
+                indent=2,
+            )
+        )
+
+
+def cmd_request_spec_signoff(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    """Post spec.md for human approval before builder runs (Interactive Spec Human Gate)."""
+    job_id = validate_job_id(args.job_id)
+    job_path = repo / "factory" / "jobs" / job_id / "job.json"
+    if not job_path.is_file():
+        raise SystemExit(f"Job '{job_id}' not found at {job_path}")
+    data = json.loads(job_path.read_text(encoding="utf-8"))
+    issue_num = args.issue or data.get("issue")
+
+    spec_file = Path(args.spec_file) if args.spec_file else (repo / "factory" / "jobs" / job_id / "spec.md")
+    if not spec_file.is_file():
+        raise SystemExit(f"Spec file not found: {spec_file}")
+    spec_text = spec_file.read_text(encoding="utf-8").strip()
+
+    owners = cfg.get("escalation", {}).get("owners", ["@K0V4C", "@TeodorDjelic"])
+    mentions = " ".join(o if o.startswith("@") else f"@{o}" for o in owners)
+    review_label = cfg.get("labels", {}).get("spec_review", "factory:spec-review")
+    approved_label = cfg.get("spec_gate", {}).get("approval_label", "factory:spec-approved")
+
+    body = (
+        f"### Spec Sign-Off Requested (`{job_id}`)\n\n"
+        f"Paging {mentions} — please review the technical specification below before `builder` begins coding.\n"
+        f"To approve, add label `{approved_label}` or reply `approve spec`. To revise, comment with requested changes.\n\n"
+        f"<details><summary>Full Specification (<code>spec.md</code>)</summary>\n\n"
+        f"{spec_text}\n\n"
+        f"</details>\n"
+    )
+
+    if args.dry_run or not issue_num:
+        print(
+            json.dumps(
+                {
+                    "job_id": job_id,
+                    "issue": issue_num,
+                    "label": review_label,
+                    "approval_label": approved_label,
+                    "dry_run": True,
+                    "comment_body": body,
+                },
+                indent=2,
+            )
+        )
+        return
+
+    slug = get_repo_slug(cfg)
+    update_labels(slug, int(issue_num), add=[review_label], remove=[])
+    comment_res = post_comment(slug, int(issue_num), body)
+    print(json.dumps({"job_id": job_id, "issue": issue_num, "label": review_label, **comment_res}, indent=2))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Erwin factory GitHub Issues/PRs bridge.")
     parser.add_argument("--repo", help="Path to main git repository root")
@@ -527,6 +617,19 @@ def main() -> None:
     p_merge.add_argument("job_id")
     p_merge.add_argument("--pr-number", type=int)
 
+    p_ci = sub.add_parser("create-issue", help="Create a new GitHub issue in the feature queue")
+    p_ci.add_argument("--title", required=True)
+    p_ci.add_argument("--body", default="")
+    p_ci.add_argument("--body-file")
+    p_ci.add_argument("--labels", default="")
+    p_ci.add_argument("--dry-run", action="store_true")
+
+    p_ss = sub.add_parser("request-spec-signoff", help="Post spec.md on GitHub issue and request human sign-off")
+    p_ss.add_argument("job_id")
+    p_ss.add_argument("--issue", type=int)
+    p_ss.add_argument("--spec-file")
+    p_ss.add_argument("--dry-run", action="store_true")
+
     p_esc = sub.add_parser("escalate", help="Label issue needs-human and ping escalation owners")
     p_esc.add_argument("job_id")
     p_esc.add_argument("--issue", type=int)
@@ -544,6 +647,8 @@ def main() -> None:
         "comment": cmd_comment,
         "label": cmd_label,
         "close": cmd_close,
+        "create-issue": cmd_create_issue,
+        "request-spec-signoff": cmd_request_spec_signoff,
         "create-pr": cmd_create_pr,
         "merge-pr": cmd_merge_pr,
         "escalate": cmd_escalate,
