@@ -137,7 +137,7 @@ Delivery is organized into 8 dependency-ordered phases (`#8`–`#45`) indexed in
 
 ## 6. Explicit Non-Goals
 
-- **No live trading, stock/crypto buying & selling, brokerage, or financial advice:** Erwin must **never** implement live trading, live buying, or live selling of stocks or cryptocurrencies; investment features remain strictly informational/read-only tracking and analytics.
+- **No live trading, live stock/crypto buying & selling, brokerage, or financial advice:** Erwin must **never** implement live trading, live buying, or live selling of stocks or cryptocurrencies; investment features remain strictly informational/read-only tracking and analytics.
 - **No facilitation of illegal activities:** Erwin must **never** implement features or workflows that facilitate illegal activities.
 - **No automatic payment execution:** QR scanning pre-fills draft entries for user confirmation; it never initiates transfers.
 - **No screen scraping or unlicensed bank access:** Bank integrations require licensed, consented read-only Open Banking providers.
