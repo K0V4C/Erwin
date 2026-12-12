@@ -23,9 +23,16 @@ Every payload entering the parser pipeline (whether from camera scan, image impo
 1. **Payload Byte Length Cap:**
    - Reject any raw payload exceeding **4,096 bytes** (UTF-8 encoded) immediately with error code `payload_too_large` before running regexes or splitters.
    - Rationale: Standard QR Version 40 binary capacity is 2,953 bytes and PDF417 capacity is ~1,108 bytes (~1,850 alphanumeric chars); 4,096 bytes accommodates all valid QR/PDF417 payloads while mitigating ReDoS and memory abuse on pasted input.
-2. **Character Encoding & Control-Character Rejection:**
-   - Require valid **UTF-8** for all text payloads at the shared gate.
-   - **Legacy Charset Boundary:** Only Slovenian UPN QR (`UPNQR`) supports an explicit pre-gate ISO-8859-2 -> UTF-8 transcoding adapter when raw scanner bytes are supplied (immediately normalized to valid UTF-8 before parsing). Legacy non-UTF-8 charsets in EPC QR (`2`–`8`, ISO 8859 variants) are **explicitly deferred** in `#29` and rejected with `unsupported_charset` rather than silently misdecoded.
+2. **Character Encoding, Pre-UTF-8 Header Inspection & Control-Character Rejection:**
+   - **Pipeline Order (Raw Bytes vs. Scanner-Decoded Strings):**
+     - When **raw scanner bytes** are supplied (preferred on platforms/SDKs that expose raw byte buffers):
+       1. Enforce the 4,096-byte payload length cap first.
+       2. **Pre-UTF-8 ASCII Header Probe for Legacy Non-UTF-8 Formats:**
+          - **EPC SEPA QR (`BCD`):** Inspect the pure-ASCII 3-line header prefix (`^BCD\r?\n(001|002)\r?\n([1-8])\r?\n`) **before** strict UTF-8 decoding. If line 3 (Character Set per EPC069-12 v3.1 §4.2, Ref. [3]) is `2`–`8` (ISO 8859-1/2/4/5/7/10/15), immediately reject with `unsupported_charset` — even if subsequent lines contain non-UTF-8 high bytes (e.g., ISO 8859-1 `0xE9` for `é`). This guarantees `unsupported_charset` is deterministic for genuine legacy non-UTF-8 EPC payloads rather than failing earlier with `invalid_utf8`.
+          - **Slovenian UPN QR (`UPNQR`):** If raw bytes begin with ASCII `UPNQR\n` and are not valid UTF-8, apply the explicit ISO-8859-2 -> UTF-8 transcoding adapter (Ref. [6] §3) before entering the shared UTF-8 gate.
+       3. Decode all remaining raw byte payloads with **strict UTF-8** validation (rejecting invalid UTF-8 byte sequences with `invalid_utf8`).
+     - When a platform scanner SDK only exposes an **already-decoded `String`** (no raw bytes available):
+       - Any undecodable/corrupted replacement character (`U+FFFD`) emitted by the SDK is rejected with `invalid_encoding`; an intact string whose EPC line 3 is `2`–`8` is rejected with `unsupported_charset`.
    - Reject NUL (`0x00`), C0 control characters (`0x00–0x1F`) except `\n` (`0x0A`) and `\r` (`0x0D`) where the format permits line breaks, and C1/DEL control characters (`0x7F–0x9F`).
    - Strip or reject Unicode bidirectional override/isolate characters (`U+202A–U+202E`, `U+2066–U+2069`, `U+200E–U+200F`) to prevent visual UI spoofing of merchant names or amounts.
 3. **URL & Scheme Allowlisting (SSRF / Injection Prevention):**
@@ -38,11 +45,11 @@ Every payload entering the parser pipeline (whether from camera scan, image impo
    - Parse decimal amounts deterministically via string/digit splitting into signed 64-bit integer minor units (`int`, e.g., *para* or *cents*) using the currency's exact minor-unit scale (2 decimal places for `RSD`, `EUR`, `CHF`).
    - Reject negative values, zero amounts (when an amount field is present and required to be positive), `NaN`, `Infinity`, scientific notation (`1e5`), thousands separators, wrong decimal separator for the format, and excess fractional digits (>2).
    - **Unified Per-Format Maximum Amount Caps** (each parser enforces its own documented specification ceiling—no conflicting global magic cap):
-     - **NBS IPS QR (`K:PR`):** `RSD0,01` to `RSD999999999999,99` (`1` to `99,999,999,999,999` para; 12 integer digits + 2 fractional digits per NBS specification).
-     - **EPC SEPA QR (`BCD`):** `EUR0.01` to `EUR999999999.99` (`1` to `99,999,999,999` euro-cents per EPC069-12 §4.1).
-     - **Croatian HUB-3A (`HRVHUB30`):** `000000000000001` to `099999999999999` (`1` to `99,999,999,999,999` euro-cents; `000000000000000` = unspecified).
-     - **Slovenian UPN QR (`UPNQR`):** `00000000001` to `99999999999` (`1` to `99,999,999,999` euro-cents; 11 digits, or empty = unspecified).
-     - **Swiss QR-bill (`SPC`):** `0.01` to `999999999.99` (`1` to `99,999,999,999` minor units in `CHF`/`EUR` per SIX QR-bill v2.2/v2.3, or empty = unspecified).
+     - **NBS IPS QR (`K:PR`):** `RSD0,01` to `RSD999999999999,99` (`1` to `99,999,999,999,999` para; 5–18 chars total per Ref. [1] Recommendations item 12), plus explicit no-prefilled-amount zero forms `RSD0,00` / `RSD0,0` / `RSD0,` per Ref. [1] Annex 1 Tag `I` definition.
+     - **EPC SEPA QR (`BCD`):** `EUR0.01` to `EUR999999999.99` (`1` to `99,999,999,999` euro-cents per Ref. [3] EPC069-12 v3.1 §4.1).
+     - **Croatian HUB-3A (`HRVHUB30`):** `000000000000001` to `099999999999999` (`1` to `99,999,999,999,999` euro-cents; `000000000000000` = unspecified, per Ref. [4] §2–§3).
+     - **Slovenian UPN QR (`UPNQR`):** `00000000001` to `99999999999` (`1` to `99,999,999,999` euro-cents; 11 digits, or empty = unspecified, per Ref. [6] §3).
+     - **Swiss QR-bill (`SPC`):** `0.01` to `999999999.99` (`1` to `99,999,999,999` minor units in `CHF`/`EUR` per Ref. [7] SIX IG QR-bill v2.3 §4.2–§4.3, or empty = unspecified).
 5. **CSV / Spreadsheet Formula-Injection Sanitization:**
    - Untrusted QR text fields (merchant name, payment purpose, reference) may start with spreadsheet formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`).
    - Parsers MUST store clean display text (with unsafe control/bidi characters removed) without silently corrupting legitimate names, AND any CSV export layer MUST enforce RFC 4180 quoting plus formula-prefix neutralization (prefixing cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with `'`) when serializing to CSV/spreadsheet formats.
@@ -57,38 +64,38 @@ Priority 1 targets Serbia first and forms the exact scope of `#28`.
 
 ### 2.1 NBS IPS QR — Bill/Invoice Payment (`K:PR`)
 
-- **Primary Specification:** National Bank of Serbia (*Narodna banka Srbije* — NBS), *Decision on General Rules for Executing Instant Credit Transfers* (*Odluka o opštim pravilima za izvršavanje instant transfera odobrenja*, Official Gazette of RS No. 65/2018, as amended) and *Technical Specification for Preparation and Printing of NBS IPS QR Code on Bills/Invoices* (*Tehnička specifikacija za pripremu i štampanje NBS IPS QR koda*, §2–§4, Ref. [1]).
-- **Barcode Type:** QR Code (ISO/IEC 18004), UTF-8 (`C:1`), ECC Level M.
+- **Primary Specification:** National Bank of Serbia (*Narodna banka Srbije* — NBS), *Decision on General Rules on Instant Credit Transfers* (*Odluka o opštim pravilima za izvršavanje instant transfera odobrenja*, Official Gazette of RS No. 65/2018, 78/2018, 20/2019, 125/2020), **Annex 1: Standardised Two-Dimensional Code (QR Quick Response)** and *NBS Recommendations for Preparation and Validation of NBS IPS QR Code* (v2, items 2, 7, 12, Ref. [1]).
+- **Barcode Type:** QR Code (ISO/IEC 18004), UTF-8 (`C:1`), ECC Level M or L (Annex 1 §3).
 - **Classification:** `payment_intent` (unpaid payment instruction).
 - **Offline-Parseable:** Yes — 100% deterministic offline parsing.
 
 #### Scope Boundary: `K:PR` Only in Priority 1 (`#28`)
-- Priority 1 (`#28`) implements **exclusively the published bill/invoice grammar (`K:PR` — *Plaćanje računa*)**.
+- Priority 1 (`#28`) implements **exclusively the published bill/invoice grammar (`K:PR` — *Plaćanje računa*, Ref. [1] Recommendations item 7)**.
 - Other NBS IPS protocol codes—POS merchant-presented (`K:PT`), e-commerce (`K:EK`), and customer-presented *IPS Pokaži* (`K:PK`, which uses separate tags such as `RP`, `O`, `JS`)—are **deferred / out-of-scope for `#28`** because they follow separate POS/e-commerce/customer-token specifications. If scanned in `#28`, any `K` value other than `PR` MUST be returned as `unsupported` (and `K:PK` MUST NEVER be parsed as a merchant bill or expense).
 
-#### Syntax & Delimiters (NBS Technical Specification §3)
+#### Syntax & Delimiters (Ref. [1] Annex 1 & Recommendations item 2)
 - Pipe-delimited (`|`) `TAG:VALUE` pairs in a single payload string.
-- No trailing pipe (`|`).
+- No trailing pipe (`|`). Optional tags MUST NOT be emitted with empty values (Ref. [1] Recommendations item 2).
 - Tag names are uppercase ASCII (`[A-Z]{1,2}`). The first `:` separates tag from value; values MUST NOT contain `|`.
 - Duplicate tags MUST be rejected (`duplicate_tag`). Unknown tags outside the `K:PR` bill set (`K`, `V`, `C`, `R`, `N`, `I`, `P`, `SF`, `S`, `RO`, `RL`) MUST be rejected (`unknown_tag`) in strict `K:PR` mode.
 
-#### Field-by-Field Tag Specification (`K:PR`, NBS Technical Specification §4)
+#### Field-by-Field Tag Specification (`K:PR`, Ref. [1] Annex 1 Table 1 & Recommendations items 7–12)
 
 | Tag | Meaning (Serbian / English) | Requirement (`K:PR`) | Format & Validation Rules | Erwin Field Mapping |
 | --- | --- | --- | --- | --- |
-| `K` | *Kod* (Identification code) | **Mandatory** | Fixed `PR` for Priority 1 (`#28`). Any other code (`PT`, `EK`, `PK`) returns `unsupported`. | Protocol gate (`nbs_ips_qr`). |
-| `V` | *Verzija* (Version) | **Mandatory** | Fixed `01` (2 ASCII digits). | Format version validation. |
-| `C` | *Znakovni skup* (Character set) | **Mandatory** | Fixed `1` (UTF-8). Reject any other value. | Charset validation. |
-| `R` | *Račun primaoca* (Payee account) | **Mandatory** | Exactly **18 digits** (`^[0-9]{18}$`), no hyphens. Normalized Serbian bank account: 3-digit bank code + 13-digit zero-padded account body + 2-digit check (`KK`). Must pass exact `KK == 98 - ((first16 * 100) mod 97)` check (`KK` in `02..98`). | Payee account metadata (`recipientAccount`). |
-| `N` | *Naziv i mesto primaoca* (Payee name & address) | **Mandatory** | 1–70 UTF-8 characters (Serbian Latin `ČĆĐŠŽčćđšž` and Cyrillic `А–Ш, Ђ, Ј, Љ, Њ, Ћ, Џ` supported). Up to 3 lines separated by `\r\n` or `\n`. | Merchant / payee name (`merchantName`, first line as primary display name, full normalized text preserved). |
-| `I` | *Iznos* (Currency & Amount) | **Optional** (`K:PR`) | **Omitted** when bill has no prefilled amount (`amountMinorUnits: null`, `offlineAmountAvailable: false`, manual entry in review UI). **When present:** `RSD` + decimal amount using **comma (`,`)** as decimal separator, no thousands separator. Max 18 chars (`RSD` + 1–12 integer digits + `,` + 0–2 fractional digits). Examples: `RSD1500,50` -> `150050`, `RSD1500,5` -> `150050`, `RSD1500,` -> `150000`. Must be `> 0`; reject empty `I:`, zero (`RSD0,00`/`RSD0,`), `.` separator, negative values, >2 decimals, or non-`RSD` currency. | `amountMinorUnits` (`int?`, in *para*) + `currency: "RSD"`. |
-| `P` | *Naziv i mesto platioca* (Payer name & address) | Optional | Max 70 UTF-8 characters, up to 3 lines (`\r\n` or `\n`). | Payer metadata (not required for expense entry). |
-| `SF` | *Šifra plaćanja* (Payment code) | **Mandatory** | Exactly 3 digits (`^[12][0-9]{2}$`, e.g., `289` cashless citizen payment, `221` utilities/goods, `253` taxes/fees; `1xx` cash, `2xx` cashless). | Payment code metadata (`paymentCode`); optional category hint. |
-| `S` | *Svrha plaćanja* (Payment purpose) | Optional | Max 35 UTF-8 characters. | Expense description / memo (`description`). |
-| `RO` | *Poziv na broj odobrenja* (Creditor reference) | Optional | Max 25 characters. Starts with 2-digit model (e.g., `97`, `00`) + reference body. When model is `97`, MUST pass ISO 7064 MOD 97-10 check (see below); reject invalid checksum with `invalid_reference`. | Payment reference (`reference`). |
-| `RL` | *Referenca primaoca* (Payee reference) | Optional | Max 140 UTF-8 characters. | Extended invoice reference (`payeeReference`). |
+| `K` | *Kod* (Identification code) | **Mandatory** | Fixed `PR` for Priority 1 (`#28`, Ref. [1] Recommendations item 7). No trailing spaces/newlines. Any other code (`PT`, `EK`, `PK`) returns `unsupported`. | Protocol gate (`nbs_ips_qr`). |
+| `V` | *Verzija* (Version) | **Mandatory** | Fixed `01` (2 ASCII digits, Ref. [1] Annex 1). | Format version validation. |
+| `C` | *Znakovni skup* (Character set) | **Mandatory** | Fixed `1` (UTF-8, Ref. [1] Annex 1). Reject any other value. | Charset validation. |
+| `R` | *Račun primaoca* (Payee account) | **Mandatory** | Exactly **18 digits** (`^[0-9]{18}$`), no hyphens (Ref. [1] Annex 1). Normalized Serbian bank account: 3-digit bank code + 13-digit zero-padded account body + 2-digit check (`KK`). Must pass exact `KK == 98 - ((first16 * 100) mod 97)` check (`KK` in `02..98`). | Payee account metadata (`recipientAccount`). |
+| `N` | *Naziv i mesto primaoca* (Payee name & address) | **Mandatory** | 1–70 UTF-8 characters (Serbian Latin `ČĆĐŠŽčćđšž` and Cyrillic `А–Ш, Ђ, Ј, Љ, Њ, Ћ, Џ` supported). Up to 3 lines separated by `\r\n` or `\n` (Ref. [1] Annex 1 & Recommendations). | Merchant / payee name (`merchantName`, first line as primary display name, full normalized text preserved). |
+| `I` | *Iznos* (Currency & Amount) | **Mandatory** (`K:PR`, Ref. [1] Recommendations item 12) | **Tag omission vs. no-prefilled-amount (Ref. [1] Annex 1 Tag `I` & Recommendations item 12):** Tag `I` is **mandatory** in `K:PR` (5–18 chars); **omitting tag `I` MUST be rejected with `missing_required_tag`**. When a printed bill/invoice has no prefilled amount, NBS Annex 1 explicitly allows the payee to encode zero dinars (`RSD0,00`, `RSD0,0`, or `RSD0,`): parsers MUST accept these zero forms as **no prefilled amount** (`amountMinorUnits: null`, `currency: "RSD"`, `offlineAmountAvailable: false`, prompting manual amount entry in the review UI). For positive amounts: `RSD` + 1–12 integer digits + `,` + 0–2 fractional digits (`RSD0,01` to `RSD999999999999,99`, 5–18 chars total; e.g., `RSD1500,50` -> `150050`, `RSD1500,5` -> `150050`, `RSD1500,` -> `150000`). Reject empty `I:`, missing comma, leading zeros (`RSD00,50`/`RSD001,00`), missing integer digit (`RSD,50`), `.` separator, negative values, >2 decimals, >18 chars, or non-`RSD` currency with `invalid_amount`. | `amountMinorUnits` (`int?`, in *para*) + `currency: "RSD"`. |
+| `P` | *Naziv i mesto platioca* (Payer name & address) | Optional | Max 70 UTF-8 characters, up to 3 lines (`\r\n` or `\n`, Ref. [1] Recommendations). | Payer metadata (not required for expense entry). |
+| `SF` | *Šifra plaćanja* (Payment code) | **Mandatory** | Exactly 3 digits (`^[12][0-9]{2}$`, e.g., `289` cashless citizen payment, `221` utilities/goods, `253` taxes/fees; `1xx` cash, `2xx` cashless; Ref. [1] Annex 1). | Payment code metadata (`paymentCode`); optional category hint. |
+| `S` | *Svrha plaćanja* (Payment purpose) | Optional | Max 35 UTF-8 characters (Ref. [1] Annex 1). | Expense description / memo (`description`). |
+| `RO` | *Poziv na broj odobrenja* (Creditor reference) | Optional | Max 25 characters (Ref. [1] Annex 1 & Recommendations). Starts with 2-digit model (e.g., `97`, `00`) + reference body. When model is `97`, MUST pass ISO 7064 MOD 97-10 check (see below); reject invalid checksum or separator-only body with `invalid_reference`. | Payment reference (`reference`). |
+| `RL` | *Referenca primaoca* (Payee reference) | Optional | Max 140 UTF-8 characters (Ref. [1] Annex 1). | Extended invoice reference (`payeeReference`). |
 
-#### 18-Digit Account Normalization & Checksum Invariant (NBS Account Format)
+#### 18-Digit Account Normalization & Checksum Invariant (Ref. [1] Annex 1)
 - Serbian domestic accounts are written in human-readable form as `BBB-M...M-KK` (3-digit bank code, 1–13 digit account number, 2-digit check number).
 - In NBS IPS QR `R:`, the account MUST already be normalized to 18 digits with zero-padding on the left of the middle segment and no hyphens (e.g., `265-123-26` -> `265000000000012326`).
 - **Exact Checksum Rule:** Split into `first16 = r.substring(0, 16)` and `kk = int.parse(r.substring(16, 18))`. Compute:
@@ -97,36 +104,40 @@ Priority 1 targets Serbia first and forms the exact scope of `#28`.
   ```
   Require `kk == expectedKK` (which strictly constrains `kk` to the canonical range `02..98` and rejects non-canonical `01` when `(first16 * 100) mod 97 == 0`, unlike checking `BigInt(18_digits) % 97 == 1` alone).
 
-#### Model-97 Reference (`RO`) Validation Invariant
+#### Model-97 Reference (`RO`) Validation Invariant (Ref. [1] Annex 1 Tag `RO`)
 - When `RO` is present and begins with model `97` (`RO:97<KK><Body>`):
-  1. Require at least 5 characters (`97` + 2-digit `KK` + >=1 body char), max 25 characters total.
+  1. Require total length `5..25` characters (`97` + 2-digit `KK` + raw `<Body>`).
   2. Extract `kk = int.parse(ro.substring(2, 4))` (must be 2 ASCII digits in `02..98`).
-  3. Strip hyphens (`-`) and spaces from `<Body>`, convert uppercase ASCII letters `A–Z` to `10–35` per ISO 7064 MOD 97-10 (reject any non-alphanumeric characters remaining).
-  4. Compute `expectedKK = 98 - ((BigInt.parse(numericBody) * BigInt.from(100)) % BigInt.from(97)).toInt()`.
-  5. Reject with `invalid_reference` if `kk != expectedKK`.
+  3. Strip removable separators (hyphens `-` and spaces) from `<Body>` (note: Ref. [1] Annex 1 specifies omitting dashes when generating model-97 references, while Erwin defensively normalizes legacy separators).
+  4. **Post-Normalization Non-Empty & Character Check (Mandatory before `BigInt.parse`):** Require `normalizedBody.isNotEmpty` AND `^[0-9A-Z]+$` on `normalizedBody`. If the body contained only removable separators (e.g., `RO:9712---` or `RO:9712   `) or any disallowed characters, return `invalid_reference` immediately — NEVER pass an empty string to `BigInt.parse`.
+  5. Convert uppercase ASCII letters `A–Z` to `10–35` per ISO 7064 MOD 97-10 to produce `numericBody`.
+  6. Compute `expectedKK = 98 - ((BigInt.parse(numericBody) * BigInt.from(100)) % BigInt.from(97)).toInt()`.
+  7. Reject with `invalid_reference` if `kk != expectedKK`.
 - When `RO` begins with model `00` (unstructured reference), validate max length 25 and allowed characters without MOD-97 check.
 
-#### Serbian Decimal Comma Amount Parsing Invariant (`I` tag)
-- Input example: `I:RSD1500,50`
+#### Serbian Decimal Comma Amount Parsing Invariant (`I` tag, Ref. [1] Annex 1 & Recommendations item 12)
+- Input examples: `I:RSD1500,50` (prefilled positive amount), `I:RSD0,00` or `I:RSD0,` (valid no-prefilled-amount representation).
 - Steps:
-  1. Verify exact uppercase prefix `RSD`.
-  2. Split remainder on `,` — MUST contain exactly one `,`.
-  3. Integer part: MUST match `^(0|[1-9][0-9]{0,11})$` (forbids leading zeros like `001500` while permitting single `0` for sub-unit amounts such as `RSD0,50`, no signs, no spaces, max 12 integer digits).
-  4. Fractional part: MUST match `^[0-9]{0,2}$` (right-pad with `'0'` to length 2: `""` -> `"00"`, `"5"` -> `"50"`, `"50"` -> `"50"`).
-  5. Compute `minorUnits = int.parse(intPart) * 100 + int.parse(fracPartPadded)` (range `1` to `99,999,999,999,999`).
-  6. Reject if `minorUnits <= 0`.
+  1. Verify tag `I` is present in `K:PR` (if absent, reject with `missing_required_tag`).
+  2. Verify total value length is `5..18` characters and starts with exact uppercase prefix `RSD`.
+  3. Split remainder on `,` — MUST contain exactly one `,`.
+  4. Integer part: MUST match `^(0|[1-9][0-9]{0,11})$` (forbids leading zeros like `001500` or `00` while permitting single `0` for sub-unit amounts such as `RSD0,50` and zero-amount representations `RSD0,00` / `RSD0,0` / `RSD0,`; no signs, no spaces, max 12 integer digits).
+  5. Fractional part: MUST match `^[0-9]{0,2}$` (right-pad with `'0'` to length 2: `""` -> `"00"`, `"5"` -> `"50"`, `"50"` -> `"50"`).
+  6. Compute `minorUnits = int.parse(intPart) * 100 + int.parse(fracPartPadded)` (range `0` to `99,999,999,999,999`).
+  7. If `minorUnits == 0` (i.e., `RSD0,00`, `RSD0,0`, or `RSD0,`): return `amountMinorUnits: null`, `currency: "RSD"`, `offlineAmountAvailable: false` (valid no-prefilled-amount bill; review UI prompts manual amount entry).
+  8. If `minorUnits > 0`: return `amountMinorUnits: minorUnits`, `currency: "RSD"`, `offlineAmountAvailable: true`.
 - Float conversion (`double.parse`) is strictly forbidden.
 
 ---
 
 ### 2.2 Serbian eFiskalizacija Fiscal Receipt QR
 
-- **Primary Specification:** Tax Administration of the Republic of Serbia (*Poreska uprava Republike Srbije* — PURS), *Law on Fiscalization* (*Zakon o fiskalizaciji*, Official Gazette of RS No. 153/2020, 96/2021, 138/2022) and *TaxCore / SUF Technical Guide — Verification URL (`vl`) Specification* (v3, Ref. [2]).
+- **Primary Specification:** Tax Administration of the Republic of Serbia (*Poreska uprava Republike Srbije* — PURS), *Law on Fiscalization* (*Zakon o fiskalizaciji*, Official Gazette of RS No. 153/2020, 96/2021, 138/2022) and official PURS SUF / TaxCore documentation (*Create Verification URL*, *Verify Invoice*, and *Fiscalization APDU / Encrypted Internal Data*, Ref. [2]).
 - **Barcode Type:** QR Code (ISO/IEC 18004).
 - **Classification:** `fiscal_receipt` (specifically an **unverified offline verification URL candidate** until online verification is performed by user choice).
 - **Offline-Parseable:** **Partial (URL + TaxCore v3 structural check offline; authoritative total, merchant name, itemized lines, VAT breakdown, and cryptographic verification are online-only).**
 
-#### Verification URL Structure & Deterministic Validation Rules
+#### Verification URL Structure & Deterministic Validation Rules (Ref. [2] Create Verification URL)
 Production Serbian eFiskalizacija receipt QR codes encode an HTTPS verification URL hosted by the Tax Administration's Invoice Management System (SUF — *Sistem za upravljanje fiskalizacijom*):
 
 ```text
@@ -135,19 +146,44 @@ https://suf.purs.gov.rs/v/?vl=<Base64Payload>
 
 Deterministic URL and token shape checks required in `#28`:
 1. **Allowlisted Origin & Path:** Exact scheme `https`, exact host `suf.purs.gov.rs`, exact path `/v/`, no credentials, no fragment. Reject `suf.sandbox.suf.purs.gov.rs` as non-production (`untrusted_host`).
-2. **Single `vl` Query Parameter:** Parse raw query pairs and require **exactly one** `vl` parameter with non-empty value. Reject missing/empty `vl` (`invalid_receipt_url`) and reject duplicate `vl` parameters such as `?vl=AAA&vl=BBB` (`duplicate_query_param`).
-3. **Base64 Integrity:** After single URI percent-decoding of the `vl` value, require valid Base64 decoding (reject malformed padding or non-Base64 characters with `invalid_base64`).
-4. **TaxCore v3 Structural Floor:** Decoded binary payload MUST be at least **312 bytes** (40-byte fixed v3 header + variable buyer ID / encrypted internal data + 256-byte RSA-2048 signature + 16-byte trailing hash) and begin with a recognized version byte (`0x03` for v3). Reject valid Base64 that decodes to truncated or non-TaxCore bytes with `invalid_receipt_structure`.
+2. **Raw Query Parsing, Percent-Escape Validation & Decoded-Key Duplicate Rejection:**
+   - Do **NOT** call `Uri.queryParameters` directly (which silently collapses duplicate keys).
+   - Split raw `uri.query` on `&` into raw `key=value` pairs (reject empty segments or pairs without `=`).
+   - Explicitly validate percent-encoding on **both** raw key and raw value before decoding: reject any malformed percent escape (e.g., `%`, `%2`, `%ZZ`, or invalid UTF-8 percent sequence) with `invalid_percent_encoding`.
+   - Percent-decode each key **once** (`Uri.decodeQueryComponent`) and compare **decoded keys** in a `Set<String>` BEFORE collapsing to a map, so duplicates including percent-encoded aliases (e.g., `?vl=AAA&vl=BBB` or `?vl=AAA&%76l=BBB`) are rejected with `duplicate_query_param`.
+   - Require **exactly one** parameter whose decoded key is `vl` with a non-empty decoded value, and reject missing/empty `vl` or extra unrecognized query parameters with `invalid_receipt_url`.
+3. **Strict Base64 Integrity:** Decode the single-percent-decoded `vl` value using strict standard Base64 (rejecting non-Base64 characters or malformed padding with `invalid_base64`).
+4. **TaxCore v3 Binary Layout, Variable-Field Bounds & Version Handling:**
+   - Fixed v3 header fields total **44 bytes** (`1 + 8 + 8 + 4 + 4 + 8 + 8 + 1 + 1 + 1 = 44`, offsets `0..43`), followed by variable `BuyerId` (`BuyerIdLength` bytes at offset `44..44+L-1`), variable `EncryptedInternalData` (`>= 0` bytes; typically 256 or 512 bytes per TaxCore SE personalization, Ref. [2]), and the fixed **272-byte** cryptographic tail (`256`-byte RSA-2048 `Signature` + `16`-byte `Hash`).
+   - **Minimum v3 Length Floor:** `bytes.length >= 316` (`44 + 0 + 0 + 272 = 316` bytes).
+   - **Version Check & Unsupported-Version Manual Fallback:** Read `version = bytes[0]`.
+     - If `version == 0x03`: read `buyerIdLength = bytes[43]` (`0..255`) and enforce the exact variable-field bounds check:
+       ```text
+       44 + buyerIdLength + 272 <= bytes.length
+       ```
+       (equivalently `buyerIdLength <= bytes.length - 316`, guaranteeing `BuyerId` fits strictly before the 272-byte `Signature + Hash` tail and `EncryptedInternalData` length `>= 0`). Reject any out-of-bounds length with `invalid_receipt_structure`.
+     - If `version != 0x03` (e.g., legacy v1/v2 or a future TaxCore v4+ format on the allowlisted `https://suf.purs.gov.rs/v/` origin): MUST NOT crash or assume v3 byte offsets; return `status: "rejected"`, `classification: null`, `errorCode: "unsupported_receipt_version"`, and route the user to Erwin's calm manual expense entry fallback (never fetching online silently).
 
-#### TaxCore v3 `vl` Binary Payload Layout vs. Erwin Offline Trust Boundary
+#### TaxCore v3 `vl` Binary Payload Layout vs. Erwin Offline Trust Boundary (Ref. [2])
 
-| Data Element | Present in TaxCore v3 `vl` Binary? | Offline-Readable? | Erwin `#28` Offline Policy |
-| --- | --- | --- | --- |
-| Verification URL (`https://suf.purs.gov.rs/v/?vl=...`) | N/A (Outer URL) | **Yes** | Validated against allowlist and stored as `verificationUrl` metadata. |
-| `Version` (1 B, `0x03`), `RequestedBy` UID (8 B), `SignedBy` UID (8 B), `TotalCounter` (4 B), `TransactionTypeCounter` (4 B) | **Yes** (fixed header) | **Yes** (unverified header bytes) | Used for structural validation (`version == 0x03`, minimum length >= 312 B). Not cryptographically authentic without online PKI check. |
-| `TotalAmount` (8 B, scaled by `10^4`), `SdcDateTime` (8 B, Unix ms), `InvoiceType` (1 B), `TransactionType` (1 B), `BuyerIdLength` (1 B) + `BuyerId` | **Yes** (fixed + var header) | **Header present, NOT cryptographically verified offline** | **Deliberately NOT auto-trusted as a confirmed total in `#28`.** Because the RSA-2048 signature cannot be verified offline against PURS revocation lists, `#28` sets `offlineAmountAvailable: false` and opens an editable draft visibly badged **"Fiscal Receipt (Unverified Offline Candidate)"** so the user enters/confirms the amount manually (or explicitly taps opt-in online verification). |
-| `EncryptedInternalData` (variable), `Signature` (256 B RSA-2048), `Hash` (16 B) | **Yes** (tail) | **No** (encrypted / requires PURS PKI) | Treated as opaque cryptographic payload; length checked structurally. |
-| Merchant trade name, store address, PIB, itemized products, VAT breakdown, payment method, revocation status | **No (Server-only)** | **No (Online-only)** | Absent from QR; obtainable only via explicit user-consented fetch to `https://suf.purs.gov.rs/v/`. |
+| Byte Offset | Size | Field | Offline-Readable? | Erwin `#28` Offline Policy |
+| --- | --- | --- | --- | --- |
+| N/A | Variable | Outer URL (`https://suf.purs.gov.rs/v/?vl=...`) | **Yes** | Validated against allowlist and stored as `verificationUrl` metadata. |
+| `0` | 1 B | `Version` (`0x03` for v3) | **Yes** (unverified) | Checked for `0x03`; other versions fail closed to manual fallback (`unsupported_receipt_version`). |
+| `1..8` | 8 B | `RequestedBy` UID (ASCII) | **Yes** (unverified) | Structural header only; not cryptographically authentic offline. |
+| `9..16` | 8 B | `SignedBy` UID (ASCII) | **Yes** (unverified) | Structural header only; not cryptographically authentic offline. |
+| `17..20` | 4 B | `TotalCounter` (`uint32`) | **Yes** (unverified) | Structural header only. |
+| `21..24` | 4 B | `TransactionTypeCounter` (`uint32`) | **Yes** (unverified) | Structural header only. |
+| `25..32` | 8 B | `TotalAmount` (scaled by `10^4`) | **Header present, NOT cryptographically verified offline** | **Deliberately NOT auto-trusted as a confirmed total in `#28`.** Because the RSA-2048 signature cannot be verified offline against PURS revocation lists, `#28` sets `offlineAmountAvailable: false` and opens an editable draft visibly badged **"Fiscal Receipt (Unverified Offline Candidate)"** so the user enters/confirms the amount manually (or explicitly taps opt-in online verification). |
+| `33..40` | 8 B | `SdcDateTime` (Unix ms) | **Header present, NOT verified offline** | Not auto-trusted offline. |
+| `41` | 1 B | `InvoiceType` (`uint8`) | **Yes** (unverified) | Structural header only. |
+| `42` | 1 B | `TransactionType` (`uint8`) | **Yes** (unverified) | Structural header only. |
+| `43` | 1 B | `BuyerIdLength` (`uint8`, `L`) | **Yes** (unverified) | Bounds-checked: MUST satisfy `44 + L + 272 <= bytes.length`. |
+| `44 .. 44+L-1` | `L` B | `BuyerId` (optional) | **Yes** (unverified) | Bounds-checked against tail; not trusted offline. |
+| `44+L .. N-273` | `>= 0` B | `EncryptedInternalData` (typically 256 or 512 B) | **No** (encrypted) | Opaque encrypted payload; non-negative length guaranteed by bounds check. |
+| `N-272 .. N-17` | 256 B | `Signature` (RSA-2048) | **No** (requires PURS PKI) | Opaque cryptographic tail; length verified structurally. |
+| `N-16 .. N-1` | 16 B | `Hash` (integrity digest) | **No** (requires PURS PKI) | Opaque cryptographic tail; length verified structurally. |
+| N/A | Server-only | Merchant trade name, store address, PIB, itemized products, VAT breakdown, payment method, revocation status | **No (Online-only)** | Absent from QR; obtainable only via explicit user-consented fetch to `https://suf.purs.gov.rs/v/`. |
 
 #### Offline-First Guarantee for Erwin
 1. A trusted host/path + structurally valid Base64 `vl` token identifies **only an unverified fiscal receipt URL candidate** — NEVER proof that a sale completed.
@@ -173,42 +209,42 @@ Priority 2 formats are scoped for incremental implementation in `#29`. Formats a
 | **Slovenia** | UPN QR (`UPNQR`) | QR Code | `payment_intent` | **Yes (Full)** | **Priority 2 (`#29`)** — Open ZBS spec, ISO-8859-2/UTF-8, EUR cents (Ref. [6]). |
 | **Switzerland / LI** | Swiss QR-bill (`SPC`) | QR Code | `payment_intent` | **Yes (Full)** | **Priority 2 (`#29`)** — Open SIX spec, CHF/EUR (Ref. [7]). |
 | **Montenegro** | EFI Fiscal Receipt (`mapr.tax.gov.me`) | QR Code | `fiscal_receipt` | **Partial (fragment-route `#/verify?...` carries `prc`/`crtd`/`tin`; merchant/items online-only)** | **Priority 2 (`#29`, candidate)** — Requires hash-fragment parsing; allowlisted host `mapr.tax.gov.me` (Ref. [8]). |
-| **Bosnia & Herzegovina** | Entity eFiskalizacija (RS / FBiH) | QR Code | `fiscal_receipt` | **Unverified / Online-only (entity-split)** | **Deferred** — No verified unified nationwide offline-parseable receipt or payment QR spec. |
-| **Albania** | e-Fiskalizimi (`efiskalizimi-app.tatime.gov.al`) | QR Code | `fiscal_receipt` | **Unverified / Online-only** | **Deferred** — No primary official URL schema verified for offline parsing yet. |
-| **Bulgaria** | NRA Ordinance N-18 Receipt QR | QR Code | `fiscal_receipt` | **Unverified / Online-only** | **Deferred** — Primary official NRA Annex 22 specification and test vectors not yet verified; no open national payment QR spec. |
-| **North Macedonia** | UJP Fiscal Receipt (`MojDDV`) | QR Code | `fiscal_receipt` | **Unverified / Online-only** | **Not Planned** — Lacks open offline-parseable specification. |
-| **Romania** | — (RoPay emerging) | QR Code | — | **No open spec** | **Not Planned** — No open offline-parseable consumer receipt or bill QR spec yet. |
-| **Greece** | AADE myDATA / e-Send; IRIS | QR Code | `fiscal_receipt` (AADE) | **Online-only / Closed** | **Not Planned** — No open offline-parseable receipt or bill QR spec. |
+| **Bosnia & Herzegovina** | Entity eFiskalizacija (RS / FBiH) | QR Code | `fiscal_receipt` | **Unverified (provisional)** | **Deferred** — Entity-split regimes; primary official QR specifications not yet verified. |
+| **Albania** | e-Fiskalizimi (`efiskalizimi-app.tatime.gov.al`) | QR Code | `fiscal_receipt` | **Unverified (provisional)** | **Deferred** — Primary official URL/QR schema not yet publicly verified for offline parsing. |
+| **Bulgaria** | NRA Ordinance N-18 Receipt QR | QR Code | `fiscal_receipt` | **Unverified (provisional)** | **Deferred** — Primary official NRA Ordinance N-18 Annex 22 specification and test vectors not yet verified. |
+| **North Macedonia** | UJP Fiscal Receipt (`MojDDV`) | QR Code | `fiscal_receipt` | **Unverified (provisional)** | **Deferred** — Primary official UJP receipt QR specification not yet publicly verified. |
+| **Romania** | RoPay (emerging) | QR Code | — | **Unverified (provisional)** | **Deferred** — Primary official consumer receipt or bill QR specification not yet publicly verified. |
+| **Greece** | AADE myDATA / e-Send; IRIS | QR Code | `fiscal_receipt` (AADE) | **Unverified (provisional)** | **Deferred** — Primary official AADE / IRIS QR payload specifications not yet publicly verified. |
 
 ---
 
 ### 3.2 Detailed Priority 2 Specifications (Verified Open Standards)
 
 #### A. EPC QR Code (SEPA Credit Transfer — `BCD`, Ref. [3])
-- **Primary Specification:** European Payments Council, *Quick Response Code: Guidelines to Enable the Data Capture for the Initiation of a SEPA Credit Transfer* (EPC069-12, v2.1 / v3.0, §4.1–§4.2).
-- **Barcode Type:** QR Code (max 331 bytes, ECC M).
+- **Primary Specification:** European Payments Council, *Quick Response Code: Guidelines to Enable the Data Capture for the Initiation of an SCT*, **EPC069-12 Version 3.1** (19 March 2024; superseding **Version 2.1**, 15 June 2016), §4.1 Element Specification Table & §4.2 Character Set Rules (Ref. [3]).
+- **Barcode Type:** QR Code (max 331 bytes, ECC M, Ref. [3] §3).
 - **Classification:** `payment_intent`.
-- **Supported vs. Deferred Charsets:** Erwin `#29` supports **Charset `1` (UTF-8)** directly. Legacy charsets `2`–`8` (ISO 8859-1/2/4/5/7/10/15) are **explicitly deferred** and rejected with `unsupported_charset`.
-- **Structure (EPC069-12 §4.1):** Newline-delimited (`\n` or `\r\n`), up to 12 lines, with **NO trailing line separator after the last populated element**:
+- **Supported vs. Deferred Charsets & Pre-UTF-8 Inspection:** Erwin `#29` supports **Charset `1` (UTF-8)** directly (Ref. [3] §4.2). Legacy charsets `2`–`8` (ISO 8859-1/2/4/5/7/10/15) are **explicitly deferred** and rejected with `unsupported_charset`. As mandated in Section 1.1 item 2, when raw scanner bytes are provided, the ASCII 3-line EPC header (`BCD`, version, charset) MUST be inspected **after the byte cap and before strict UTF-8 decoding** so genuine legacy non-UTF-8 EPC payloads deterministically return `unsupported_charset` rather than `invalid_utf8`.
+- **Structure (Ref. [3] EPC069-12 v3.1 §4.1 Element Specification Table):** Newline-delimited (`\n` or `\r\n`), up to 12 lines, with **NO trailing line separator after the last populated element**:
   1. `BCD` (Service Tag, mandatory)
   2. `001` or `002` (Version, mandatory)
-  3. Character Set: `1` (UTF-8, supported in `#29`; `2`–`8` deferred -> `unsupported_charset`)
+  3. Character Set: `1` (UTF-8, supported in `#29`; `2`–`8` deferred -> `unsupported_charset`, Ref. [3] §4.2)
   4. `SCT` (Identification, mandatory)
-  5. BIC (8 or 11 chars): **mandatory in version `001`**; in **version `002`**, **optional for EEA IBANs** and **mandatory for non-EEA SEPA IBANs** (e.g., `CH`, `GB`, `MC`, `SM`, `AD`, `VA`, `GI`).
+  5. BIC (8 or 11 chars): **mandatory in version `001`**; in **version `002`**, **optional for EEA IBANs** and **mandatory for SEPA payment transactions involving SCT scheme participants from non-EEA countries** (e.g., `CH`, `GB`, `MC`, `SM`, `AD`, `VA`, `GI`, per **EPC069-12 v3.1 §4.1 Element Specification Table, element `BIC` / AT-C002**, and **EPC069-12 v2.1 §4.1, element `BIC` / AT-23 Footnote 1**).
   6. Beneficiary Name (mandatory, max 70 chars)
   7. Beneficiary IBAN (mandatory, valid ISO 13616 MOD-97 IBAN, max 34 chars)
-  8. Amount (optional): `EUR` + decimal with **dot (`.`)** (e.g., `EUR42.75`, range `EUR0.01`–`EUR999999999.99`, max 2 decimals -> integer euro-cents)
+  8. Amount (optional): `EUR` + decimal with **dot (`.`)** (e.g., `EUR42.75`, range `EUR0.01`–`EUR999999999.99`, max 2 decimals -> integer euro-cents, Ref. [3] §4.1)
   9. Purpose (optional, 4-char ISO 20022 code)
   10. Structured Remittance Reference (optional, ISO 11649, max 35 chars; mutually exclusive with line 11)
   11. Unstructured Remittance Text (optional, max 140 chars; mutually exclusive with line 10)
   12. Beneficiary-to-Originator Information (optional, max 70 chars)
 
 #### B. Croatian HUB-3A (`HRVHUB30`, Ref. [4])
-- **Primary Specification:** Croatian Banking Association (*Hrvatska udruga banaka* — HUB), *HUB 3A 2D Barcode Specification (PDF417)* (EUR adaptation, 2023).
+- **Primary Specification:** Croatian Banking Association (*Hrvatska udruga banaka* — HUB), *Format zapisa PDF417 2D bar-koda prema HUB 3 standardu (EUR)* (§2–§3 Field Table, Ref. [4]).
 - **Barcode Type:** **PDF417 2D stacked barcode (NOT a QR code).**
   - **Scanner Implication:** The Flutter camera module MUST enable `BarcodeFormat.pdf417` alongside `BarcodeFormat.qrCode`, and the scan overlay should guide users for wide rectangular barcodes.
 - **Classification:** `payment_intent`.
-- **Structure:** Newline-delimited (`\n`, LF), UTF-8, 14 lines:
+- **Structure (Ref. [4] §2–§3, Figure 2 — Header + 13 data fields):** Newline-delimited (`\n`, LF), UTF-8, 14 lines:
   1. Header: `HRVHUB30` (fixed)
   2. Currency: `EUR` (3 chars; reject deprecated `HRK` or flag unsupported currency)
   3. Amount: **15-digit zero-padded integer in euro-cents** (e.g., `000000000012345` -> `12345` minor units = `123.45 EUR`; `000000000000000` = unspecified; capped at `99,999,999,999,999` minor units)
@@ -255,15 +291,15 @@ Priority 2 formats are scoped for incremental implementation in `#29`. Formats a
   20. Control Sum: 3-digit zero-padded sum of character lengths of lines 1–19 including each trailing `\n` (computed strictly over lines 1–19 even if a trailing `\n` follows line 20).
 
 #### D. Swiss QR-bill (`SPC`, Ref. [7])
-- **Primary Specification:** SIX Interbank Clearing AG, *Swiss Implementation Guidelines QR-bill* (v2.2 / v2.3, §4.2–§4.3).
+- **Primary Specification:** SIX Interbank Clearing AG, *Swiss Implementation Guidelines QR-bill*, **Version 2.3** (valid from 21 November 2025, §4.2 Data Structure & §4.3 Field Validation Rules; replacing v2.2 of 22 February 2021, Ref. [7]). Note: from 21 November 2025 (v2.3), only structured address type `S` is permitted on newly issued bills; parsers may optionally tolerate legacy v2.2 `K` addresses on older invoices.
 - **Barcode Type:** QR Code (UTF-8, ECC M).
 - **Classification:** `payment_intent`.
-- **Structure:** Newline-delimited (`\r\n` or `\n`), structured 31+ lines:
+- **Structure (Ref. [7] §4.2–§4.3):** Newline-delimited (`\r\n` or `\n`), structured 31+ lines:
   - Line 1: `SPC` (fixed)
   - Line 2: `0200` (fixed version)
   - Line 3: `1` (UTF-8)
   - Line 4: Creditor IBAN / QR-IBAN (`CH` or `LI`, 21 chars, MOD-97 validated)
-  - Lines 5–11: Creditor Address (`S` structured or `K` combined + Name, Street/Line1, Building/Line2, Postal Code, City, Country)
+  - Lines 5–11: Creditor Address (`S` structured per v2.3, or legacy `K` combined + Name, Street/Line1, Building/Line2, Postal Code, City, Country)
   - Lines 12–18: Ultimate Creditor (reserved/empty)
   - Line 19: Amount (optional, dot `.` decimal, 2 fractional digits -> integer minor units, max `999999999.99`)
   - Line 20: Currency (`CHF` or `EUR`)
@@ -275,17 +311,19 @@ Priority 2 formats are scoped for incremental implementation in `#29`. Formats a
   - Lines 32+: Optional billing info / alternative procedures
 
 #### E. Montenegrin EFI Fiscal Receipt QR (`mapr.tax.gov.me`, Ref. [8])
-- **Primary Specification:** Revenue and Customs Administration of Montenegro (*Uprava prihoda i carina Crne Gore*), *Electronic Fiscalization (EFI) Functional & Technical Specification — Invoice Verification QR Code*.
+- **Primary Specification:** Tax Administration / Revenue and Customs Administration of Montenegro, *Fiscalization Service — Functional Specification* (*Fiskalni Servis – Funkcionalna specifikacija*, v1.0, QR Code Verification section) and *Montenegro EFI Technical Overview* (v1.0, `#/verify` QR URL parameter table, Ref. [8]).
 - **Barcode Type:** QR Code.
 - **Classification:** `fiscal_receipt` (unverified offline candidate).
-- **URL Structure (Hash-Fragment Route!):**
+- **URL Structure (Hash-Fragment Route, Ref. [8]):**
   ```text
   https://mapr.tax.gov.me/ic/#/verify?iic=<32hex>&tin=<PIB>&crtd=<ISO8601>&ord=<int>&bu=<code10>&cr=<code10>&sw=<code10>&prc=<decimal_eur>
   ```
-- **Fragment-Route Parsing Rule (Critical):** The parameters `iic`, `tin`, `crtd`, `ord`, `bu`, `cr`, `sw`, and `prc` sit inside the **URL hash fragment after `#`** (`#/verify?...`), **NOT** in standard `Uri.queryParameters` (which will be empty!). Parsers MUST:
-  1. Validate `uri.scheme == 'https'`, `uri.host == 'mapr.tax.gov.me'`, `uri.path == '/ic/'`, and no credentials.
-  2. Extract `uri.fragment` and verify it starts with `/verify?`.
-  3. Parse the substring after `/verify?` with `Uri.splitQueryString` (rejecting duplicate keys and validating `prc` as a positive dot-decimal EUR amount into integer euro-cents).
+- **Fragment-Route Parsing Rule (Critical):** The parameters `iic`, `tin`, `crtd`, `ord`, `bu`, `cr`, `sw`, and `prc` sit inside the **URL hash fragment after `#`** (`#/verify?...`), **NOT** in standard `Uri.queryParameters` (which will be empty!). Furthermore, parsers MUST **NOT** call `Uri.splitQueryString` (because it returns a `Map<String, String>` and silently collapses/discards duplicate keys). Parsers MUST:
+  1. Validate `uri.scheme == 'https'`, `uri.host == 'mapr.tax.gov.me'`, `uri.path == '/ic/'`, no credentials, and empty `uri.query`.
+  2. Extract raw `uri.fragment` and verify it starts with `/verify?`.
+  3. Split the raw substring after `/verify?` on `&` into raw `key=value` pairs without collapsing them (reject empty segments or pairs missing `=`).
+  4. Validate percent-encoding on each raw key and value (reject malformed `%` escapes with `invalid_percent_encoding`), percent-decode each key **once** (`Uri.decodeQueryComponent`), and track seen decoded keys in a `Set<String>`. If any decoded key appears more than once (including percent-encoded aliases such as `prc` and `%70rc`), reject immediately with `duplicate_query_param` **before** mapping fields.
+  5. Validate required parameters (`iic`, `tin`, `crtd`, `ord`, `bu`, `cr`, `sw`, `prc`) and parse `prc` as a positive dot-decimal EUR amount into integer euro-cents.
 - **Online-Only:** Merchant display name, store address, and line items require online verification at `mapr.tax.gov.me` (never fetched silently).
 
 ---
@@ -354,6 +392,14 @@ Every fixture MUST specify **exactly one** payload source (`rawPayload` OR `rawP
               "classification": { "enum": ["payment_intent", "fiscal_receipt"] }
             }
           }
+        },
+        {
+          "if": { "properties": { "status": { "enum": ["rejected", "unsupported"] } } },
+          "then": {
+            "properties": {
+              "classification": { "const": null }
+            }
+          }
         }
       ],
       "properties": {
@@ -379,7 +425,7 @@ Every fixture MUST specify **exactly one** payload source (`rawPayload` OR `rawP
 }
 ```
 
-### 4.2 Sanitized Synthetic Fixtures (12 Examples: 7 Valid, 5 Malformed/Malicious)
+### 4.2 Sanitized Synthetic Fixtures (16 Examples: 8 Valid, 8 Malformed/Malicious)
 
 All account numbers, IBANs, Model-97 references, and TaxCore v3 structural payloads below are strictly synthetic and mathematically valid under their respective checksum/layout rules.
 
@@ -432,11 +478,34 @@ All account numbers, IBANs, Model-97 references, and TaxCore v3 structural paylo
     }
   },
   {
+    "id": "nbs_ips_valid_no_prefilled_amount",
+    "description": "Valid NBS IPS QR (K:PR) with mandatory tag I set to NBS Annex 1 no-prefilled-amount zero representation (RSD0,00); parsed as payment_intent with null amount and manual entry fallback.",
+    "format": "nbs_ips_qr",
+    "barcodeType": "qr",
+    "rawPayload": "K:PR|V:01|C:1|R:265000000000012326|N:Primer Udruzenje\nBeograd|I:RSD0,00|SF:289|S:Dobrovoljna uplata",
+    "expected": {
+      "status": "parsed",
+      "classification": "payment_intent",
+      "errorCode": null,
+      "merchantName": "Primer Udruzenje",
+      "recipientAccount": "265000000000012326",
+      "amountMinorUnits": null,
+      "currency": "RSD",
+      "description": "Dobrovoljna uplata",
+      "reference": null,
+      "verificationUrl": null,
+      "offlineAmountAvailable": false,
+      "requiresUserConsentForNetwork": false,
+      "networkFetchAttempted": false,
+      "autoExecutePayment": false
+    }
+  },
+  {
     "id": "rs_efiskalizacija_url_candidate_offline_fallback",
-    "description": "Valid Serbian eFiskalizacija HTTPS verification URL with synthetic 332-byte TaxCore v3-shaped Base64 payload; recognized as an unverified fiscal_receipt URL candidate with zero network calls and manual offline amount fallback.",
+    "description": "Valid Serbian eFiskalizacija HTTPS verification URL with synthetic 332-byte TaxCore v3-shaped Base64 payload (44-byte fixed header with Version=0x03 and BuyerIdLength=0, 16-byte EncryptedInternalData, 256-byte Signature, 16-byte Hash; 44+0+272=316<=332); recognized as an unverified fiscal_receipt URL candidate with zero network calls and manual offline amount fallback.",
     "format": "rs_efiskalizacija",
     "barcodeType": "qr",
-    "rawPayload": "https://suf.purs.gov.rs/v/?vl=A1RFU1QwMDAxVEVTVDAwMDIAAAABAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D",
+    "rawPayload": "https://suf.purs.gov.rs/v/?vl=A1RFU1QwMDAxVEVTVDAwMDIBAAAAAQAAAMDh5AAAAAAAAJY%2BRp0BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D",
     "expected": {
       "status": "parsed",
       "classification": "fiscal_receipt",
@@ -447,7 +516,7 @@ All account numbers, IBANs, Model-97 references, and TaxCore v3 structural paylo
       "currency": "RSD",
       "description": null,
       "reference": null,
-      "verificationUrl": "https://suf.purs.gov.rs/v/?vl=A1RFU1QwMDAxVEVTVDAwMDIAAAABAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D",
+      "verificationUrl": "https://suf.purs.gov.rs/v/?vl=A1RFU1QwMDAxVEVTVDAwMDIBAAAAAQAAAMDh5AAAAAAAAJY%2BRp0BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D",
       "verifiedOnline": false,
       "offlineAmountAvailable": false,
       "requiresUserConsentForNetwork": true,
@@ -621,8 +690,31 @@ All account numbers, IBANs, Model-97 references, and TaxCore v3 structural paylo
     }
   },
   {
+    "id": "malformed_nbs_ips_missing_amount_tag",
+    "description": "Invalid counterpart to nbs_ips_valid_no_prefilled_amount: K:PR payload omitting mandatory tag I (NBS Recommendations item 12) must be rejected with missing_required_tag.",
+    "format": "nbs_ips_qr",
+    "barcodeType": "qr",
+    "rawPayload": "K:PR|V:01|C:1|R:265000000000012326|N:Primer Udruzenje|SF:289|S:Missing I tag",
+    "expected": {
+      "status": "rejected",
+      "classification": null,
+      "errorCode": "missing_required_tag",
+      "merchantName": null,
+      "recipientAccount": null,
+      "amountMinorUnits": null,
+      "currency": null,
+      "description": null,
+      "reference": null,
+      "verificationUrl": null,
+      "offlineAmountAvailable": false,
+      "requiresUserConsentForNetwork": false,
+      "networkFetchAttempted": false,
+      "autoExecutePayment": false
+    }
+  },
+  {
     "id": "malformed_rs_efiskalizacija_invalid_structure",
-    "description": "Allowlisted eFiskalizacija host/path with valid Base64 ('Hello', 5 bytes) that fails TaxCore v3 structural length/version validation.",
+    "description": "Allowlisted eFiskalizacija host/path with valid Base64 ('Hello', 5 bytes) that fails TaxCore v3 minimum-length gate (<316 bytes).",
     "format": "rs_efiskalizacija",
     "barcodeType": "qr",
     "rawPayload": "https://suf.purs.gov.rs/v/?vl=SGVsbG8%3D",
@@ -630,6 +722,52 @@ All account numbers, IBANs, Model-97 references, and TaxCore v3 structural paylo
       "status": "rejected",
       "classification": null,
       "errorCode": "invalid_receipt_structure",
+      "merchantName": null,
+      "recipientAccount": null,
+      "amountMinorUnits": null,
+      "currency": null,
+      "description": null,
+      "reference": null,
+      "verificationUrl": null,
+      "offlineAmountAvailable": false,
+      "requiresUserConsentForNetwork": false,
+      "networkFetchAttempted": false,
+      "autoExecutePayment": false
+    }
+  },
+  {
+    "id": "malformed_rs_efiskalizacija_buyer_id_out_of_bounds",
+    "description": "Allowlisted eFiskalizacija URL with valid Base64, 316-byte length (passes >=316 minimum), and Version=0x03, but BuyerIdLength=16 at offset 43 so 44+16+272=332>316; must be rejected with invalid_receipt_structure.",
+    "format": "rs_efiskalizacija",
+    "barcodeType": "qr",
+    "rawPayload": "https://suf.purs.gov.rs/v/?vl=A1RFU1QwMDAxVEVTVDAwMDIBAAAAAQAAAMDh5AAAAAAAAJY%2BRp0BAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D%3D",
+    "expected": {
+      "status": "rejected",
+      "classification": null,
+      "errorCode": "invalid_receipt_structure",
+      "merchantName": null,
+      "recipientAccount": null,
+      "amountMinorUnits": null,
+      "currency": null,
+      "description": null,
+      "reference": null,
+      "verificationUrl": null,
+      "offlineAmountAvailable": false,
+      "requiresUserConsentForNetwork": false,
+      "networkFetchAttempted": false,
+      "autoExecutePayment": false
+    }
+  },
+  {
+    "id": "malformed_me_efi_duplicate_fragment_param",
+    "description": "Montenegro EFI hash-fragment URL containing a repeated prc parameter; must reject duplicate decoded keys before field mapping instead of collapsing them via Uri.splitQueryString.",
+    "format": "me_efi_qr",
+    "barcodeType": "qr",
+    "rawPayload": "https://mapr.tax.gov.me/ic/#/verify?iic=EA26D5BE7F45827026108F825A8A512B&tin=91806031&crtd=2026-04-12T13:50:13%2B02:00&ord=6&bu=bg517kw842&cr=xb131ap287&sw=gz434bv927&prc=19.90&prc=1.00",
+    "expected": {
+      "status": "rejected",
+      "classification": null,
+      "errorCode": "duplicate_query_param",
       "merchantName": null,
       "recipientAccount": null,
       "amountMinorUnits": null,
@@ -674,22 +812,25 @@ All account numbers, IBANs, Model-97 references, and TaxCore v3 structural paylo
 
 ## 5. Primary Official References
 
-1. **[1] National Bank of Serbia (NBS) — NBS IPS QR Code (`K:PR`):**  
-   *Decision on General Rules for Executing Instant Credit Transfers* (*Odluka o opštim pravilima za izvršavanje instant transfera odobrenja*, Official Gazette of RS No. 65/2018, as amended) and Annex: *Technical Specification for Preparation and Printing of NBS IPS QR Code on Bills/Invoices* (*Tehnička specifikacija za pripremu i štampanje NBS IPS QR koda*, §2–§4, official NBS IPS documentation at `https://ips.nbs.rs/sr/qr-validacija-generisanje/tehnicka-dokumentacija`).
-2. **[2] Tax Administration of the Republic of Serbia (PURS) — eFiskalizacija & TaxCore `vl` Format:**  
-   *Law on Fiscalization* (*Zakon o fiskalizaciji*, Official Gazette of RS No. 153/2020, 96/2021, 138/2022) and *Technical Guide for eFiskalizacija / TaxCore Verification URL Specification* (v3 `vl` parameter binary structure, official PURS TAP documentation at `https://tap.sandbox.suf.purs.gov.rs/Help/view/167629436/Verification-URL`).
-3. **[3] European Payments Council (EPC) — SEPA Credit Transfer QR Code:**  
-   *Quick Response Code: Guidelines to Enable the Data Capture for the Initiation of a SEPA Credit Transfer*, Document **EPC069-12** (Version 2.1 / Version 3.0, §4.1 Element Specification & §4.2 Character Set Rules, `https://www.europeanpaymentscouncil.eu/document-library/guidance-documents/quick-response-code-guidelines-enable-data-capture-initiation`).
-4. **[4] Croatian Banking Association (HUB) — HUB-3A 2D Barcode:**  
-   *HUB 3A 2D Barcode Specification (PDF417)* (EUR adaptation, 2023, Field Table & Line-by-Line Layout, `https://www.hub.hr/hr/hub-3a`).
-5. **[5] Tax Administration of the Republic of Croatia — Fiskalizacija QR Code:**  
-   *Technical Specification for Users — Fiscalization in Cash Transactions* (*Tehnička specifikacija za korisnike — Fiskalizacija u prometu gotovinom*, QR Code Verification URL `/rn` specification, `https://www.porezna-uprava.hr/HR_Fiskalizacija/Stranice/Fiskalizacija.aspx`).
-6. **[6] Bank Association of Slovenia (ZBS) — UPN QR:**  
-   *Technical Standard for UPN QR Form* (*Tehnični standard za obrazec UPN QR*, §3 Record Structure & §4 Control Sum Calculation, `https://www.upn-qr.si/uploads/files/NavodilaZaProgramerjeUPNQR.pdf`).
-7. **[7] SIX Interbank Clearing AG — Swiss QR-bill:**  
-   *Swiss Implementation Guidelines QR-bill*, Version 2.2 / 2.3 (§4.2 Data Structure & §4.3 Field Validation Rules, `https://www.paymentstandards.ch/en/home/standardization/iso-20022/swiss-implementation-guidelines.html`).
-8. **[8] Revenue and Customs Administration of Montenegro — EFI:**  
-   *Electronic Fiscalization (EFI) Functional and Technical Specification — Invoice Verification QR Code* (`#/verify` fragment-route parameters, `https://www.gov.me/upc`).
+1. **[1] National Bank of Serbia (NBS) — NBS IPS QR Code (`K:PR`):**
+   - *Decision on General Rules on Instant Credit Transfers* (*Odluka o opštim pravilima za izvršavanje instant transfera odobrenja*, Official Gazette of RS No. 65/2018, 78/2018, 20/2019, 125/2020), **Annex 1: Standardised Two-Dimensional Code (QR Quick Response)** (Table 1 tag definitions, Tag `I` amount & `RSD0,00`/`RSD0,` rule, Tag `RO` model-97 rule; official PDF: `https://www.nbs.rs/export/sites/NBS_site/documents-eng/propisi/propisi-ps/instant_odobrenja_e_201810_prilog.pdf`).
+   - *NBS Recommendations for Preparation and Validation of NBS IPS QR Code* (Version 2, items 2, 7, 12 — `K:PR` mandatory Tag `I` 5–18 chars; official English PDF: `https://ips.nbs.rs/PDF/pdfPreporukeValidacijaEng.pdf`, Serbian PDF: `https://ips.nbs.rs/PDF/pdfPreporukeValidacija.pdf`).
+2. **[2] Tax Administration of the Republic of Serbia (PURS) — eFiskalizacija & TaxCore `vl` Format:**
+   - *Law on Fiscalization* (*Zakon o fiskalizaciji*, Official Gazette of RS No. 153/2020, 96/2021, 138/2022).
+   - *PURS SUF / TaxCore Official Documentation — Create Verification URL* (`https://tap.suf.purs.gov.rs/help/view/1920647237/Create-Verification-URL/en-US`), *Verify Invoice* (`https://tap.suf.purs.gov.rs/help/view/1342300506/Verify-Invoice/en-US`), and *TaxCore Fiscalization APDU & Encrypted Internal Data* (`https://tap.sandbox.taxcore.online/help/view/1060897340/Fiscalization/en-US`).
+3. **[3] European Payments Council (EPC) — SEPA Credit Transfer QR Code:**
+   - *Quick Response Code: Guidelines to Enable the Data Capture for the Initiation of an SCT*, **EPC069-12 Version 3.1** (issued & effective 19 March 2024, §4.1 Element Specification Table including AT-C002 non-EEA BIC rule and trailing-separator rule, §4.2 Character Sets; official PDF: `https://www.europeanpaymentscouncil.eu/sites/default/files/kb/file/2024-03/EPC069-12%20v3.1%20Quick%20Response%20Code%20-%20Guidelines%20to%20Enable%20the%20Data%20Capture%20for%20the%20Initiation%20of%20an%20SCT.pdf`) and **Version 2.1** (15 June 2016, §4.1 AT-23 Footnote 1; official PDF: `https://www.europeanpaymentscouncil.eu/sites/default/files/KB/files/EPC069-12%20v2.1%20Quick%20Response%20Code%20-%20Guidelines%20to%20Enable%20the%20Data%20Capture%20for%20the%20Initiation%20of%20a%20SCT.pdf`).
+4. **[4] Croatian Banking Association (HUB) — HUB-3A 2D Barcode:**
+   - *Format zapisa PDF417 2D bar-koda prema HUB 3 standardu (EUR)* (§2–§3 Field Table & Figure 2; official PDF: `https://www.hub.hr/sites/default/files/inline-files/2DBK_EUR_Uputa_1.pdf`).
+5. **[5] Tax Administration of the Republic of Croatia — Fiskalizacija QR Code:**
+   - *Fiskalizacija — Tehnička specifikacija za korisnike*, **Version 2.0** (QR Code `/rn` URL format for `jir`/`zki`, `datv`, `izn`; official PDF: `https://porezna-uprava.gov.hr/UserDocsImages/arhiva/HR_Fiskalizacija/Documents/Fiskalizacija%20-%20Tehnicka%20specifikacija%20za%20korisnike_v2.0.pdf`) and **Version 2.7** (21 July 2026; official PDF: `https://porezna-uprava.gov.hr/UserDocsImages/Fiskalizacija/Tehni%C4%8Dke%20specifikacije/Fiskalizacija%20-%20Tehnicka%20specifikacija%20za%20korisnike_v2.7%20(21.07.2026.).pdf`).
+6. **[6] Bank Association of Slovenia (ZBS) — UPN QR:**
+   - *Navodila za programerje — Tehnični standard za obrazec UPN QR* (§3 Record Structure & §4 Control Sum Calculation; official PDF: `https://www.upn-qr.si/uploads/files/NavodilaZaProgramerjeUPNQR.pdf`).
+7. **[7] SIX Interbank Clearing AG — Swiss QR-bill:**
+   - *Swiss Implementation Guidelines QR-bill*, **Version 2.3** (valid from 21 November 2025, §4.2 Data Structure & §4.3 Field Validation Rules; official PDF: `https://www.six-group.com/dam/download/banking-services/standardization/qr-bill/ig-qr-bill-v2.3-en.pdf`).
+8. **[8] Tax Administration / Revenue and Customs Administration of Montenegro — EFI:**
+   - *Fiscalization Service — Functional Specification* (*Fiskalni Servis – Funkcionalna specifikacija*, Version 1.0, QR Code Verification section; official Government of Montenegro PDF: `https://wapi.gov.me/download/ba79970b-b6ac-48b5-b034-d5ce6230dcab?version=1.0`).
+   - *Montenegro Electronic Fiscalization (EFI) Technical Overview* (Version 1.0, QR URL `#/verify` query parameter table `iic`/`tin`/`crtd`/`ord`/`bu`/`cr`/`sw`/`prc`; official Government of Montenegro document: `https://wapi.gov.me/download-preview/250128d9-1e8c-4a5f-a394-b5543d75e601?version=1.0`).
 
 ---
 
@@ -699,11 +840,14 @@ Every parser implementation in `#28` (Serbian Priority 1) and `#29` (Balkan & Eu
 
 1. **Registry & Determinism (`QrPayloadParserRegistry`):**
    - Pure Dart functions with zero Flutter UI imports and zero network/disk side effects.
-   - Shared pre-parser gate enforces the 4,096-byte length cap, UTF-8/control-char/bidi sanitization, and scheme checks before dispatching to format parsers.
+   - Shared pre-parser gate enforces the 4,096-byte length cap, pre-UTF-8 ASCII header probe (EPC charset `2`–`8` / UPN ISO-8859-2 transcoding when raw bytes are supplied), strict UTF-8/control-char/bidi sanitization, and scheme checks before dispatching to format parsers.
    - Parsers are tried in deterministic priority order; ambiguous or partially valid payloads MUST fail closed (`rejected`), never silently misclassify.
-2. **Strict Classification Preservation:**
-   - `nbs_ips_qr`, `epc_sepa_qr`, `hr_hub3a`, `si_upn_qr`, and `ch_qr_bill` MUST ALWAYS return `classification = payment_intent`.
-   - `rs_efiskalizacija`, `me_efi_qr`, and `hr_fiskalizacija` MUST ALWAYS return `classification = fiscal_receipt`.
+2. **Strict Classification Preservation (Scoped to Successful `parsed` Results):**
+   - **On successful `parsed` results (`status == "parsed"`):**
+     - `nbs_ips_qr`, `epc_sepa_qr`, `hr_hub3a`, `si_upn_qr`, and `ch_qr_bill` MUST ALWAYS return `classification = payment_intent`.
+     - `rs_efiskalizacija`, `me_efi_qr`, and `hr_fiskalizacija` MUST ALWAYS return `classification = fiscal_receipt`.
+   - **On `rejected` and `unsupported` results (`status == "rejected"` or `status == "unsupported"`):**
+     - `classification` MUST be `null` (or absent in strongly typed sealed result variants that do not carry a classification), even when a candidate format was identified before failing validation (e.g., rejected `nbs_ips_qr`, `rs_efiskalizacija`, or `me_efi_qr` payloads).
    - The review-before-save UI MUST display a distinct, non-dismissible badge for `payment_intent` ("Payment Intent — Unpaid Instruction, Not a Paid Receipt") and require explicit user confirmation before persisting.
 3. **Zero Silent Network Calls & Zero Payment Execution:**
    - Parsing a QR payload MUST NEVER initiate HTTP requests, DNS lookups, or external URL launches.
