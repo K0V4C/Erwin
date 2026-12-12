@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import errno
+import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -92,7 +96,19 @@ def atomic_write_text(target: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_name, target)
+        if os.name == "posix":
+            # Persist the renamed directory entry too, where directory fsync is supported.
+            dir_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                    raise
+            finally:
+                os.close(dir_fd)
     except Exception:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
@@ -101,3 +117,143 @@ def atomic_write_text(target: Path, content: str) -> None:
 
 def atomic_write_json(target: Path, data: Any) -> None:
     atomic_write_text(target, json.dumps(data, indent=2) + "\n")
+
+
+@contextmanager
+def file_lock(path: Path, *, timeout: float = 60):
+    """Lock a stable file (never unlink it). The OS releases it on process exit."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    with path.open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire():
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise SystemExit(f"Timed out waiting for factory lock {path.name}") from exc
+                time.sleep(0.05)
+        yield
+
+
+def capacity_lock(repo: Path, *, timeout: float = 60):
+    result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        text=True, capture_output=True, check=True,
+    )
+    return file_lock(Path(result.stdout.strip()) / "erwin-worktree.lock", timeout=timeout)
+
+
+def worktree_limit(cfg: dict) -> int:
+    parallel = cfg.get("parallel_worktrees", {})
+    if parallel.get("enabled") is False:
+        return 1
+    return max(1, int(parallel.get("max_concurrent", cfg.get("concurrency", 1))))
+
+
+def registered_worktrees(repo: Path) -> list[dict]:
+    args = ["git", "-C", str(repo), "worktree", "list", "--porcelain"]
+    result = subprocess.run([*args, "-z"], capture_output=True)
+    separator = "\0"
+    if result.returncode == 129:  # Older Git (e.g. Ubuntu 22.04) lacks worktree list -z.
+        result = subprocess.run(args, capture_output=True, check=True)
+        separator = "\n"
+    result.check_returncode()
+    return [
+        {field.partition(" ")[0]: field.partition(" ")[2] for field in block.split(separator)}
+        for block in os.fsdecode(result.stdout).split(separator * 2) if block
+    ]
+
+
+INACTIVE_STAGES = {"merged", "rejected", "needs-human", "needs-info", "spec-approval"}
+INACTIVE_CLAIM_PHASES = {
+    "quarantined", "released", "cleanup", "blocked-cleanup", "blocked-disposition",
+    "dispatch-uncertain", "verify-unknown",
+}
+
+
+def local_claim_phase(checkout: Path, job_id: str) -> str | None:
+    key = hashlib.sha256(job_id.encode()).hexdigest()
+    wal = checkout / "factory" / "jobs" / ".claims" / f"{key}.json"
+    if not wal.exists():
+        return None
+    return json.loads(wal.read_text(encoding="utf-8"))["phase"]
+
+
+def capacity_snapshot(repo: Path, cfg: dict) -> dict:
+    root = (repo / cfg.get("worktree_root", "../Erwin-worktrees")).resolve()
+    trees = registered_worktrees(repo)
+    paths = {Path(tree["worktree"]).resolve() for tree in trees}
+    actual = {p for p in paths if p.parent == root}
+    reserved = set()
+    owners = []
+    active = []
+    for checkout in sorted(paths):
+        for jf in sorted((checkout / "factory" / "jobs").glob("*/job.json")):
+            data = json.loads(jf.read_text(encoding="utf-8"))
+            inactive = data["stage"] in INACTIVE_STAGES or (
+                data.get("issue") is not None
+                and local_claim_phase(checkout, data["id"]) in INACTIVE_CLAIM_PHASES
+            )
+            path = Path(data["worktree"]).resolve()
+            issue = data.get("issue") is not None
+            retiring = issue and data.get("teardown") != "done" and (
+                data["stage"] in {"merged", "rejected", "needs-info"} or data.get("teardown") == "pending"
+            )
+            if path.parent == root:
+                # Until teardown is acknowledged, retrying remove must never target a replacement.
+                if retiring or (issue and not inactive):
+                    reserved.add(path)
+                if retiring or not inactive or (issue and path in actual and data.get("teardown") != "done"):
+                    owners.append({"path": str(path), "checkout": str(checkout)})
+            if inactive:
+                continue
+            active.append({**{k: data.get(k) for k in ("id", "stage", "round", "branch", "worktree")},
+                           "checkout": str(checkout)})
+    compute = max(1, int(cfg.get("concurrency", 1)))
+    limit = worktree_limit(cfg)
+    occupied = sorted(str(p) for p in actual | reserved)
+    return {
+        "max_concurrent": compute, "active_jobs": active, "active_count": len(active),
+        "available_slots": max(0, min(compute - len(active), limit - len(occupied))),
+        "worktree_limit": limit, "occupied_worktrees": occupied,
+        "worktree_owners": owners,
+        "reserved_worktrees": sorted(str(p) for p in reserved - actual),
+    }
+
+
+def check_worktree_owner(state: dict, repo: Path, path: Path) -> None:
+    if any(Path(d["path"]) == path and Path(d["checkout"]) != repo for d in state["worktree_owners"]):
+        raise SystemExit("no-slot: Another checkout has reserved this worktree")
+
+
+def require_capacity(repo: Path, cfg: dict, job_id: str, *, worktree_only=False, state=None) -> None:
+    """Check under capacity_lock, counting this job's existing reservation only once."""
+    if state is None:
+        state = capacity_snapshot(repo, cfg)
+    path = (repo / cfg.get("worktree_root", "../Erwin-worktrees") / validate_job_id(job_id)).resolve()
+    check_worktree_owner(state, repo, path)
+    own = any(d["id"] == job_id and Path(d["checkout"]) == repo for d in state["active_jobs"])
+    if not worktree_only and len(state["active_jobs"]) - int(own) >= state["max_concurrent"]:
+        raise SystemExit("no-slot: Local compute limit reached")
+    occupied = {Path(p) for p in state["occupied_worktrees"]}
+    if not worktree_only and path in occupied and not (
+        repo / "factory" / "jobs" / job_id / "job.json"
+    ).is_file():
+        raise SystemExit("no-slot: Existing worktree has no matching local job")
+    if len(occupied - {path}) >= state["worktree_limit"]:
+        raise SystemExit("no-slot: Parallel worktree limit reached")

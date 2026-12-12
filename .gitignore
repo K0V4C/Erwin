@@ -10,3 +10,6 @@ __pycache__/
 .DS_Store
 *.swp
 *.swo
+
+# Local-only design reference screenshots (never commit or publish)
+/.local/design-references/

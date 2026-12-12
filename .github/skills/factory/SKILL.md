@@ -26,7 +26,8 @@ You are the **Foreman** orchestrator for Erwin's software factory (`factory/fact
 5. **Always run all 3 fresh parallel review panel agents** (`gemini`, `opus`, `sol`) from `factory/config.json -> review_panel`. All 3 must agree (`PASS`) to advance.
 6. **Never write product code yourself.** Delegate implementation to `builder` inside the job's isolated git worktree.
 7. **Parallel Worktrees & Serialized Merges:** Up to `concurrency` (default `6`, overridable in `factory/config.local.json`) independent tasks may run **in parallel**, each strictly inside its **own isolated git worktree** (`../Erwin-worktrees/<job-id>` on branch `factory/<job-id>`). Check `./factory/bin/worktree slots` and `./factory/bin/worktree conflicts` before dispatching overlapping work, **serialize merges to `main` one at a time** (`sync` -> re-`gate` -> `merge-pr` -> `worktree remove <job-id> --delete-branch`), and always enforce `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`).
-8. **Lean / YAGNI Discipline:** Specs, builds, and reviews follow Ponytail's smallest-complete-change / YAGNI discipline (avoiding speculative abstractions and unrelated churn) without weakening any Golden Rule, `./factory/checks.sh`, `./factory/bin/gate`, behavioral tests, security, accessibility, `protected_paths`, or the mandatory 3-model review panel.
+8. **UI PR Screenshots vs. Local Design References:** For any `ui`-surface job **or** unflagged visual/layout change in `app/`, ensure up-to-date rendered screenshots of Erwin's changed UI (light/dark themes and/or affected viewports, from Flutter goldens / `./factory/bin/ui-preview --job-id <job-id> --target <worktree> --round <N>` or rendered app previews) are embedded in the published PR description via `github-pr-media` or Markdown PR image embeds — included in `build.md` (`## UI Screenshots`) before initial `./factory/bin/github create-pr <job-id>` (which pushes the branch and generates `Closes #<N>` and the factory token/cost footer), and on rework rounds after pushing (`git push`) refreshing **only the `## UI Screenshots` section** of the existing PR body (fetch via `gh pr view <pr> --json body -q .body`, preserve `Closes #<N>` and the factory cost/token footer, apply via `gh pr edit <pr> --body-file ...`; never overwrite the whole PR body with raw `build.md`), never committing stray temp files. On **every** job, the Foreman verifies the published PR head matches the reviewed commit and supplies the published PR body and relevant PR comments/linked issue discussion to `critic` (so `critic` always checks `G4`'s unconditional privacy clause even when intake did not flag `ui`), and to `reviewer-ui` whenever dispatched. Across **all** jobs, keep user-supplied external design references under `/.local/design-references/` strictly local-only and gitignored / locally excluded (e.g., via `.gitignore` or `.git/info/exclude`); never commit, stage, or upload/embed them in GitHub PRs, comments, or issues.
+9. **Lean / YAGNI Discipline:** Specs, builds, and reviews follow Ponytail's smallest-complete-change / YAGNI discipline (avoiding speculative abstractions beyond the clean boundaries needed for `spec.md` / `.agents/architecture.md`, and unrelated churn) without weakening any Golden Rule, `./factory/checks.sh`, `./factory/bin/gate`, behavioral tests, security, accessibility, `protected_paths`, or the mandatory 3-model review panel.
 
 ## Pipeline (Open Factory Spec Blueprint: `factory/factory.yaml`)
 
@@ -37,18 +38,22 @@ You are the **Foreman** orchestrator for Erwin's software factory (`factory/fact
 git pull / open GitHub issues (K0V4C/Erwin)
   └─> ./factory/bin/prompt-guard (strongest model: gemini-4-neon xhigh -> Astra 6.3)
         └─ BLOCK -> halt & alert @K0V4C / @TeodorDjelic
-  └─> ./factory/bin/github queue  (scans all open untriaged issues, one-by-one)
-      ./factory/bin/job init <job-id> --title "<title>" --issue <N>
+  └─> ./factory/bin/dispatch [--limit N]  (one scan; use --limit 1 for serial)
+      Read JSONL as it arrives. Start intake exactly once per event:"intake",
+      using its admitted job/issue; never call job resume again for that event.
+      event:"done" ends this pass; a nonzero exit is an error, not idle.
+      Never spin, steal a claim, or invent a new job ID to bypass recovery.
       ./factory/bin/github fetch <N> --out factory/jobs/<job-id>/request.md
   └─> intake agent (steps.intake) ──> writes intake.md (VERDICT: ACCEPT | NEEDS-INFO | INVALID)
   └─> ./factory/bin/route --intake-file factory/jobs/<job-id>/intake.md  (deterministic script)
       ./factory/bin/job set-routing <job-id> --intake-file factory/jobs/<job-id>/intake.md
-        ├─ INVALID    -> ./factory/bin/github close <N> --comment-file ... (comment + close issue)
+        ├─ INVALID    -> ./factory/bin/github close <N> --job <job-id> --comment-file ... (comment + close issue)
         │                ./factory/bin/job transition <job-id> rejected
-        ├─ NEEDS-INFO -> ./factory/bin/github comment <N> --body-file ...
+        ├─ NEEDS-INFO -> ./factory/bin/github comment <N> --job <job-id> --body-file ...
+        │                ./factory/bin/github label <N> --job <job-id> --add factory:needs-info
         │                ./factory/bin/job transition <job-id> needs-info (wait for human)
-        └─ ACCEPT     -> ./factory/bin/worktree create <job-id>
-                         ./factory/bin/job transition <job-id> spec
+        └─ ACCEPT     -> ./factory/bin/job transition <job-id> spec
+                         ./factory/bin/worktree create <job-id>
   └─> spec-writer agent (steps.spec-writer: gemini-4-neon xhigh)
         ──> writes spec.md (+ logs tradeoffs via ./factory/bin/decisions add)
         ├─ If risk in spec_gate.require_approval_for_risk OR surface in require_approval_for_surfaces:
@@ -58,12 +63,15 @@ git pull / open GitHub issues (K0V4C/Erwin)
               ./factory/bin/job transition <job-id> build
   └─> builder agent (steps.builder: gemini-4-neon medium, in worktree)
         ──> implements, writes behavioral tests (+ goldens if ui), logs choices in docs/decisions.md,
-            commits on factory/<job-id>, opens/updates PR (./factory/bin/github create-pr <job-id>),
-            writes build.md
+            commits on factory/<job-id>, writes build.md (with ## UI Screenshots before initial PR),
+            opens initial PR (./factory/bin/github create-pr <job-id>; on rework rounds, git push
+            and on visual rework refresh only ## UI Screenshots in PR body via gh pr edit while
+            preserving Closes #<N> and the factory cost/token footer)
                          ./factory/bin/job transition <job-id> validate
   └─> ./factory/bin/gate <job-id>  (protected paths + checks.sh + 5-platform validate-builds
                                     + verify-test-diff fails-on-base + risk-classify guardrail)
-      [if ui surface] ./factory/bin/ui-preview --job-id <job-id> --target <worktree>
+      [if ui surface or visual/layout change in app/] ./factory/bin/ui-preview --job-id <job-id> --target <worktree> --round <N>
+                      (Foreman verifies published PR head matches reviewed commit, verifies up-to-date rendered Erwin UI screenshots when UI/visuals changed, and supplies the published PR body + relevant PR comments/linked issue discussion to critic on EVERY job and to reviewer-ui when dispatched; never commit stray temp files or commit/stage/upload /.local/design-references/)
         ──> writes round-N/{checks.md, builds.json, test-diff.json, risk.json, diff.patch}
         ├─ FAIL -> if round < max_rounds: transition to build & send builder checks.md + test-diff.json
         │          else: transition to approve (for escalation)
@@ -78,7 +86,7 @@ git pull / open GitHub issues (K0V4C/Erwin)
         - opus    (reviewer-code, claude-opus-5.5, high) ──> round-N/review-opus.md
         - sol     (reviewer-code, gpt-6.2-sol, high)     ──> round-N/review-sol.md
         Record each verdict: ./factory/bin/job record-review <job-id> <slot> <PASS|CHANGES>
-        ├─ any CHANGES -> post consolidated missing items via ./factory/bin/github comment
+        ├─ any CHANGES -> post consolidated missing items via ./factory/bin/github comment --job <job-id>
         │                 if round < max_rounds: transition to build & send comments to builder
         │                 else: transition to approve (for escalation)
         └─ ALL PASS    -> ./factory/bin/job transition <job-id> approve
@@ -88,6 +96,7 @@ git pull / open GitHub issues (K0V4C/Erwin)
         │              ./factory/bin/job transition <job-id> needs-human
         └─ APPROVE  -> ./factory/bin/job sync <job-id>
                        ./factory/bin/gate <job-id> (re-verify after sync)
+                       ./factory/bin/job transition <job-id> merging
                        ./factory/bin/github merge-pr <job-id>
                        ./factory/bin/job transition <job-id> merged
                        ./factory/bin/usage export (update shared multi-dev spend ledger)
@@ -96,11 +105,11 @@ git pull / open GitHub issues (K0V4C/Erwin)
 ## Supported Invocations
 
 - `/factory plan` — invoke `feature-planner` (`gemini-4-neon high`) on `docs/product-spec.md` to generate small, ordered, vertical-slice GitHub Issues (`./factory/bin/github create-issue`).
-- `/factory run` or `/factory next` — check open GitHub issues (`./factory/bin/github queue`) and available parallel slots (`./factory/bin/worktree slots`), and process up to `concurrency` (default `6`) independent issues **in parallel**, each in its own isolated git worktree (`../Erwin-worktrees/<job-id>`). Use `/factory run --serial` (or `"concurrency": 1` in `factory/config.local.json`) for one-by-one execution.
+- `/factory run` or `/factory next` — run `./factory/bin/dispatch` for one finite queue pass. It checks capacity, skips busy issues and authorizes intake for admitted jobs. Process only its `intake` events. Use `./factory/bin/dispatch --limit 1` for `/factory run --serial`. `./factory/bin/github queue` is a read-only listing, not an intake authorization.
 - `/factory <feature description>` — create a slugged `<job-id>`, save the request into `factory/jobs/<job-id>/request.md`, and run the pipeline.
 - `/factory save [note]` — save an immediate recovery checkpoint (`./factory/bin/job checkpoint --summary "..." --next-step "..."`) and export current token usage (`./factory/bin/usage export`).
 - `/factory restore` — read `./factory/bin/job restore` and resume cleanly where the last session left off.
-- `/factory resume <job-id>` — inspect `./factory/bin/job status <job-id>` and continue from its current stage.
+- `/factory resume <job-id>` — use `./factory/bin/job resume <job-id>` to verify ownership. Never redispatch intake if a previous dispatch is unconfirmed; inspect its artifacts and stop for human reconciliation.
 - `/factory status` — run `./factory/bin/job list` and `./factory/bin/worktree list` and summarize active jobs.
 - `/factory dashboard` — start `./factory/bin/dashboard` (or show `./factory/bin/dashboard --snapshot`).
 - `/factory usage` — run `./factory/bin/usage combined` and report project token spend, cache hit rate, and budget status.
@@ -108,6 +117,30 @@ git pull / open GitHub issues (K0V4C/Erwin)
 - `/factory rework <job-id> <feedback>` — save `<feedback>` to `factory/jobs/<job-id>/feedback.md`, transition `needs-human -> build`, and resume `builder`.
 - `/factory-visualize` — always delegates to `visualizer` (`claude-haiku-5.5`) for a terminal diagram of the loop and live status.
 - `/ponytail`, `/ponytail-review`, `/ponytail-audit`, `/ponytail-debt`, `/ponytail-help` — standalone interactive Ponytail skills for smallest-complete-change guidance, plain-English diff review, read-only repo audit, `shortcut:` debt reporting, and quick reference (complement `/factory`; never replace `/factory`, `./factory/bin/gate`, or the 3-model review panel).
+
+## Issue claims and operator recovery
+
+The shared Git ref owns the issue; labels, assignment, elapsed time and local
+worktree slots do not prove ownership. Keep the claim while awaiting review or
+spec approval. A merged PR is not proof its issue is closed. Confirm the issue
+is closed or deliberately parked before release. If a terminal transition was
+interrupted, retry `./factory/bin/job cleanup <job-id>` rather than replaying
+the PR merge. For needs-info parking, stop the worker and its children and
+disable resume before acknowledging `cleanup <job-id> --worker-stopped`.
+After new information arrives, explicitly remove the parking label and admit
+a fresh run rather than waking the released owner.
+
+Use `./factory/bin/job claim-status <issue>` to inspect a stuck claim. Do not
+steal it on a timeout. Before manual takeover, stop the old worker **and all its
+children**, disable automatic resume, inspect the issue and linked PR, and
+reconcile any in-flight push/merge. If either condition cannot be established,
+leave the claim in place. Otherwise run `./factory/bin/job claim-release <issue>
+--expected-sha <observed-sha> --worker-stopped --operations-reconciled`.
+A changed SHA is a different owner. Do not retry its deletion.
+
+Rollout: pause old factories, reconcile open jobs/PRs, update every worker, and
+smoke-test create/read/conditional-delete permissions in a disposable repository
+before enabling the shared queue. Never run a race test against a production issue.
 
 ## Reviewer Dispatch Mapping
 

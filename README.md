@@ -56,6 +56,14 @@ Erwin includes an Open Factory Spec (`factory/factory.yaml`) AI software factory
 
 Personal machine overrides (such as custom model picks or lower concurrency) can be placed in gitignored `factory/config.local.json` (copied from `factory/config.local.example.json`).
 
+When multiple factories share the issue queue, update **all** workers before
+enabling dispatch. Each issue-backed job must own its remote Git claim before
+intake. Claims survive approval waits and have no automatic expiry. To inspect
+a blocked issue, run `./factory/bin/job claim-status <issue-number>`; see the
+[operator recovery procedure](.github/skills/factory/SKILL.md#issue-claims-and-operator-recovery)
+before attempting takeover. A `busy` issue is not an error; an unknown owner
+or an unreachable GitHub service is not an empty queue.
+
 ## License
 
 See [LICENSE](LICENSE).

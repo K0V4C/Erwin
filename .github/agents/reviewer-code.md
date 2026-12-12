@@ -25,7 +25,7 @@ Read:
 - **Spec compliance:** Every acceptance criterion in `spec.md` is met with zero unrequested scope drift.
 - **Correctness & edge cases:** Logic handles null/empty/loading/error/boundary cases cleanly without silent failures.
 - **Cross-platform compatibility:** Changes work cleanly across `android`, `ios`, `macos`, `linux`, and `windows` (no unguarded platform-only APIs).
-- **Conventions & simplicity (Ponytail YAGNI):** Idiomatic Dart/Flutter, proportional to the task, no dead code, speculative abstractions, or unnecessary churn, no `TODO`s, no `print()`, and no security regressions (never flag required behavioral tests, security checks, or accessibility as bloat, and never block on trivial bikeshedding).
+- **Conventions & simplicity (Ponytail YAGNI):** Idiomatic Dart/Flutter, proportional to the task, no dead code, speculative abstractions beyond the clean boundaries needed for `spec.md` / `.agents/architecture.md`, or unnecessary churn, no `TODO`s, no `print()`, and no security regressions (never flag required behavioral tests, security checks, or accessibility as bloat, and never block on trivial bikeshedding).
 - **Real test integrity:** Tests verify real behavior and would fail if the change were reverted. **Reject (`CHANGES`)** any PR that weakens, skips, or mocks away tests just to pass.
 - **Assigned slot focus:** Pay extra attention to the `focus` area provided in your dispatch prompt.
 
