@@ -27,46 +27,232 @@ if str(SCRIPT_DIR) not in sys.path:
 from factory_lib import load_config, resolve_repo, utc_now, validate_job_id
 
 RECONCILE_TTL_SECONDS = 60.0
+MANUAL_COOLDOWN_SECONDS = 5.0
+RECONCILE_DEADLINE_SECONDS = 8.0
+RECONCILE_PARENT_TIMEOUT = 12.0
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
 _reconcile_lock = threading.Lock()
-_last_reconcile_at: dict[Path, float] = {}
+_reconcile_state: dict[Path, dict[str, Any]] = {}
+
+
+def _get_repo_state(repo: Path) -> dict[str, Any]:
+    key = repo.resolve()
+    state = _reconcile_state.get(key)
+    if state is None:
+        state = {
+            "in_flight": False,
+            "done_event": None,
+            "last_started_at": None,
+            "last_finished_at": None,
+            "last_result": None,
+        }
+        _reconcile_state[key] = state
+    return state
 
 
 def run_reconcile(
     repo: Path,
     *,
-    timeout: float = 5.0,
+    timeout: float = RECONCILE_PARENT_TIMEOUT,
+    deadline_seconds: float = RECONCILE_DEADLINE_SECONDS,
     release_claims: bool = False,
+    automatic: bool = False,
+    non_blocking: bool = False,
 ) -> dict[str, Any]:
     job_script = repo / "factory" / "bin" / "job"
     if not job_script.is_file():
-        return {"checked": 0, "reconciled": [], "skipped": [], "offline_fallback": True, "errors": ["missing factory/bin/job"]}
-    cmd = [sys.executable, str(job_script), "--repo", str(repo), "reconcile"]
+        return {
+            "checked": 0,
+            "reconciled": [],
+            "skipped": [],
+            "offline_fallback": True,
+            "errors": ["missing factory/bin/job"],
+        }
+    cmd = [
+        sys.executable,
+        str(job_script),
+        "--repo",
+        str(repo),
+        "reconcile",
+        "--deadline-seconds",
+        str(deadline_seconds),
+    ]
     if not release_claims:
         cmd.append("--no-release-claims")
+    if automatic:
+        cmd.append("--automatic")
+    if non_blocking:
+        cmd.append("--non-blocking")
     try:
         res = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
-        return {"checked": 0, "reconciled": [], "skipped": [], "offline_fallback": True, "errors": ["reconcile timed out"]}
+        return {
+            "checked": 0,
+            "reconciled": [],
+            "skipped": [],
+            "offline_fallback": True,
+            "errors": ["reconcile timed out"],
+        }
     except OSError as exc:
-        return {"checked": 0, "reconciled": [], "skipped": [], "offline_fallback": True, "errors": [str(exc)]}
+        return {
+            "checked": 0,
+            "reconciled": [],
+            "skipped": [],
+            "offline_fallback": True,
+            "errors": [str(exc)],
+        }
     if res.returncode == 0 and res.stdout.strip():
         try:
             return json.loads(res.stdout)
         except json.JSONDecodeError:
             pass
     err = (res.stderr or res.stdout or "reconcile failed").strip()
-    return {"checked": 0, "reconciled": [], "skipped": [], "offline_fallback": True, "errors": [err]}
+    return {
+        "checked": 0,
+        "reconciled": [],
+        "skipped": [],
+        "offline_fallback": True,
+        "errors": [err],
+    }
 
 
-def maybe_reconcile(repo: Path, *, timeout: float = 5.0) -> dict[str, Any] | None:
-    key = repo.resolve()
+def maybe_reconcile_async(repo: Path) -> bool:
+    """Kick off a single-flight background reconcile if TTL expired; never blocks caller."""
     now = time.monotonic()
     with _reconcile_lock:
-        last = _last_reconcile_at.get(key)
+        state = _get_repo_state(repo)
+        if state["in_flight"]:
+            return False
+        last = state["last_started_at"]
         if last is not None and (now - last) < RECONCILE_TTL_SECONDS:
-            return None
-        _last_reconcile_at[key] = now
-    return run_reconcile(repo, timeout=timeout, release_claims=False)
+            return False
+        done = threading.Event()
+        state["in_flight"] = True
+        state["done_event"] = done
+        state["last_started_at"] = now
+
+    def _worker() -> None:
+        try:
+            result = run_reconcile(
+                repo,
+                timeout=RECONCILE_PARENT_TIMEOUT,
+                deadline_seconds=RECONCILE_DEADLINE_SECONDS,
+                release_claims=False,
+                automatic=True,
+                non_blocking=True,
+            )
+        finally:
+            with _reconcile_lock:
+                state["last_result"] = result if "result" in locals() else {
+                    "checked": 0,
+                    "reconciled": [],
+                    "skipped": [],
+                    "offline_fallback": True,
+                    "errors": ["background reconcile failed"],
+                }
+                state["last_finished_at"] = time.monotonic()
+                state["in_flight"] = False
+                done.set()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True
+
+
+def reconcile_manual(repo: Path) -> dict[str, Any]:
+    """Single-flight manual reconcile with short server-side cooldown."""
+    now = time.monotonic()
+    wait_event: threading.Event | None = None
+    with _reconcile_lock:
+        state = _get_repo_state(repo)
+        if state["in_flight"]:
+            wait_event = state["done_event"]
+        elif (
+            state["last_result"] is not None
+            and state["last_finished_at"] is not None
+            and (now - state["last_finished_at"]) < MANUAL_COOLDOWN_SECONDS
+        ):
+            return {**state["last_result"], "throttled": True}
+        else:
+            done = threading.Event()
+            state["in_flight"] = True
+            state["done_event"] = done
+            state["last_started_at"] = now
+
+    if wait_event is not None:
+        wait_event.wait(timeout=RECONCILE_PARENT_TIMEOUT)
+        with _reconcile_lock:
+            cached = state["last_result"] or {
+                "checked": 0,
+                "reconciled": [],
+                "skipped": [],
+                "offline_fallback": True,
+                "errors": ["in-flight reconcile timed out"],
+            }
+            return {**cached, "throttled": True}
+
+    try:
+        result = run_reconcile(
+            repo,
+            timeout=RECONCILE_PARENT_TIMEOUT,
+            deadline_seconds=RECONCILE_DEADLINE_SECONDS,
+            release_claims=False,
+            automatic=False,
+            non_blocking=False,
+        )
+    finally:
+        with _reconcile_lock:
+            state["last_result"] = result if "result" in locals() else {
+                "checked": 0,
+                "reconciled": [],
+                "skipped": [],
+                "offline_fallback": True,
+                "errors": ["reconcile failed"],
+            }
+            state["last_finished_at"] = time.monotonic()
+            state["in_flight"] = False
+            done.set()
+    return result
+
+
+def _parse_host_header(raw_host: str | None) -> tuple[str | None, int | None]:
+    if not raw_host:
+        return None, None
+    parsed = urllib.parse.urlsplit(f"http://{raw_host.strip()}")
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, None
+    return (parsed.hostname.lower() if parsed.hostname else None), port
+
+
+def _is_same_origin_request(headers: Any) -> bool:
+    sec_fetch = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_fetch and sec_fetch not in {"same-origin", "none"}:
+        return False
+
+    host_name, host_port = _parse_host_header(headers.get("Host"))
+    if headers.get("Host") and host_name not in LOCAL_HOSTS:
+        return False
+
+    origin = (headers.get("Origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            return False
+        parsed = urllib.parse.urlsplit(origin)
+        if parsed.scheme not in {"http", "https"}:
+            return False
+        try:
+            origin_port = parsed.port
+        except ValueError:
+            return False
+        origin_host = parsed.hostname.lower() if parsed.hostname else None
+        if origin_host not in LOCAL_HOSTS:
+            return False
+        if host_name and (origin_host != host_name or origin_port != host_port):
+            return False
+
+    return True
 
 
 def collect_artifacts(job_dir: Path) -> list[str]:
@@ -184,7 +370,8 @@ def make_handler(repo: Path, db_override: str | None) -> type[BaseHTTPRequestHan
                 return
 
             if parsed.path == "/api/state":
-                maybe_reconcile(repo)
+                if _is_same_origin_request(self.headers):
+                    maybe_reconcile_async(repo)
                 cfg = load_config(repo)
                 self.send_json(build_state_payload(repo, cfg))
                 return
@@ -211,16 +398,39 @@ def make_handler(repo: Path, db_override: str | None) -> type[BaseHTTPRequestHan
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > 0:
-                self.rfile.read(length)
-            if parsed.path == "/api/reconcile":
-                result = run_reconcile(repo, timeout=10.0, release_claims=False)
-                with _reconcile_lock:
-                    _last_reconcile_at[repo.resolve()] = time.monotonic()
-                self.send_json(result)
+            if parsed.path != "/api/reconcile":
+                self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
                 return
-            self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+            if not _is_same_origin_request(self.headers):
+                self.send_json(
+                    {"error": "Cross-origin reconcile requests are forbidden"},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return
+            if self.headers.get("Transfer-Encoding"):
+                self.send_json(
+                    {"error": "Request body not accepted"},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
+                return
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is not None and raw_len.strip() != "":
+                try:
+                    length = int(raw_len.strip())
+                except ValueError:
+                    self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if length < 0:
+                    self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if length > 0:
+                    self.send_json(
+                        {"error": "Request body not accepted"},
+                        status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    )
+                    return
+            result = reconcile_manual(repo)
+            self.send_json(result)
 
     return DashboardHandler
 

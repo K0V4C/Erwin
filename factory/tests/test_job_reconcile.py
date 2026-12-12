@@ -1,17 +1,40 @@
+import hashlib
+import http.client
+import importlib.machinery
+import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_DIR.parent.parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
+if str(REPO_ROOT / "factory" / "bin") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "factory" / "bin"))
 
 from test_factory import clean_git_env, init_temp_repo, run_script
+
+
+def _load_script_module(name: str):
+    path = REPO_ROOT / "factory" / "bin" / name
+    loader = importlib.machinery.SourceFileLoader(f"erwin_test_{name}_rec", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
 
 
 def _setup_repo_with_origin(root: Path) -> tuple[Path, Path]:
@@ -34,10 +57,9 @@ def _write_fake_gh(bin_dir: Path, prs_payload: list[dict]) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     payload_file = bin_dir / "prs.json"
     payload_file.write_text(json.dumps(prs_payload), encoding="utf-8")
-    gh_path = bin_dir / "gh"
-    gh_path.write_text(
-        f"""#!/usr/bin/env python3
-import json, sys
+    script_file = bin_dir / "fake_gh.py"
+    script_file.write_text(
+        f"""import json, sys
 from pathlib import Path
 args = sys.argv[1:]
 data = json.loads(Path({str(payload_file)!r}).read_text(encoding="utf-8"))
@@ -55,7 +77,26 @@ sys.exit(1)
 """,
         encoding="utf-8",
     )
-    gh_path.chmod(gh_path.stat().st_mode | stat.S_IEXEC)
+    if os.name == "nt":
+        shim = bin_dir / "gh.cmd"
+        shim.write_text(f'@echo off\r\n"{sys.executable}" "{script_file}" %*\r\n', encoding="utf-8")
+    else:
+        shim = bin_dir / "gh"
+        shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script_file}" "$@"\n', encoding="utf-8")
+        shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
+
+
+def _write_git_only_dir(bin_dir: Path) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    real_git = shutil.which("git")
+    assert real_git, "git must be available on PATH"
+    if os.name == "nt":
+        shim = bin_dir / "git.cmd"
+        shim.write_text(f'@echo off\r\n"{real_git}" %*\r\n', encoding="utf-8")
+    else:
+        shim = bin_dir / "git"
+        shim.write_text(f'#!/bin/sh\nexec "{real_git}" "$@"\n', encoding="utf-8")
+        shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
 
 
 def _write_job(repo: Path, data: dict) -> Path:
@@ -376,9 +417,7 @@ class TestJobReconcile(unittest.TestCase):
 
             # Isolate PATH to a directory containing only `git` so `gh` is absent and tokens are unset.
             only_git = root / "only-git"
-            only_git.mkdir()
-            real_git = subprocess.check_output(["which", "git"], text=True).strip()
-            (only_git / "git").symlink_to(real_git)
+            _write_git_only_dir(only_git)
             env_no_gh = {"PATH": str(only_git), "GH_TOKEN": "", "GITHUB_TOKEN": ""}
             res = run_script("job", "--repo", str(repo), "reconcile", env=env_no_gh)
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -444,6 +483,379 @@ class TestJobReconcile(unittest.TestCase):
             self.assertTrue(out["dry_run"])
             self.assertEqual(len(out["reconciled"]), 1)
             self.assertEqual(jf.read_text(encoding="utf-8"), before_text)
+
+    def test_reconcile_rejects_wrong_base_reused_branch_and_conflicting_pr_number(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = _setup_repo_with_origin(root)
+            env_git = clean_git_env()
+
+            # Historical merge commit on main from 2025 (predates job created_at in 2026)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "factory/reused-branch"], check=True, capture_output=True, env=env_git)
+            (repo / "old.txt").write_text("old\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "old.txt"], check=True, env=env_git)
+            old_env = {**env_git, "GIT_AUTHOR_DATE": "2025-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2025-01-01T00:00:00Z"}
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: old"], check=True, capture_output=True, env=old_env)
+            subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True, env=env_git)
+            subprocess.run(
+                ["git", "-C", str(repo), "merge", "--no-ff", "factory/reused-branch", "-m", "Merge pull request #12 from K0V4C/factory/reused-branch"],
+                check=True,
+                capture_output=True,
+                env=old_env,
+            )
+            subprocess.run(["git", "-C", str(repo), "push", "origin", "main"], check=True, capture_output=True, env=env_git)
+
+            # 1) Wrong baseRefName on recorded PR
+            _write_job(
+                repo,
+                {
+                    "id": "wrong-base",
+                    "title": "Wrong base",
+                    "issue": None,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/wrong-base",
+                    "worktree": str(root / "wt" / "wrong-base"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/101",
+                    "pr_number": 101,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [],
+                    "history": [],
+                },
+            )
+            # 2) Conflicting recorded pr_number (#102) when another PR (#103) merged same branch
+            _write_job(
+                repo,
+                {
+                    "id": "conflict-pr",
+                    "title": "Conflicting PR",
+                    "issue": None,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/conflict-pr",
+                    "worktree": str(root / "wt" / "conflict-pr"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/102",
+                    "pr_number": 102,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [],
+                    "history": [],
+                },
+            )
+            # 3) Branch-only job whose branch had a historical PR & git merge predating created_at
+            _write_job(
+                repo,
+                {
+                    "id": "reused-branch",
+                    "title": "Reused branch",
+                    "issue": None,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/reused-branch",
+                    "worktree": str(root / "wt" / "reused-branch"),
+                    "pr_url": None,
+                    "pr_number": None,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [],
+                    "history": [],
+                },
+            )
+
+            fake_bin = root / "fake-bin"
+            _write_fake_gh(
+                fake_bin,
+                [
+                    {
+                        "number": 101,
+                        "url": "https://github.com/K0V4C/Erwin/pull/101",
+                        "state": "MERGED",
+                        "mergedAt": "2026-04-16T12:00:00Z",
+                        "mergeCommit": {"oid": "1" * 40},
+                        "headRefName": "factory/wrong-base",
+                        "baseRefName": "release/v1",
+                        "body": "",
+                    },
+                    {
+                        "number": 103,
+                        "url": "https://github.com/K0V4C/Erwin/pull/103",
+                        "state": "MERGED",
+                        "mergedAt": "2026-04-16T12:00:00Z",
+                        "mergeCommit": {"oid": "2" * 40},
+                        "headRefName": "factory/conflict-pr",
+                        "baseRefName": "main",
+                        "body": "",
+                    },
+                    {
+                        "number": 12,
+                        "url": "https://github.com/K0V4C/Erwin/pull/12",
+                        "state": "MERGED",
+                        "mergedAt": "2025-01-01T00:00:00Z",
+                        "mergeCommit": {"oid": "3" * 40},
+                        "headRefName": "factory/reused-branch",
+                        "baseRefName": "main",
+                        "body": "",
+                    },
+                ],
+            )
+            env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            res = run_script("job", "--repo", str(repo), "reconcile", env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            out = json.loads(res.stdout)
+            self.assertEqual(out["reconciled"], [], out)
+
+            # Also verify _detect_git_merge rejects invalid squash timestamps directly.
+            job_mod = _load_script_module("job")
+            bad_cache = {
+                "initialized": True,
+                "base_ref": "origin/main",
+                "merges": [],
+                "commits": [f"{'f' * 40}\tnot-a-timestamp\tfeat: bad (#200)"],
+            }
+            proof = job_mod._detect_git_merge(
+                repo,
+                {"base_branch": "main"},
+                {"stage": "needs-human", "branch": "factory/x", "pr_number": 200, "created_at": "2026-04-16T10:00:00+00:00"},
+                bad_cache,
+                deadline_mono=time.monotonic() + 5.0,
+            )
+            self.assertIsNone(proof)
+
+    def test_reconcile_managed_merge_deferral_and_claim_cleanup_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = _setup_repo_with_origin(root)
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            claim_sha = "d" * 40
+            claim_ident = {
+                "repo": "K0V4C/Erwin",
+                "issue": 88,
+                "job": "merging-job",
+                "owner": "1" * 32,
+                "run": "2" * 32,
+                "sha": claim_sha,
+                "ref": "refs/heads/factory-claims/issue-88",
+            }
+            _write_job(
+                repo,
+                {
+                    "id": "merging-job",
+                    "title": "Managed merge job",
+                    "issue": 88,
+                    "claim": claim_ident,
+                    "stage": "merging",
+                    "round": 1,
+                    "branch": "factory/merging-job",
+                    "worktree": str(root / "wt" / "merging-job"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/88",
+                    "pr_number": 88,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": now_iso,
+                    "stage_spans": [{"stage": "merging", "round": 1, "started_at": now_iso, "ended_at": None}],
+                    "history": [],
+                },
+            )
+            claims_dir = repo / "factory" / "jobs" / ".claims"
+            claims_dir.mkdir(parents=True, exist_ok=True)
+            wal_path = claims_dir / f"{hashlib.sha256(b'merging-job').hexdigest()}.json"
+            wal_path.write_text(json.dumps({**claim_ident, "phase": "acquired"}), encoding="utf-8")
+
+            fake_bin = root / "fake-bin"
+            _write_fake_gh(
+                fake_bin,
+                [
+                    {
+                        "number": 88,
+                        "url": "https://github.com/K0V4C/Erwin/pull/88",
+                        "state": "MERGED",
+                        "mergedAt": now_iso,
+                        "mergeCommit": {"oid": "a" * 40},
+                        "headRefName": "factory/merging-job",
+                        "baseRefName": "main",
+                        "body": "Closes #88",
+                    }
+                ],
+            )
+            env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+            # 1) --automatic defers recent merging job
+            res_auto = run_script("job", "--repo", str(repo), "reconcile", "--automatic", "--no-release-claims", env=env)
+            self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
+            out_auto = json.loads(res_auto.stdout)
+            self.assertEqual(out_auto["reconciled"], [])
+            self.assertEqual(out_auto["skipped"][0]["reason"], "managed_merge_in_progress")
+
+            # 2) Manual reconcile with --no-release-claims transitions to merged and records claim_released=False
+            res_man = run_script("job", "--repo", str(repo), "reconcile", "--no-release-claims", env=env)
+            self.assertEqual(res_man.returncode, 0, res_man.stderr)
+            out_man = json.loads(res_man.stdout)
+            self.assertEqual(len(out_man["reconciled"]), 1)
+            jdata = json.loads((repo / "factory" / "jobs" / "merging-job" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(jdata["stage"], "merged")
+            self.assertIs(jdata["claim_released"], False)
+            self.assertEqual(json.loads(wal_path.read_text(encoding="utf-8"))["phase"], "acquired")
+
+            # 3) Subsequent online reconcile retries claim cleanup on already-merged job
+            res_retry = run_script("job", "--repo", str(repo), "reconcile", env=env)
+            self.assertEqual(res_retry.returncode, 0, res_retry.stderr)
+            out_retry = json.loads(res_retry.stdout)
+            self.assertTrue(any(s["reason"] == "claim_cleanup_completed" for s in out_retry["skipped"]), out_retry)
+            jdata_after = json.loads((repo / "factory" / "jobs" / "merging-job" / "job.json").read_text(encoding="utf-8"))
+            self.assertIs(jdata_after["claim_released"], True)
+            self.assertEqual(json.loads(wal_path.read_text(encoding="utf-8"))["phase"], "released")
+
+    def test_reconcile_non_blocking_skips_contended_lock_promptly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = _setup_repo_with_origin(root)
+            _write_job(
+                repo,
+                {
+                    "id": "locked-job",
+                    "title": "Locked job",
+                    "issue": None,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/locked-job",
+                    "worktree": str(root / "wt" / "locked-job"),
+                    "pr_url": None,
+                    "pr_number": None,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [],
+                    "history": [],
+                },
+            )
+            import issue_claim
+
+            t0 = time.monotonic()
+            with issue_claim.admission_lock(repo, "locked-job"):
+                res = run_script(
+                    "job", "--repo", str(repo), "reconcile",
+                    "--offline", "--no-release-claims", "--automatic", "--non-blocking", "--deadline-seconds", "3",
+                )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertLess(elapsed, 5.0, f"non-blocking reconcile took {elapsed:.2f}s")
+            out = json.loads(res.stdout)
+            self.assertEqual(out["skipped"][0]["reason"], "managed_merge_in_progress")
+
+    def test_dashboard_reconcile_csrf_body_validation_and_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = _setup_repo_with_origin(root)
+            _write_job(
+                repo,
+                {
+                    "id": "dash-merge",
+                    "title": "Dashboard merge",
+                    "issue": None,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/dash-merge",
+                    "worktree": str(root / "wt" / "dash-merge"),
+                    "pr_url": None,
+                    "pr_number": None,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [],
+                    "history": [],
+                },
+            )
+            fake_bin = root / "fake-bin"
+            _write_fake_gh(
+                fake_bin,
+                [
+                    {
+                        "number": 91,
+                        "url": "https://github.com/K0V4C/Erwin/pull/91",
+                        "state": "MERGED",
+                        "mergedAt": "2026-04-16T12:00:00Z",
+                        "mergeCommit": {"oid": "e" * 40},
+                        "headRefName": "factory/dash-merge",
+                        "baseRefName": "main",
+                        "body": "",
+                    }
+                ],
+            )
+            dash_mod = _load_script_module("dashboard")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), dash_mod.make_handler(repo, None))
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{fake_bin}{os.pathsep}{old_path}"
+            try:
+                # 1) Foreign Origin rejected with 403 without reconciling
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("POST", "/api/reconcile", headers={"Origin": "https://evil.example", "Content-Length": "0"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                conn.close()
+
+                # 2) Cross-site Sec-Fetch-Site rejected with 403
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("POST", "/api/reconcile", headers={"Sec-Fetch-Site": "cross-site", "Content-Length": "0"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                conn.close()
+
+                # 3) Malformed Content-Length rejected with 400
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("POST", "/api/reconcile", headers={"Content-Length": "not-a-number"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 400)
+                conn.close()
+
+                # 4) Non-empty body rejected with 413
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("POST", "/api/reconcile", body=b"hello", headers={"Content-Length": "5"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 413)
+                conn.close()
+
+                # Job must still be unmutated after all rejected requests
+                j_before = json.loads((repo / "factory" / "jobs" / "dash-merge" / "job.json").read_text(encoding="utf-8"))
+                self.assertEqual(j_before["stage"], "needs-human")
+
+                # 5) Valid same-origin POST reconciles the verifiable job
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+                conn.request(
+                    "POST",
+                    "/api/reconcile",
+                    headers={"Origin": f"http://127.0.0.1:{port}", "Content-Length": "0"},
+                )
+                resp = conn.getresponse()
+                body1 = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(len(body1["reconciled"]), 1)
+                self.assertEqual(body1["reconciled"][0]["id"], "dash-merge")
+                conn.close()
+
+                j_after = json.loads((repo / "factory" / "jobs" / "dash-merge" / "job.json").read_text(encoding="utf-8"))
+                self.assertEqual(j_after["stage"], "merged")
+
+                # 6) Immediate second POST hits server-side cooldown
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/reconcile",
+                    headers={"Origin": f"http://127.0.0.1:{port}", "Content-Length": "0"},
+                )
+                resp = conn.getresponse()
+                body2 = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(body2.get("throttled"))
+                conn.close()
+            finally:
+                os.environ["PATH"] = old_path
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

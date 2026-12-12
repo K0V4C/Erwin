@@ -33,12 +33,12 @@ def journal(repo, job_id):
     return repo / "factory" / "jobs" / ".claims" / (job_key(job_id) + ".json")
 
 
-def admission_lock(repo, job_id):
-    return file_lock(journal(repo, job_id).with_suffix(".lock"))
+def admission_lock(repo, job_id, *, timeout=60):
+    return file_lock(journal(repo, job_id).with_suffix(".lock"), timeout=timeout)
 
 
-def effect_lock(repo, job_id):
-    return file_lock(repo / "factory" / "jobs" / validate_job_id(job_id) / "github.lock")
+def effect_lock(repo, job_id, *, timeout=60):
+    return file_lock(repo / "factory" / "jobs" / validate_job_id(job_id) / "github.lock", timeout=timeout)
 
 
 def read_record(repo, job_id):

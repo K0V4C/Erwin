@@ -63,6 +63,7 @@
     button:hover { border-color: var(--accent); }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
     .reconcile-status { font-size: 0.78rem; color: var(--muted); }
+    .reconcile-status.error { color: var(--fail); }
     .alerts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 16px; }
     .alerts:empty { display: none; margin-bottom: 0; }
     .alerts-toolbar {
@@ -86,14 +87,19 @@
       font-size: 0.86rem;
       border: 1px solid var(--border);
     }
+    .alert > span { min-width: 0; overflow-wrap: anywhere; }
     .alert.WARN { background: rgba(210,153,34,.12); border-color: var(--warn); color: #f0c66c; }
     .alert.EXCEEDED { background: rgba(248,81,73,.15); border-color: var(--fail); color: #ff9492; }
+    /* Compact desktop dashboard density: 32px target exceeds the 30px button baseline and WCAG 2.2 AA 24px minimum */
     .alert-btn {
-      padding: 2px 8px;
-      font-size: 0.76rem;
+      min-height: 32px;
+      min-width: 32px;
+      padding: 4px 10px;
+      font-size: 0.78rem;
       background: transparent;
       border-color: rgba(255,255,255,.2);
       color: inherit;
+      flex-shrink: 0;
     }
     .kpis {
       display: grid;
@@ -279,6 +285,9 @@
     let lastUsage = null;
     let alertsExpanded = false;
     let dismissedKeysFallback = new Set();
+    let storageWritable = true;
+    let lastAlertsSignature = null;
+    let reconcileStatusTimer = null;
 
     const fmtNum = (n) => Number(n || 0).toLocaleString();
     const fmtUsd = (n) => "$" + Number(n || 0).toFixed(4);
@@ -289,22 +298,30 @@
     }
 
     function loadDismissedKeys() {
+      if (!storageWritable) {
+        return new Set(dismissedKeysFallback);
+      }
       try {
         const raw = window.localStorage.getItem(DISMISSED_STORAGE_KEY);
         const parsed = raw ? JSON.parse(raw) : [];
         if (Array.isArray(parsed)) {
           dismissedKeysFallback = new Set(parsed.map(String));
-          return dismissedKeysFallback;
+          return new Set(dismissedKeysFallback);
         }
-      } catch (_) {}
-      return dismissedKeysFallback;
+      } catch (_) {
+        storageWritable = false;
+      }
+      return new Set(dismissedKeysFallback);
     }
 
     function saveDismissedKeys(keys) {
       dismissedKeysFallback = new Set(keys);
+      if (!storageWritable) return;
       try {
         window.localStorage.setItem(DISMISSED_STORAGE_KEY, JSON.stringify([...dismissedKeysFallback]));
-      } catch (_) {}
+      } catch (_) {
+        storageWritable = false;
+      }
     }
 
     function filterActiveAlerts(alerts, jobs) {
@@ -344,7 +361,7 @@
       return "info";
     }
 
-    function renderAlerts(usage, state) {
+    function renderAlerts(usage, state, focusHint = null) {
       const el = document.getElementById("alerts");
       const activeAlerts = sortAlerts(filterActiveAlerts(usage?.alerts || [], state?.jobs || []));
       const storedDismissed = loadDismissedKeys();
@@ -355,13 +372,28 @@
 
       const visibleAlerts = activeAlerts.filter(a => !prunedDismissed.has(alertKey(a)));
       const dismissedCount = activeAlerts.length - visibleAlerts.length;
+      const hasOverflow = visibleAlerts.length > MAX_VISIBLE_ALERTS;
+      const shown = (hasOverflow && !alertsExpanded) ? visibleAlerts.slice(0, MAX_VISIBLE_ALERTS) : visibleAlerts;
+
+      const sig = JSON.stringify({
+        expanded: Boolean(alertsExpanded && hasOverflow),
+        dismissed: dismissedCount,
+        totalVisible: visibleAlerts.length,
+        shown: shown.map(a => [alertKey(a), a.label, a.current_usd, a.limit_usd, a.ratio]),
+      });
+      if (sig === lastAlertsSignature && !focusHint) {
+        return;
+      }
+
+      const prevList = typeof el.querySelector === "function" ? el.querySelector(".alerts-list") : null;
+      const prevScrollTop = prevList ? prevList.scrollTop : 0;
+      lastAlertsSignature = sig;
+
       if (!visibleAlerts.length && !dismissedCount) {
         el.innerHTML = "";
         return;
       }
 
-      const hasOverflow = visibleAlerts.length > MAX_VISIBLE_ALERTS;
-      const shown = (hasOverflow && !alertsExpanded) ? visibleAlerts.slice(0, MAX_VISIBLE_ALERTS) : visibleAlerts;
       const toolbarBits = [];
       if (hasOverflow) {
         toolbarBits.push(
@@ -384,13 +416,39 @@
             return `
               <div class="alert ${esc(a.level)}">
                 <span><strong>${esc(a.level)}:</strong> ${esc(a.label)} is at ${fmtUsd(a.current_usd)} / ${fmtUsd(a.limit_usd)} est. API-equiv. (${Math.round((a.ratio || 0) * 100)}%)</span>
-                <button type="button" class="alert-btn" data-action="dismiss" data-alert-key="${esc(key)}" aria-label="Dismiss alert">×</button>
+                <button type="button" class="alert-btn" data-action="dismiss" data-alert-key="${esc(key)}" aria-label="Dismiss ${esc(a.label)} ${esc(a.level)} alert">×</button>
               </div>
             `;
           }).join("")}
         </div>
       ` : "";
       el.innerHTML = toolbarHtml + listHtml;
+
+      const nextList = typeof el.querySelector === "function" ? el.querySelector(".alerts-list") : null;
+      if (nextList && prevScrollTop > 0) {
+        nextList.scrollTop = prevScrollTop;
+      }
+      if (focusHint && typeof el.querySelector === "function") {
+        let target = null;
+        if (focusHint.action === "toggle") {
+          target = el.querySelector('button[data-action="toggle"]');
+        } else if (focusHint.action === "dismiss") {
+          const dismissBtns = typeof el.querySelectorAll === "function"
+            ? [...el.querySelectorAll('button[data-action="dismiss"]')]
+            : [];
+          if (dismissBtns.length) {
+            const idx = Math.min(focusHint.index ?? 0, dismissBtns.length - 1);
+            target = dismissBtns[idx];
+          } else {
+            target = el.querySelector('button[data-action="restore"]') || el.querySelector('button[data-action="toggle"]');
+          }
+        } else if (focusHint.action === "restore") {
+          target = el.querySelector('button[data-action="dismiss"]') || el.querySelector('button[data-action="toggle"]');
+        }
+        if (target && typeof target.focus === "function") {
+          target.focus();
+        }
+      }
     }
 
     function renderKpis(state, usage) {
@@ -471,7 +529,7 @@
               <div class="card-meta">
                 <span class="pill">r${job.round || 1}</span>
                 ${job.risk ? `<span class="pill info">${esc(job.risk)}</span>` : ""}
-                ${jobCost != null ? `<span class="pill">${fmtUsd(jobCost)}</span>` : ""}
+                ${jobCost != null ? `<span class="pill" title="Estimated API-equivalent spend">${fmtUsd(jobCost)}</span>` : ""}
                 ${prHtml}
               </div>
               ${rChips ? `<div class="chips">${rChips}</div>` : ""}
@@ -559,10 +617,11 @@
           .join(" · ");
         const attr = jobUsage.attribution;
         const splitText = attr
-          ? ` [direct: ${fmtUsd(attr.direct_usd)}, shared: ${fmtUsd(attr.shared_usd)}]`
+          ? ` [direct: ${fmtUsd(attr.direct_usd)}, shared (prorated): ${fmtUsd(attr.shared_usd)}]`
           : "";
+        const premReqs = Number(jobUsage.totals.premium_requests || 0).toFixed(2);
         document.getElementById("modal-cost").textContent =
-          `Attributed Est. API-Equiv. Cost: ${fmtUsd(jobUsage.totals.estimated_usd)}${splitText} (${fmtNum(jobUsage.totals.total_tokens)} tokens)` + (stages ? ` — ${stages}` : "");
+          `Attributed Est. API-Equiv. Cost: ${fmtUsd(jobUsage.totals.estimated_usd)}${splitText} (${fmtNum(jobUsage.totals.total_tokens)} tokens) · Premium Requests (Copilot billing metric): ${premReqs}` + (stages ? ` — ${stages}` : "");
       } else {
         document.getElementById("modal-cost").textContent = "";
       }
@@ -603,40 +662,73 @@
       const action = btn.dataset.action;
       if (action === "toggle") {
         alertsExpanded = !alertsExpanded;
-        renderAlerts(lastUsage, lastState);
+        renderAlerts(lastUsage, lastState, { action: "toggle" });
         return;
       }
       if (action === "dismiss") {
         const key = btn.dataset.alertKey;
         if (!key) return;
+        const el = document.getElementById("alerts");
+        const dismissBtns = typeof el.querySelectorAll === "function"
+          ? [...el.querySelectorAll('button[data-action="dismiss"]')]
+          : [];
+        const idx = Math.max(0, dismissBtns.indexOf(btn));
         const keys = loadDismissedKeys();
         keys.add(key);
         saveDismissedKeys(keys);
-        renderAlerts(lastUsage, lastState);
+        renderAlerts(lastUsage, lastState, { action: "dismiss", index: idx });
         return;
       }
       if (action === "restore") {
         saveDismissedKeys(new Set());
-        renderAlerts(lastUsage, lastState);
+        renderAlerts(lastUsage, lastState, { action: "restore" });
       }
     });
 
     async function reconcileNow() {
       const btn = document.getElementById("reconcile-btn");
       const status = document.getElementById("reconcile-status");
+      if (reconcileStatusTimer) {
+        clearTimeout(reconcileStatusTimer);
+        reconcileStatusTimer = null;
+      }
       btn.disabled = true;
+      if (status.classList) status.classList.remove("error");
       status.textContent = "Reconciling...";
       try {
         const res = await fetch("/api/reconcile", { method: "POST" });
-        const data = await res.json();
-        const count = (data.reconciled || []).length;
-        const suffix = data.offline_fallback ? " (offline fallback)" : "";
-        status.textContent = `Reconciled ${count} merged job(s)${suffix}`;
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (_) {
+          data = {};
+        }
+        const errs = Array.isArray(data.errors) ? data.errors.filter(Boolean) : [];
+        if (!res.ok || errs.length > 0) {
+          const firstErr = errs[0] || data.error || `HTTP ${res.status}`;
+          if (status.classList) status.classList.add("error");
+          status.textContent = `Reconcile failed: ${firstErr} — retry or run ./factory/bin/job reconcile`;
+        } else {
+          const checked = Number(data.checked || 0);
+          const recs = Array.isArray(data.reconciled) ? data.reconciled : [];
+          const count = recs.length;
+          const summaryIds = count > 0
+            ? " (" + recs.map(r => r.pr_number ? `#${r.pr_number}` : r.id).slice(0, 4).join(", ") + (count > 4 ? ", …" : "") + ")"
+            : "";
+          const suffix = data.offline_fallback ? " (via local git)" : (data.throttled ? " (cached)" : "");
+          status.textContent = `Checked ${checked} jobs · ${count} newly merged${summaryIds}${suffix}`;
+        }
         await refresh();
       } catch (err) {
-        status.textContent = "Reconcile error: " + err.message;
+        if (status.classList) status.classList.add("error");
+        status.textContent = `Reconcile failed: ${err.message} — retry or run ./factory/bin/job reconcile`;
       } finally {
         btn.disabled = false;
+        reconcileStatusTimer = setTimeout(() => {
+          status.textContent = "";
+          if (status.classList) status.classList.remove("error");
+          reconcileStatusTimer = null;
+        }, 12000);
       }
     }
 

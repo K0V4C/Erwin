@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -706,6 +707,9 @@ def cmd_sync(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
 
 PRE_BUILD_STAGES = frozenset({"intake", "route", "spec", "spec-approval", "needs-info"})
 PR_FIELDS = "number,url,state,mergedAt,mergeCommit,headRefName,baseRefName,body"
+MAX_TARGETED_PR_LOOKUPS = 5
+MANAGED_MERGE_GRACE_SECONDS = 120.0
+OFFLINE_FALLBACK_RESERVE_SECONDS = 2.0
 
 
 def _normalize_rest_pr(raw: dict[str, Any]) -> dict[str, Any]:
@@ -725,7 +729,7 @@ def _normalize_rest_pr(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _github_rest_get(url: str, token: str) -> Any:
+def _github_rest_get(url: str, token: str, *, timeout: float = 10.0) -> Any:
     req = urllib.request.Request(
         url,
         headers={
@@ -734,7 +738,7 @@ def _github_rest_get(url: str, token: str) -> Any:
             "User-Agent": "erwin-factory",
         },
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=max(0.5, timeout)) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -751,85 +755,158 @@ def _index_pr(
         by_number[num] = pr
 
 
+def _remaining_budget(deadline_mono: float) -> float:
+    return deadline_mono - time.monotonic()
+
+
 def _fetch_github_prs(
     cfg: dict[str, Any],
     needed_pr_numbers: set[int],
-) -> tuple[dict[str, list[dict[str, Any]]], dict[int, dict[str, Any]], bool, str | None]:
+    *,
+    net_deadline_mono: float,
+    errors: list[str],
+) -> tuple[dict[str, list[dict[str, Any]]], dict[int, dict[str, Any]], bool]:
     slug = cfg.get("repo", "")
     base = cfg.get("base_branch", "main")
     by_branch: dict[str, list[dict[str, Any]]] = {}
     by_number: dict[int, dict[str, Any]] = {}
 
-    if shutil.which("gh"):
+    rem = _remaining_budget(net_deadline_mono)
+    if rem <= 0.1:
+        errors.append("reconcile network deadline exhausted before GitHub lookup")
+        return {}, {}, True
+
+    gh_bin = shutil.which("gh")
+    if gh_bin:
         try:
             res = subprocess.run(
                 [
-                    "gh", "pr", "list", "--repo", slug, "--state", "all",
+                    gh_bin, "pr", "list", "--repo", slug, "--state", "all",
                     "--base", base, "--limit", "200", "--json", PR_FIELDS,
                 ],
                 text=True,
                 capture_output=True,
-                timeout=15,
+                timeout=max(0.5, rem),
                 check=False,
             )
-        except subprocess.TimeoutExpired:
-            return {}, {}, True, "gh pr list timed out"
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            errors.append(f"gh pr list failed: {exc}")
+            return {}, {}, True
         if res.returncode != 0:
             msg = (res.stderr or res.stdout or "gh pr list failed").strip().splitlines()[0]
-            return {}, {}, True, msg
+            errors.append(msg)
+            return {}, {}, True
         try:
             items = json.loads(res.stdout or "[]")
         except json.JSONDecodeError:
-            return {}, {}, True, "invalid JSON from gh pr list"
+            errors.append("invalid JSON from gh pr list")
+            return {}, {}, True
         if not isinstance(items, list):
-            return {}, {}, True, "unexpected payload from gh pr list"
+            errors.append("unexpected payload from gh pr list")
+            return {}, {}, True
         for pr in items:
             if isinstance(pr, dict):
                 _index_pr(pr, by_branch, by_number)
-        for num in sorted(needed_pr_numbers - set(by_number)):
+
+        missing = sorted(needed_pr_numbers - set(by_number))
+        if len(missing) > MAX_TARGETED_PR_LOOKUPS:
+            errors.append(
+                f"targeted PR lookup cap ({MAX_TARGETED_PR_LOOKUPS}) reached; "
+                f"skipped {len(missing) - MAX_TARGETED_PR_LOOKUPS} PR(s)"
+            )
+            missing = missing[:MAX_TARGETED_PR_LOOKUPS]
+
+        for num in missing:
+            rem = _remaining_budget(net_deadline_mono)
+            if rem <= 0.1:
+                errors.append(f"gh pr view #{num} skipped: network deadline reached")
+                break
             try:
                 vres = subprocess.run(
-                    ["gh", "pr", "view", str(num), "--repo", slug, "--json", PR_FIELDS],
+                    [gh_bin, "pr", "view", str(num), "--repo", slug, "--json", PR_FIELDS],
                     text=True,
                     capture_output=True,
-                    timeout=10,
+                    timeout=max(0.5, rem),
                     check=False,
                 )
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                errors.append(f"gh pr view #{num} failed: {exc}")
                 continue
-            if vres.returncode == 0 and vres.stdout.strip():
+            if vres.returncode != 0:
+                vmsg = (vres.stderr or vres.stdout or "non-zero exit").strip().splitlines()[0]
+                errors.append(f"gh pr view #{num} failed: {vmsg}")
+                continue
+            if vres.stdout.strip():
                 try:
                     pr = json.loads(vres.stdout)
                     if isinstance(pr, dict):
                         _index_pr(pr, by_branch, by_number)
                 except json.JSONDecodeError:
-                    continue
-        return by_branch, by_number, False, None
+                    errors.append(f"gh pr view #{num} returned invalid JSON")
+        return by_branch, by_number, False
 
     token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
     if not token:
-        return {}, {}, True, "gh CLI not found and GH_TOKEN/GITHUB_TOKEN unset"
+        errors.append("gh CLI not found and GH_TOKEN/GITHUB_TOKEN unset")
+        return {}, {}, True
 
-    try:
-        raw_list = _github_rest_get(
-            f"https://api.github.com/repos/{slug}/pulls?state=all&base={base}&per_page=100",
-            token,
-        )
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        return {}, {}, True, f"GitHub REST error: {exc}"
-    if not isinstance(raw_list, list):
-        return {}, {}, True, "unexpected GitHub REST pulls response"
-    for item in raw_list:
-        if isinstance(item, dict):
-            _index_pr(_normalize_rest_pr(item), by_branch, by_number)
-    for num in sorted(needed_pr_numbers - set(by_number)):
+    # Paginate up to 2 pages (200 PRs) to match gh pr list --limit 200.
+    for page in (1, 2):
+        rem = _remaining_budget(net_deadline_mono)
+        if rem <= 0.1:
+            if page == 1:
+                errors.append("GitHub REST deadline exhausted before pulls list")
+                return {}, {}, True
+            errors.append("GitHub REST page 2 skipped: network deadline reached")
+            break
         try:
-            item = _github_rest_get(f"https://api.github.com/repos/{slug}/pulls/{num}", token)
+            raw_list = _github_rest_get(
+                f"https://api.github.com/repos/{slug}/pulls?state=all&base={base}&per_page=100&page={page}",
+                token,
+                timeout=rem,
+            )
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            if page == 1:
+                errors.append(f"GitHub REST error: {exc}")
+                return {}, {}, True
+            errors.append(f"GitHub REST page {page} error: {exc}")
+            break
+        if not isinstance(raw_list, list):
+            if page == 1:
+                errors.append("unexpected GitHub REST pulls response")
+                return {}, {}, True
+            break
+        for item in raw_list:
             if isinstance(item, dict):
                 _index_pr(_normalize_rest_pr(item), by_branch, by_number)
-        except (urllib.error.URLError, TimeoutError, ValueError):
+        if len(raw_list) < 100:
+            break
+
+    missing = sorted(needed_pr_numbers - set(by_number))
+    if len(missing) > MAX_TARGETED_PR_LOOKUPS:
+        errors.append(
+            f"targeted PR lookup cap ({MAX_TARGETED_PR_LOOKUPS}) reached; "
+            f"skipped {len(missing) - MAX_TARGETED_PR_LOOKUPS} PR(s)"
+        )
+        missing = missing[:MAX_TARGETED_PR_LOOKUPS]
+
+    for num in missing:
+        rem = _remaining_budget(net_deadline_mono)
+        if rem <= 0.1:
+            errors.append(f"GitHub REST PR #{num} skipped: network deadline reached")
+            break
+        try:
+            item = _github_rest_get(
+                f"https://api.github.com/repos/{slug}/pulls/{num}",
+                token,
+                timeout=rem,
+            )
+            if isinstance(item, dict):
+                _index_pr(_normalize_rest_pr(item), by_branch, by_number)
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            errors.append(f"GitHub REST PR #{num} failed: {exc}")
             continue
-    return by_branch, by_number, False, None
+    return by_branch, by_number, False
 
 
 def _match_github_pr(
@@ -842,15 +919,21 @@ def _match_github_pr(
     if not branch:
         return "none", None
 
-    matches: list[dict[str, Any]] = [
-        pr for pr in by_branch.get(branch, [])
-        if pr.get("headRefName") == branch and pr.get("baseRefName") == base_branch
-    ]
+    created_dt = _parse_iso(data.get("created_at"))
     pr_num = data.get("pr_number")
-    if isinstance(pr_num, int) and pr_num in by_number:
-        pr = by_number[pr_num]
-        if pr.get("headRefName") == branch and pr not in matches:
-            matches.append(pr)
+    has_recorded_pr = isinstance(pr_num, int)
+
+    if has_recorded_pr:
+        # Never substitute a different PR matched only by branch when pr_number is recorded.
+        pr = by_number.get(pr_num)
+        if not pr or pr.get("headRefName") != branch or pr.get("baseRefName") != base_branch:
+            return "none", None
+        matches = [pr]
+    else:
+        matches = [
+            pr for pr in by_branch.get(branch, [])
+            if pr.get("headRefName") == branch and pr.get("baseRefName") == base_branch
+        ]
 
     if not matches:
         return "none", None
@@ -861,102 +944,176 @@ def _match_github_pr(
         state = str(pr.get("state") or "").upper()
         merged_at = (pr.get("mergedAt") or "").strip()
         merge_sha = ((pr.get("mergeCommit") or {}).get("oid") or "").strip()
-        if state == "MERGED" and merged_at and OID.fullmatch(merge_sha):
-            return "merged", {
-                "source": "github_pr",
-                "pr_number": pr.get("number"),
-                "pr_url": pr.get("url"),
-                "merge_sha": merge_sha,
-                "merged_at": merged_at,
-            }
+        if state != "MERGED" or not merged_at or not OID.fullmatch(merge_sha):
+            continue
+        merged_dt = _parse_iso(merged_at)
+        if merged_dt is None:
+            continue
+        if not has_recorded_pr and created_dt is not None and merged_dt < created_dt:
+            continue
+        return "merged", {
+            "source": "github_pr",
+            "pr_number": pr.get("number"),
+            "pr_url": pr.get("url"),
+            "merge_sha": merge_sha,
+            "merged_at": merged_at,
+        }
     return "closed", None
 
 
-def _resolve_base_ref(repo: Path, base: str) -> str | None:
+def _resolve_base_ref(repo: Path, base: str, *, timeout: float = 2.0) -> str | None:
     for ref in (f"origin/{base}", base):
-        res = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", ref],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", ref],
+                text=True,
+                capture_output=True,
+                timeout=max(0.5, timeout),
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
         if res.returncode == 0:
             return ref
     return None
 
 
-def _branch_tip_shas(repo: Path, branch: str) -> set[str]:
+def _branch_tip_shas(repo: Path, branch: str, *, timeout: float = 2.0) -> set[str]:
     tips: set[str] = set()
     for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
-        res = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", ref],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", ref],
+                text=True,
+                capture_output=True,
+                timeout=max(0.5, timeout),
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            continue
         sha = res.stdout.strip()
         if res.returncode == 0 and OID.fullmatch(sha):
             tips.add(sha)
     return tips
 
 
-def _detect_git_merge(repo: Path, cfg: dict[str, Any], data: dict[str, Any]) -> dict[str, Any] | None:
+def _get_git_first_parent_cache(
+    repo: Path,
+    base_branch: str,
+    git_cache: dict[str, Any],
+    *,
+    deadline_mono: float,
+) -> dict[str, Any]:
+    if "initialized" in git_cache:
+        return git_cache
+    git_cache["initialized"] = True
+    git_cache["base_ref"] = None
+    git_cache["merges"] = []
+    git_cache["commits"] = []
+
+    rem = _remaining_budget(deadline_mono)
+    if rem <= 0.1:
+        return git_cache
+    base_ref = _resolve_base_ref(repo, base_branch, timeout=min(2.0, rem))
+    if not base_ref:
+        return git_cache
+    git_cache["base_ref"] = base_ref
+
+    rem = _remaining_budget(deadline_mono)
+    if rem > 0.1:
+        try:
+            merges_res = subprocess.run(
+                ["git", "-C", str(repo), "log", "--first-parent", "--merges", "--format=%H\t%P\t%cI\t%s", base_ref],
+                text=True,
+                capture_output=True,
+                timeout=max(0.5, rem),
+                check=False,
+            )
+            if merges_res.returncode == 0:
+                git_cache["merges"] = merges_res.stdout.splitlines()
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+    rem = _remaining_budget(deadline_mono)
+    if rem > 0.1:
+        try:
+            commits_res = subprocess.run(
+                ["git", "-C", str(repo), "log", "--first-parent", "--format=%H\t%cI\t%s", base_ref],
+                text=True,
+                capture_output=True,
+                timeout=max(0.5, rem),
+                check=False,
+            )
+            if commits_res.returncode == 0:
+                git_cache["commits"] = commits_res.stdout.splitlines()
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    return git_cache
+
+
+def _detect_git_merge(
+    repo: Path,
+    cfg: dict[str, Any],
+    data: dict[str, Any],
+    git_cache: dict[str, Any],
+    *,
+    deadline_mono: float,
+) -> dict[str, Any] | None:
     if normalize_stage(data.get("stage")) in PRE_BUILD_STAGES:
         return None
-    base_ref = _resolve_base_ref(repo, cfg.get("base_branch", "main"))
-    if not base_ref:
+    cache = _get_git_first_parent_cache(
+        repo,
+        cfg.get("base_branch", "main"),
+        git_cache,
+        deadline_mono=deadline_mono,
+    )
+    if not cache.get("base_ref"):
         return None
 
     branch = str(data.get("branch") or "").strip()
     pr_num = data.get("pr_number") if isinstance(data.get("pr_number"), int) else None
-    tips = _branch_tip_shas(repo, branch) if branch else set()
+    created_dt = _parse_iso(data.get("created_at"))
+    rem = _remaining_budget(deadline_mono)
+    tips = _branch_tip_shas(repo, branch, timeout=min(1.0, max(0.2, rem))) if (branch and rem > 0.1) else set()
 
-    merges_res = subprocess.run(
-        ["git", "-C", str(repo), "log", "--first-parent", "--merges", "--format=%H\t%P\t%cI\t%s", base_ref],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if merges_res.returncode == 0:
-        for line in merges_res.stdout.splitlines():
-            parts = line.split("\t", 3)
-            if len(parts) != 4:
-                continue
-            sha, parents_str, commit_iso, subject = parts
-            parents = parents_str.split()
-            second_parent = parents[1] if len(parents) > 1 else ""
-            pr_match = pr_num is not None and bool(re.search(rf"Merge pull request #{pr_num}\b", subject))
-            branch_match = bool(branch) and (
-                bool(re.search(rf"from [^/\s]+/{re.escape(branch)}(?:\s|$)", subject))
-                or f"Merge branch '{branch}'" in subject
-            )
-            parent_match = bool(tips) and second_parent in tips
-            if not (pr_match or branch_match or parent_match):
-                continue
-            extracted = re.search(r"Merge pull request #(\d+)\b", subject)
-            found_pr = pr_num or (int(extracted.group(1)) if extracted else None)
-            return {
-                "source": "git_merge",
-                "pr_number": found_pr,
-                "pr_url": None,
-                "merge_sha": sha,
-                "merged_at": commit_iso,
-            }
+    for line in cache.get("merges", []):
+        parts = line.split("\t", 3)
+        if len(parts) != 4:
+            continue
+        sha, parents_str, commit_iso, subject = parts
+        commit_dt = _parse_iso(commit_iso)
+        if commit_dt is None:
+            continue
+        parents = parents_str.split()
+        second_parent = parents[1] if len(parents) > 1 else ""
+        extracted = re.search(r"Merge pull request #(\d+)\b", subject)
+        subject_pr = int(extracted.group(1)) if extracted else None
+        if pr_num is not None and subject_pr is not None and subject_pr != pr_num:
+            continue
+        pr_match = pr_num is not None and subject_pr == pr_num
+        branch_match = bool(branch) and (
+            bool(re.search(rf"from [^/\s]+/{re.escape(branch)}(?:\s|$)", subject))
+            or f"Merge branch '{branch}'" in subject
+        )
+        parent_match = bool(tips) and second_parent in tips
+        if not (pr_match or branch_match or parent_match):
+            continue
+        if not pr_match and created_dt is not None and commit_dt < created_dt:
+            continue
+        found_pr = pr_num or subject_pr
+        return {
+            "source": "git_merge",
+            "pr_number": found_pr,
+            "pr_url": None,
+            "merge_sha": sha,
+            "merged_at": commit_iso,
+        }
 
     if pr_num is None:
         return None
 
-    created_dt = _parse_iso(data.get("created_at"))
-    squash_res = subprocess.run(
-        ["git", "-C", str(repo), "log", "--first-parent", "--format=%H\t%cI\t%s", base_ref],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if squash_res.returncode != 0:
-        return None
     suffix = f"(#{pr_num})"
-    for line in squash_res.stdout.splitlines():
+    for line in cache.get("commits", []):
         parts = line.split("\t", 2)
         if len(parts) != 3:
             continue
@@ -964,7 +1121,9 @@ def _detect_git_merge(repo: Path, cfg: dict[str, Any], data: dict[str, Any]) -> 
         if not subject.rstrip().endswith(suffix):
             continue
         commit_dt = _parse_iso(commit_iso)
-        if created_dt is not None and commit_dt is not None and commit_dt < created_dt:
+        if commit_dt is None:
+            continue
+        if created_dt is not None and commit_dt < created_dt:
             continue
         return {
             "source": "git_squash",
@@ -982,24 +1141,39 @@ def _release_reconciled_claim(
     job_id: str,
     data: dict[str, Any],
     errors: list[str],
-) -> None:
+    *,
+    lock_timeout: float = 60.0,
+) -> bool:
     if not data.get("claim"):
-        return
+        return True
     a = read_record(repo, job_id)
     if not a or a.get("phase") == "released":
-        return
+        return True
     if identity(a) != data.get("claim"):
-        return
-    with effect_lock(repo, job_id):
-        try:
+        return True
+    try:
+        with effect_lock(repo, job_id, timeout=lock_timeout):
             remote = endpoint(repo, cfg)
             observed = observe(repo, remote, a["issue"])
             if observed != a["sha"]:
                 complete_cleanup(repo, a, observed)
-            elif bridge(repo, "disposition", a["issue"]) is True:
+                return True
+            if bridge(repo, "disposition", a["issue"]) is True:
                 cleanup(repo, remote, a)
-        except (SystemExit, Exception) as exc:
-            errors.append(f"{job_id}: claim cleanup warning: {exc}")
+                return True
+            return False
+    except (SystemExit, Exception) as exc:
+        errors.append(f"{job_id}: claim cleanup warning: {exc}")
+        return False
+
+
+def _is_recent_managed_merge(data: dict[str, Any], now_dt: dt.datetime) -> bool:
+    if normalize_stage(data.get("stage")) != "merging":
+        return False
+    updated_dt = _parse_iso(data.get("updated_at"))
+    if updated_dt is None:
+        return True
+    return (now_dt - updated_dt).total_seconds() < MANAGED_MERGE_GRACE_SECONDS
 
 
 def _reconcile_one_job(
@@ -1009,60 +1183,103 @@ def _reconcile_one_job(
     *,
     by_branch: dict[str, list[dict[str, Any]]],
     by_number: dict[int, dict[str, Any]],
+    git_cache: dict[str, Any],
     offline: bool,
     dry_run: bool,
     no_release_claims: bool,
+    automatic: bool,
+    non_blocking: bool,
+    deadline_mono: float,
+    now_dt: dt.datetime,
     errors: list[str],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     base_branch = cfg.get("base_branch", "main")
     slug = cfg.get("repo", "")
+    lock_timeout = 0.0 if non_blocking else 60.0
 
-    with admission_lock(repo, job_id):
-        with capacity_lock(repo):
-            data = load_job(repo, job_id)
-            if normalize_stage(data.get("stage")) in TERMINAL_STAGES:
-                return None, {"id": job_id, "reason": "already_terminal", "stage": data.get("stage")}
+    try:
+        with admission_lock(repo, job_id, timeout=lock_timeout):
+            with capacity_lock(repo, timeout=lock_timeout):
+                data = load_job(repo, job_id)
+                stage_norm = normalize_stage(data.get("stage"))
+                if stage_norm in TERMINAL_STAGES:
+                    needs_claim_retry = (
+                        stage_norm == "merged"
+                        and not dry_run
+                        and not offline
+                        and not no_release_claims
+                        and bool(data.get("claim"))
+                        and data.get("claim_released") is not True
+                    )
+                    if not needs_claim_retry:
+                        return None, {"id": job_id, "reason": "already_terminal", "stage": data.get("stage")}
+                    released = _release_reconciled_claim(
+                        repo, cfg, job_id, data, errors, lock_timeout=lock_timeout
+                    )
+                    if released:
+                        data["claim_released"] = True
+                        save_job(repo, job_id, data)
+                        return None, {"id": job_id, "reason": "claim_cleanup_completed", "stage": data.get("stage")}
+                    return None, {"id": job_id, "reason": "claim_cleanup_pending", "stage": data.get("stage")}
 
-            proof: dict[str, Any] | None = None
-            gh_status = "none"
-            if not offline:
-                gh_status, proof = _match_github_pr(data, base_branch, by_branch, by_number)
-                if gh_status in {"open", "closed"}:
-                    return None, {"id": job_id, "reason": f"pr_{gh_status}", "stage": data.get("stage")}
+                if automatic and _is_recent_managed_merge(data, now_dt):
+                    return None, {"id": job_id, "reason": "managed_merge_in_progress", "stage": data.get("stage")}
 
-            if proof is None:
-                proof = _detect_git_merge(repo, cfg, data)
-            if proof is None:
-                return None, {"id": job_id, "reason": "not_merged", "stage": data.get("stage")}
+                proof: dict[str, Any] | None = None
+                gh_status = "none"
+                if not offline:
+                    gh_status, proof = _match_github_pr(data, base_branch, by_branch, by_number)
+                    if gh_status in {"open", "closed"}:
+                        return None, {"id": job_id, "reason": f"pr_{gh_status}", "stage": data.get("stage")}
 
-            merge_ts = proof["merged_at"]
-            merge_sha = proof["merge_sha"]
-            pr_num = data.get("pr_number") or proof.get("pr_number")
-            pr_url = data.get("pr_url") or proof.get("pr_url")
-            if not pr_url and pr_num and slug:
-                pr_url = f"https://github.com/{slug}/pull/{pr_num}"
-            prev_stage = data.get("stage")
+                if proof is None:
+                    proof = _detect_git_merge(repo, cfg, data, git_cache, deadline_mono=deadline_mono)
+                if proof is None:
+                    return None, {"id": job_id, "reason": "not_merged", "stage": data.get("stage")}
 
-            if not dry_run:
-                close_open_span(data, merge_ts)
-                data["stage"] = "merged"
-                data["merge_sha"] = merge_sha
-                if pr_num is not None:
-                    data["pr_number"] = pr_num
-                if pr_url:
-                    data["pr_url"] = pr_url
-                data.setdefault("history", []).append(
-                    {
-                        "at": merge_ts,
-                        "stage": "merged",
-                        "round": data.get("round", 1),
-                        "note": f"reconciled externally merged ({proof['source']})",
-                    }
+                merge_ts = proof["merged_at"]
+                merge_sha = proof["merge_sha"]
+                pr_num = data.get("pr_number") or proof.get("pr_number")
+                pr_url = data.get("pr_url") or proof.get("pr_url")
+                if not pr_url and pr_num and slug:
+                    pr_url = f"https://github.com/{slug}/pull/{pr_num}"
+                prev_stage = data.get("stage")
+                has_claim = bool(data.get("claim"))
+
+                if not dry_run:
+                    close_open_span(data, merge_ts)
+                    data["stage"] = "merged"
+                    data["merge_sha"] = merge_sha
+                    if pr_num is not None:
+                        data["pr_number"] = pr_num
+                    if pr_url:
+                        data["pr_url"] = pr_url
+                    if has_claim:
+                        data["claim_released"] = False
+                    data.setdefault("history", []).append(
+                        {
+                            "at": merge_ts,
+                            "stage": "merged",
+                            "round": data.get("round", 1),
+                            "note": f"reconciled externally merged ({proof['source']})",
+                        }
+                    )
+                    save_job(repo, job_id, data)
+
+            if not dry_run and not offline and not no_release_claims and has_claim:
+                released = _release_reconciled_claim(
+                    repo, cfg, job_id, data, errors, lock_timeout=lock_timeout
                 )
-                save_job(repo, job_id, data)
-
-        if not dry_run and not offline and not no_release_claims:
-            _release_reconciled_claim(repo, cfg, job_id, data, errors)
+                if released:
+                    with capacity_lock(repo, timeout=lock_timeout):
+                        refreshed = load_job(repo, job_id)
+                        refreshed["claim_released"] = True
+                        save_job(repo, job_id, refreshed)
+    except SystemExit as exc:
+        if non_blocking and "Timed out waiting for factory lock" in str(exc):
+            reason = "managed_merge_in_progress" if automatic else "lock_contended"
+            return None, {"id": job_id, "reason": reason, "stage": None}
+        raise
 
     return {
         "id": job_id,
@@ -1077,8 +1294,17 @@ def _reconcile_one_job(
 
 
 def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    start_mono = time.monotonic()
+    deadline_seconds = max(1.0, float(getattr(args, "deadline_seconds", 12.0) or 12.0))
+    deadline_mono = start_mono + deadline_seconds
+    reserve = OFFLINE_FALLBACK_RESERVE_SECONDS if deadline_seconds > (OFFLINE_FALLBACK_RESERVE_SECONDS + 0.5) else (deadline_seconds * 0.4)
+    net_deadline_mono = deadline_mono - reserve
+    now_dt = dt.datetime.now(dt.timezone.utc)
+
     jobs_root = repo / "factory" / "jobs"
     target_ids: list[str] = []
+    claim_retry_ids: list[str] = []
+    allow_claim_retry = not args.offline and not args.no_release_claims and not args.dry_run
     if args.job_id:
         target_ids = [validate_job_id(args.job_id)]
     elif jobs_root.is_dir():
@@ -1090,8 +1316,16 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
                 data = json.loads(jf.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 continue
-            if normalize_stage(data.get("stage")) not in TERMINAL_STAGES:
+            stage_norm = normalize_stage(data.get("stage"))
+            if stage_norm not in TERMINAL_STAGES:
                 target_ids.append(data["id"])
+            elif (
+                allow_claim_retry
+                and stage_norm == "merged"
+                and data.get("claim")
+                and data.get("claim_released") is not True
+            ):
+                claim_retry_ids.append(data["id"])
 
     needed_prs: set[int] = set()
     for jid in target_ids:
@@ -1105,23 +1339,37 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
     errors: list[str] = []
 
     if not args.offline and target_ids:
-        by_branch, by_number, offline_fallback, err_msg = _fetch_github_prs(cfg, needed_prs)
-        if err_msg:
-            errors.append(err_msg)
+        by_branch, by_number, offline_fallback = _fetch_github_prs(
+            cfg,
+            needed_prs,
+            net_deadline_mono=net_deadline_mono,
+            errors=errors,
+        )
 
     effective_offline = args.offline or offline_fallback
+    git_cache: dict[str, Any] = {}
     reconciled: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    for jid in target_ids:
+    all_ids = target_ids + claim_retry_ids
+    for jid in all_ids:
+        if _remaining_budget(deadline_mono) <= 0.05:
+            errors.append(f"reconcile deadline ({deadline_seconds}s) reached; deferred remaining jobs")
+            skipped.append({"id": jid, "reason": "deadline_exceeded", "stage": None})
+            continue
         rec, skip = _reconcile_one_job(
             repo,
             cfg,
             jid,
             by_branch=by_branch,
             by_number=by_number,
+            git_cache=git_cache,
             offline=effective_offline,
             dry_run=args.dry_run,
             no_release_claims=args.no_release_claims,
+            automatic=bool(getattr(args, "automatic", False)),
+            non_blocking=bool(getattr(args, "non_blocking", False)),
+            deadline_mono=deadline_mono,
+            now_dt=now_dt,
             errors=errors,
         )
         if rec:
@@ -1246,6 +1494,9 @@ def main() -> None:
     p_rec.add_argument("--offline", action="store_true", help="Skip GitHub lookup and use local git proof only")
     p_rec.add_argument("--dry-run", action="store_true", help="Report planned reconciliations without modifying job.json")
     p_rec.add_argument("--no-release-claims", action="store_true", help="Skip remote claim cleanup during reconcile")
+    p_rec.add_argument("--automatic", action="store_true", help="Defer recent in-progress managed merges (hook/dashboard)")
+    p_rec.add_argument("--non-blocking", action="store_true", help="Skip contended locks immediately instead of waiting")
+    p_rec.add_argument("--deadline-seconds", type=float, default=12.0, help="Overall time budget in seconds (default: 12)")
 
     args = parser.parse_args()
     repo = resolve_repo(args.repo)

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -160,7 +161,7 @@ def query_local_events(cfg: dict[str, Any], db_path: Path) -> list[dict[str, Any
         item = dict(r)
         item["estimated_usd"] = compute_event_usd(cfg, item)
         filtered.append(item)
-    return filtered
+    return _dedupe_events(filtered)
 
 
 def empty_bucket() -> dict[str, Any]:
@@ -319,7 +320,8 @@ def _build_job_windows(
     for idx, span in enumerate(spans):
         span_agent_id = str(span.get("agent_id") or "").strip() or None
         span_stage = span.get("stage") or "unknown"
-        if normalize_stage(span_stage) in NON_EXECUTION_STAGES and not span_agent_id:
+        span_is_passive = normalize_stage(span_stage) in NON_EXECUTION_STAGES
+        if span_is_passive and not span_agent_id:
             continue
         start = parsed_starts[idx]
         if start is None:
@@ -334,8 +336,8 @@ def _build_job_windows(
             )
             if next_start is not None:
                 end = next_start
-            elif is_inactive:
-                end = cutoff_dt if (cutoff_dt is not None and cutoff_dt >= start) else start
+            elif is_inactive or span_is_passive:
+                end = cutoff_dt if (is_inactive and cutoff_dt is not None and cutoff_dt >= start) else start
             else:
                 end = max(start, now_dt)
                 is_live_open = True
@@ -371,10 +373,37 @@ def _window_covers(win: dict[str, Any], ev_dt: dt.datetime) -> bool:
 def _cwd_in_worktree(ev_cwd: Path | None, worktree: Path | None) -> bool:
     if ev_cwd is None or worktree is None:
         return False
-    try:
-        return os.path.commonpath([str(ev_cwd), str(worktree)]) == str(worktree)
-    except ValueError:
-        return False
+    return ev_cwd.is_relative_to(worktree)
+
+
+def _distribute_usd_units(raw_by_key: dict[str, float], total_raw: float) -> dict[str, float]:
+    """Quantize USD partition at $0.0001 via deterministic largest-remainder rounding."""
+    if not raw_by_key:
+        return {}
+    scale = 10_000
+    target_units = int(round(total_raw * scale))
+    floors: dict[str, int] = {}
+    remainders: dict[str, float] = {}
+    for key in sorted(raw_by_key):
+        exact = float(raw_by_key[key]) * scale
+        floor_u = max(0, int(math.floor(exact + 1e-12)))
+        floors[key] = floor_u
+        remainders[key] = exact - floor_u
+
+    diff = target_units - sum(floors.values())
+    if diff > 0:
+        order = sorted(raw_by_key.keys(), key=lambda k: (-remainders[k], k))
+        for key in order[:diff]:
+            floors[key] += 1
+    elif diff < 0:
+        order = sorted(
+            [k for k in raw_by_key if floors[k] > 0],
+            key=lambda k: (remainders[k], k),
+        )
+        for key in order[:-diff]:
+            floors[key] -= 1
+
+    return {key: round(floors[key] / scale, 4) for key in raw_by_key}
 
 
 def _select_candidates(
@@ -495,9 +524,22 @@ def attribute_events(
                 job_shared_usd[jid] += share_usd
                 job_shared_events[jid] += 1
 
+    raw_partition: dict[str, float] = {
+        jid: float(job_totals[jid]["estimated_usd"]) for jid in jobs_meta
+    }
+    raw_partition["__unattributed__"] = float(unattributed["estimated_usd"])
+    quantized_partition = _distribute_usd_units(raw_partition, local_total_raw)
+
     job_reports: dict[str, Any] = {}
     for jid, job in jobs_meta.items():
         stage_norm = normalize_stage(job.get("stage"))
+        finalized_totals = finalize_bucket(job_totals[jid])
+        q_total = quantized_partition[jid]
+        finalized_totals["estimated_usd"] = q_total
+        q_split = _distribute_usd_units(
+            {"direct": job_direct_usd[jid], "shared": job_shared_usd[jid]},
+            q_total,
+        )
         job_reports[jid] = {
             "job_id": jid,
             "title": job.get("title", ""),
@@ -505,17 +547,18 @@ def attribute_events(
             "stage": job.get("stage"),
             "active": bool(stage_norm and stage_norm not in INACTIVE_STAGES),
             "terminal": stage_norm in TERMINAL_STAGES,
-            "totals": finalize_bucket(job_totals[jid]),
+            "totals": finalized_totals,
             "by_stage": {k: finalize_bucket(v) for k, v in job_by_stage[jid].items()},
             "by_round": {k: finalize_bucket(v) for k, v in job_by_round[jid].items()},
             "attribution": {
-                "direct_usd": round(job_direct_usd[jid], 4),
-                "shared_usd": round(job_shared_usd[jid], 4),
+                "direct_usd": q_split["direct"],
+                "shared_usd": q_split["shared"],
                 "shared_events": job_shared_events[jid],
             },
         }
 
     finalize_bucket(unattributed)
+    unattributed["estimated_usd"] = quantized_partition["__unattributed__"]
     attribution_summary = {
         "attributed_usd": round(sum(r["totals"]["estimated_usd"] for r in job_reports.values()), 4),
         "direct_usd": round(sum(r["attribution"]["direct_usd"] for r in job_reports.values()), 4),
@@ -598,13 +641,15 @@ def aggregate_records(
     repo: Path,
     local_events_for_jobs: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    deduped_local = _dedupe_events(local_events_for_jobs)
+    effective_records = deduped_local if records is local_events_for_jobs else records
     totals = empty_bucket()
     by_model: dict[str, dict[str, Any]] = {}
     by_contributor: dict[str, dict[str, Any]] = {}
     by_day: dict[str, dict[str, Any]] = {}
     by_agent: dict[str, dict[str, Any]] = {}
 
-    for rec in records:
+    for rec in effective_records:
         add_to_bucket(totals, rec)
         model = rec.get("model") or "unknown"
         add_to_bucket(by_model.setdefault(model, empty_bucket()), rec)
@@ -624,7 +669,7 @@ def aggregate_records(
         if d != "unknown"
     ]
     agents_out = {k: finalize_bucket(v) for k, v in sorted(by_agent.items())}
-    job_reports, unattributed, attribution_summary = attribute_events(repo, local_events_for_jobs)
+    job_reports, unattributed, attribution_summary = attribute_events(repo, deduped_local)
 
     today_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     today_usd = next((d["estimated_usd"] for d in days_out if d["date"] == today_str), 0.0)
@@ -652,7 +697,7 @@ def build_export_rows(events: list[dict[str, Any]], contributor: str) -> list[di
     No prompts, responses, file paths, or secrets are ever exported.
     """
     grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    for ev in events:
+    for ev in _dedupe_events(events):
         sid = str(ev.get("session_id") or "unknown")
         day = str(ev.get("created_at") or "")[:10] or "unknown"
         model = str(ev.get("model") or "unknown")

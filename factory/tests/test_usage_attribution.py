@@ -462,17 +462,155 @@ class TestUsageAttribution(unittest.TestCase):
             for st in stages:
                 self.assertGreater(report["by_job"][f"job-{st}"]["totals"]["estimated_usd"], 0.0)
 
+    def test_small_shared_usd_exact_conservation_and_duplicate_canonicalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = init_temp_repo(root)
+            for jid in ("job-a", "job-b", "job-c"):
+                _write_job(
+                    repo,
+                    {
+                        "id": jid,
+                        "title": jid,
+                        "issue": None,
+                        "stage": "build",
+                        "round": 1,
+                        "branch": f"factory/{jid}",
+                        "worktree": str(root / "wt" / jid),
+                        "created_at": "2026-04-16T10:00:00+00:00",
+                        "updated_at": "2026-04-16T10:10:00+00:00",
+                        "stage_spans": [
+                            {"stage": "build", "round": 1, "started_at": "2026-04-16T10:00:00+00:00", "ended_at": "2026-04-16T10:10:00+00:00"}
+                        ],
+                        "history": [],
+                    },
+                )
+
+            usage_mod = _load_script_module("usage")
+            cfg = usage_mod.load_config(repo)
+            # 70 uncached input tokens at $3/1M = $0.00021 split across 3 jobs ($0.00007 each).
+            # Include a duplicate event with identical id to verify canonical dedup in both totals & attribution.
+            raw_ev = {
+                "id": 999,
+                "session_id": "s1",
+                "turn_index": 1,
+                "model": "default",
+                "input_tokens": 70,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "reasoning_tokens": 0,
+                "request_multiplier": 0.0,
+                "duration_ms": 100,
+                "created_at": "2026-04-16T10:05:00+00:00",
+                "cwd": str(repo),
+                "estimated_usd": 0.00021,
+            }
+            events = [dict(raw_ev), dict(raw_ev)]
+            report = usage_mod.aggregate_records(events, cfg, repo, events)
+            self.assertEqual(report["totals"]["api_calls"], 1)
+            self.assertEqual(report["totals"]["estimated_usd"], 0.0002)
+
+            sum_jobs = round(sum(j["totals"]["estimated_usd"] for j in report["by_job"].values()), 4)
+            unattr = report["unattributed"]["estimated_usd"]
+            self.assertEqual(round(sum_jobs + unattr, 4), report["totals"]["estimated_usd"])
+            # Deterministic largest-remainder: job-a and job-b get $0.0001, job-c gets $0.0000
+            self.assertEqual(report["by_job"]["job-a"]["totals"]["estimated_usd"], 0.0001)
+            self.assertEqual(report["by_job"]["job-b"]["totals"]["estimated_usd"], 0.0001)
+            self.assertEqual(report["by_job"]["job-c"]["totals"]["estimated_usd"], 0.0)
+
+    def test_legacy_open_passive_span_with_agent_id_does_not_extend_to_now(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = init_temp_repo(root)
+            # Active job with a legacy open passive span (ended_at=None) carrying explicit agent_id
+            _write_job(
+                repo,
+                {
+                    "id": "job-legacy-passive",
+                    "title": "Legacy passive span",
+                    "issue": None,
+                    "stage": "build",
+                    "round": 1,
+                    "branch": "factory/job-legacy-passive",
+                    "worktree": str(root / "wt" / "job-legacy-passive"),
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:05:00+00:00",
+                    "stage_spans": [
+                        {
+                            "stage": "needs-human",
+                            "round": 1,
+                            "agent_id": "agent-shared",
+                            "started_at": "2026-04-16T10:00:00+00:00",
+                            "ended_at": None,
+                        }
+                    ],
+                    "history": [],
+                },
+            )
+            # Legitimate later job executing with the same agent_id
+            _write_job(
+                repo,
+                {
+                    "id": "job-real-exec",
+                    "title": "Real exec",
+                    "issue": None,
+                    "stage": "build",
+                    "round": 1,
+                    "branch": "factory/job-real-exec",
+                    "worktree": str(root / "wt" / "job-real-exec"),
+                    "created_at": "2026-04-16T11:00:00+00:00",
+                    "updated_at": "2026-04-16T11:10:00+00:00",
+                    "stage_spans": [
+                        {
+                            "stage": "build",
+                            "round": 1,
+                            "agent_id": "agent-shared",
+                            "started_at": "2026-04-16T11:00:00+00:00",
+                            "ended_at": "2026-04-16T11:10:00+00:00",
+                        }
+                    ],
+                    "history": [],
+                },
+            )
+
+            db = root / "session-store.db"
+            _create_db_with_events(
+                db,
+                sessions=[{"id": "s1", "cwd": str(repo)}],
+                events=[
+                    {
+                        "id": 1,
+                        "session_id": "s1",
+                        "turn_index": 1,
+                        "agent_id": "agent-shared",
+                        "input_tokens": 100_000,
+                        "created_at": "2026-04-16T11:05:00+00:00",
+                    }
+                ],
+            )
+            res = run_script("usage", "--repo", str(repo), "--db", str(db), "summary")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            report = json.loads(res.stdout)
+            self.assertEqual(report["by_job"]["job-legacy-passive"]["totals"]["estimated_usd"], 0.0)
+            self.assertEqual(report["by_job"]["job-real-exec"]["totals"]["estimated_usd"], 0.3)
+
     def test_dashboard_api_and_alert_ui_behavior(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = init_temp_repo(root)
             shutil.copy2(REPO_ROOT / "factory" / "dashboard.html", repo / "factory" / "dashboard.html")
             db = root / "session-store.db"
+            # Seed >$5 spend (2,000,000 input tokens at $3/1M = $6.00 each) on both an active and an inactive job.
             _create_db_with_events(
                 db,
-                sessions=[{"id": "s1", "cwd": str(repo)}],
+                sessions=[
+                    {"id": "s-done", "cwd": str(root / "wt" / "job-done")},
+                    {"id": "s-active", "cwd": str(root / "wt" / "job-active")},
+                ],
                 events=[
-                    {"id": 1, "session_id": "s1", "turn_index": 1, "input_tokens": 100_000, "created_at": "2026-04-16T10:05:00+00:00"},
+                    {"id": 1, "session_id": "s-done", "turn_index": 1, "input_tokens": 2_000_000, "created_at": "2026-04-16T10:05:00+00:00"},
+                    {"id": 2, "session_id": "s-active", "turn_index": 1, "input_tokens": 2_000_000, "created_at": "2026-04-16T10:05:00+00:00"},
                 ],
             )
             _write_job(
@@ -493,6 +631,24 @@ class TestUsageAttribution(unittest.TestCase):
                     "history": [],
                 },
             )
+            _write_job(
+                repo,
+                {
+                    "id": "job-active",
+                    "title": "Active Over Budget",
+                    "issue": None,
+                    "stage": "build",
+                    "round": 1,
+                    "branch": "factory/job-active",
+                    "worktree": str(root / "wt" / "job-active"),
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [
+                        {"stage": "build", "round": 1, "started_at": "2026-04-16T10:00:00+00:00", "ended_at": "2026-04-16T10:10:00+00:00"}
+                    ],
+                    "history": [],
+                },
+            )
 
             dash_mod = _load_script_module("dashboard")
             server = ThreadingHTTPServer(("127.0.0.1", 0), dash_mod.make_handler(repo, str(db)))
@@ -504,7 +660,12 @@ class TestUsageAttribution(unittest.TestCase):
                     usage_payload = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(usage_payload["cost_basis"], "estimated_api_equivalent_usd")
                 self.assertIn("unattributed", usage_payload)
+                self.assertEqual(usage_payload["by_job"]["job-done"]["totals"]["estimated_usd"], 6.0)
+                self.assertEqual(usage_payload["by_job"]["job-active"]["totals"]["estimated_usd"], 6.0)
                 self.assertEqual([a for a in usage_payload["alerts"] if a["scope"] == "job:job-done"], [])
+                active_alerts = [a for a in usage_payload["alerts"] if a["scope"] == "job:job-active"]
+                self.assertEqual(len(active_alerts), 1)
+                self.assertEqual(active_alerts[0]["level"], "EXCEEDED")
 
                 req = urllib.request.Request(f"http://127.0.0.1:{port}/api/reconcile", method="POST", data=b"")
                 with urllib.request.urlopen(req, timeout=10) as resp:
@@ -516,59 +677,241 @@ class TestUsageAttribution(unittest.TestCase):
                     html = resp.read().decode("utf-8")
                 self.assertIn('id="reconcile-btn"', html)
                 self.assertIn("Project Est. API-Equiv. Spend", html)
+                self.assertIn("overflow-wrap: anywhere", html)
 
-                # Exercise the dashboard JS alert filtering, sorting, capping, dismissal & auto-prune logic.
+                # Exercise the full dashboard JS (including event listeners, focus/scroll preservation,
+                # localStorage failure resilience, and reconcileNow error/empty/success states).
                 node_bin = shutil.which("node")
-                if node_bin:
-                    script_match = re.search(r"<script>(.*?)</script>", html, re.S)
-                    self.assertIsNotNone(script_match)
-                    # Extract pure functions before DOM listeners by running them in a tiny Node harness.
-                    harness = """
-                    const fs = require('fs');
-                    const html = fs.readFileSync(process.argv[1], 'utf8');
-                    const m = html.match(/<script>([\\s\\S]*?)<\\/script>/);
-                    const code = m[1].split('document.getElementById("modal-close")')[0];
-                    const store = {};
-                    global.window = { localStorage: {
-                      getItem: (k) => (k in store ? store[k] : null),
-                      setItem: (k, v) => { store[k] = String(v); },
-                    }};
-                    let alertsHtml = "";
-                    global.document = { getElementById: (id) => ({
-                      set innerHTML(v) { if (id === "alerts") alertsHtml = v; },
-                      get innerHTML() { return alertsHtml; },
-                    })};
-                    eval(code);
-                    const state = { jobs: [
+                self.assertIsNotNone(node_bin, "node is required for dashboard JS tests")
+                harness = r"""
+                const fs = require('fs');
+                const html = fs.readFileSync(process.argv[1], 'utf8');
+                const m = html.match(/<script>([\s\S]*?)<\/script>/);
+                if (!m) throw new Error("Missing script block");
+                // Strip the final auto-boot calls (refresh(); setInterval(...)) so the harness drives them explicitly.
+                const code = m[1].replace(/refresh\(\);\s*setInterval\(refresh,\s*5000\);\s*$/, '');
+
+                const store = {};
+                let failStorageWrites = false;
+                global.window = {
+                  localStorage: {
+                    getItem: (k) => (k in store ? store[k] : null),
+                    setItem: (k, v) => {
+                      if (failStorageWrites) throw new Error("QuotaExceededError");
+                      store[k] = String(v);
+                    },
+                  },
+                };
+
+                let focusedBtn = null;
+                let alertsRenderCount = 0;
+                let alertsListEl = null;
+                const listeners = {};
+
+                function parseButtons(htmlStr) {
+                  const btns = [];
+                  const re = /<button([^>]*)>([\s\S]*?)<\/button>/g;
+                  let match;
+                  while ((match = re.exec(htmlStr)) !== null) {
+                    const attrs = match[1];
+                    const actionM = attrs.match(/data-action="([^"]+)"/);
+                    const keyM = attrs.match(/data-alert-key="([^"]+)"/);
+                    const ariaM = attrs.match(/aria-label="([^"]+)"/);
+                    const btn = {
+                      dataset: { action: actionM ? actionM[1] : undefined, alertKey: keyM ? keyM[1] : undefined },
+                      ariaLabel: ariaM ? ariaM[1] : undefined,
+                      text: match[2],
+                      closest: (sel) => (sel === "button[data-action]" && actionM ? btn : null),
+                      focus: () => { focusedBtn = btn; },
+                    };
+                    btns.push(btn);
+                  }
+                  return btns;
+                }
+
+                const elements = {};
+                function makeEl(id) {
+                  const classes = new Set();
+                  let _html = "";
+                  let _btns = [];
+                  const el = {
+                    id,
+                    disabled: false,
+                    textContent: "",
+                    classList: {
+                      add: (c) => classes.add(c),
+                      remove: (c) => classes.delete(c),
+                      contains: (c) => classes.has(c),
+                    },
+                    addEventListener: (ev, fn) => { listeners[`${id}:${ev}`] = fn; },
+                    set innerHTML(v) {
+                      _html = v;
+                      if (id === "alerts") {
+                        alertsRenderCount += 1;
+                        _btns = parseButtons(v);
+                        alertsListEl = v.includes('class="alerts-list') ? { scrollTop: 0 } : null;
+                      }
+                    },
+                    get innerHTML() { return _html; },
+                    querySelector: (sel) => {
+                      if (sel === ".alerts-list") return alertsListEl;
+                      if (sel === 'button[data-action="toggle"]') return _btns.find(b => b.dataset.action === "toggle") || null;
+                      if (sel === 'button[data-action="dismiss"]') return _btns.find(b => b.dataset.action === "dismiss") || null;
+                      if (sel === 'button[data-action="restore"]') return _btns.find(b => b.dataset.action === "restore") || null;
+                      return null;
+                    },
+                    querySelectorAll: (sel) => {
+                      if (sel === 'button[data-action="dismiss"]') return _btns.filter(b => b.dataset.action === "dismiss");
+                      return [];
+                    },
+                  };
+                  elements[id] = el;
+                  return el;
+                }
+
+                global.document = {
+                  getElementById: (id) => elements[id] || makeEl(id),
+                };
+
+                let fetchQueue = [];
+                global.fetch = async (url, opts) => {
+                  const next = fetchQueue.shift();
+                  if (!next) return { ok: true, status: 200, json: async () => ({ jobs: [], alerts: [], totals: {} }) };
+                  if (next instanceof Error) throw next;
+                  return next;
+                };
+
+                eval(code + `
+                (async () => {
+                  const state = {
+                    repo: "K0V4C/Erwin",
+                    supported_platforms: ["linux"],
+                    checkpoint: { interval_minutes: 30, content: null },
+                    escalation: { owners: ["@K0V4C"] },
+                    steps: {},
+                    review_panel: {},
+                    jobs: [
                       { id: "a", stage: "build" },
                       { id: "b", stage: "build" },
                       { id: "c", stage: "build" },
                       { id: "done", stage: "merged" },
-                    ]};
-                    const usage = { alerts: [
+                    ],
+                  };
+                  const usage = {
+                    totals: { estimated_usd: 50, total_tokens: 1000, input_tokens: 500, output_tokens: 500, cache_read_tokens: 0, cache_hit_ratio: 0, premium_requests: 1, api_calls: 1 },
+                    unattributed: { estimated_usd: 0 },
+                    budgets: { project_usd: 40 },
+                    by_model: {},
+                    by_contributor: {},
+                    by_day: [],
+                    by_job: {},
+                    alerts: [
                       { level: "WARN", scope: "job:a", job_id: "a", stage: "build", label: "Job a", current_usd: 4, limit_usd: 5, ratio: 0.8 },
                       { level: "EXCEEDED", scope: "job:b", job_id: "b", stage: "build", label: "Job b", current_usd: 6, limit_usd: 5, ratio: 1.2 },
                       { level: "EXCEEDED", scope: "project", label: "Project", current_usd: 50, limit_usd: 40, ratio: 1.25 },
                       { level: "EXCEEDED", scope: "job:done", job_id: "done", stage: "merged", label: "Job done", current_usd: 99, limit_usd: 5, ratio: 19.8 },
-                    ]};
-                    renderAlerts(usage, state);
-                    const shownCount = (alertsHtml.match(/class="alert /g) || []).length;
-                    if (shownCount !== 2) throw new Error("Expected max 2 visible alerts, got " + shownCount);
-                    if (alertsHtml.includes("Job done")) throw new Error("Inactive job alert leaked");
-                    if (!alertsHtml.includes("Show all 3")) throw new Error("Missing expand toggle");
-                    const dismissed = new Set(["project|EXCEEDED", "stale|WARN"]);
-                    const pruned = pruneDismissedKeys(dismissed, filterActiveAlerts(usage.alerts, state.jobs));
-                    if (pruned.has("stale|WARN") || !pruned.has("project|EXCEEDED")) throw new Error("Auto-prune failed");
-                    console.log("JS_OK");
-                    """
-                    nres = subprocess.run(
-                        [node_bin, "-e", harness, str(repo / "factory" / "dashboard.html")],
-                        text=True,
-                        capture_output=True,
-                        check=False,
-                    )
-                    self.assertEqual(nres.returncode, 0, nres.stderr or nres.stdout)
-                    self.assertIn("JS_OK", nres.stdout)
+                    ],
+                  };
+
+                  // 1) Initial refresh: max 2 visible, inactive filtered out, unique descriptive aria-labels
+                  fetchQueue = [
+                    { ok: true, status: 200, json: async () => state },
+                    { ok: true, status: 200, json: async () => usage },
+                  ];
+                  await refresh();
+                  const alertsEl = document.getElementById("alerts");
+                  const shownCount = (alertsEl.innerHTML.match(/class="alert /g) || []).length;
+                  if (shownCount !== 2) throw new Error("Expected max 2 visible alerts, got " + shownCount);
+                  if (alertsEl.innerHTML.includes("Job done")) throw new Error("Inactive job alert leaked");
+                  if (!alertsEl.innerHTML.includes("Show all 3")) throw new Error("Missing expand toggle");
+                  if (!alertsEl.innerHTML.includes('aria-label="Dismiss Project EXCEEDED alert"')) {
+                    throw new Error("Missing descriptive dismiss aria-label");
+                  }
+
+                  // 2) Click toggle via real click listener -> expands to 3 & restores focus to toggle
+                  const toggleBtn = alertsEl.querySelector('button[data-action="toggle"]');
+                  listeners["alerts:click"]({ target: toggleBtn });
+                  if ((alertsEl.innerHTML.match(/class="alert /g) || []).length !== 3) throw new Error("Expand failed");
+                  if (!focusedBtn || focusedBtn.dataset.action !== "toggle") throw new Error("Toggle focus not restored");
+
+                  // 3) Unchanged 5s refresh must NOT re-render or reset scrollTop
+                  alertsListEl.scrollTop = 85;
+                  const countBefore = alertsRenderCount;
+                  renderAlerts(usage, state);
+                  if (alertsRenderCount !== countBefore) throw new Error("Unchanged refresh re-rendered alerts");
+                  if (alertsListEl.scrollTop !== 85) throw new Error("scrollTop was reset on unchanged refresh");
+
+                  // 4) Simulate localStorage write failure -> in-memory dismissal must stay authoritative across refreshes
+                  failStorageWrites = true;
+                  const firstDismiss = alertsEl.querySelector('button[data-action="dismiss"]');
+                  listeners["alerts:click"]({ target: firstDismiss });
+                  if ((alertsEl.innerHTML.match(/class="alert /g) || []).length !== 2) throw new Error("Dismiss failed");
+                  if (!alertsEl.innerHTML.includes("Restore 1 dismissed")) throw new Error("Missing restore button");
+                  if (!focusedBtn || focusedBtn.dataset.action !== "dismiss") throw new Error("Dismiss focus not restored");
+                  // Force re-evaluation on next refresh with stale localStorage -> dismissed item must NOT reappear
+                  lastAlertsSignature = null;
+                  renderAlerts(usage, state);
+                  if ((alertsEl.innerHTML.match(/class="alert /g) || []).length !== 2) {
+                    throw new Error("Stale localStorage overrode in-memory dismissal");
+                  }
+
+                  // 5) Restore dismissed alerts via click listener
+                  const restoreBtn = alertsEl.querySelector('button[data-action="restore"]');
+                  listeners["alerts:click"]({ target: restoreBtn });
+                  if ((alertsEl.innerHTML.match(/class="alert /g) || []).length !== 3) throw new Error("Restore failed");
+
+                  // 6) Test reconcileNow error, empty, and success states
+                  const statusEl = document.getElementById("reconcile-status");
+                  // 6a) Error response
+                  fetchQueue = [
+                    { ok: true, status: 200, json: async () => ({ checked: 2, reconciled: [], offline_fallback: true, errors: ["reconcile timed out"] }) },
+                    { ok: true, status: 200, json: async () => state },
+                    { ok: true, status: 200, json: async () => usage },
+                  ];
+                  await reconcileNow();
+                  if (!statusEl.textContent.includes("Reconcile failed: reconcile timed out")) {
+                    throw new Error("Expected reconcile error message, got: " + statusEl.textContent);
+                  }
+                  if (!statusEl.classList.contains("error")) throw new Error("Expected error class on status");
+
+                  // 6b) Empty success response
+                  fetchQueue = [
+                    { ok: true, status: 200, json: async () => ({ checked: 4, reconciled: [], offline_fallback: false, errors: [] }) },
+                    { ok: true, status: 200, json: async () => state },
+                    { ok: true, status: 200, json: async () => usage },
+                  ];
+                  await reconcileNow();
+                  if (statusEl.textContent !== "Checked 4 jobs · 0 newly merged") {
+                    throw new Error("Expected empty status message, got: " + statusEl.textContent);
+                  }
+                  if (statusEl.classList.contains("error")) throw new Error("Unexpected error class on clean empty result");
+
+                  // 6c) Non-empty success response with PR numbers
+                  fetchQueue = [
+                    { ok: true, status: 200, json: async () => ({ checked: 4, reconciled: [{ id: "j1", pr_number: 80 }, { id: "j2", pr_number: 88 }], offline_fallback: false, errors: [] }) },
+                    { ok: true, status: 200, json: async () => state },
+                    { ok: true, status: 200, json: async () => usage },
+                  ];
+                  await reconcileNow();
+                  if (!statusEl.textContent.includes("Checked 4 jobs · 2 newly merged (#80, #88)")) {
+                    throw new Error("Expected reconciled summary, got: " + statusEl.textContent);
+                  }
+                  if (reconcileStatusTimer) clearTimeout(reconcileStatusTimer);
+                  console.log("JS_OK");
+                })().catch(err => {
+                  console.error(err);
+                  process.exit(1);
+                });
+                `);
+                """
+                nres = subprocess.run(
+                    [node_bin, "-e", harness, str(repo / "factory" / "dashboard.html")],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(nres.returncode, 0, nres.stderr or nres.stdout)
+                self.assertIn("JS_OK", nres.stdout)
             finally:
                 server.shutdown()
                 server.server_close()
