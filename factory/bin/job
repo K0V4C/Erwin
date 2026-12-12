@@ -28,6 +28,7 @@ from factory_lib import (
     utc_now,
     validate_job_id,
 )
+from issue_claim import acquire_issue, admission_lock
 
 TRANSITIONS: dict[str, set[str]] = {
     "intake": {"route", "spec", "needs-info", "rejected"},
@@ -133,6 +134,14 @@ def open_span(data: dict[str, Any], cfg: dict[str, Any], stage: str, now: str) -
 
 def cmd_init(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
     job_id = validate_job_id(args.job_id)
+    if args.issue is not None:
+        with admission_lock(repo, job_id):
+            initialize(repo, cfg, args, job_id)
+    else:
+        initialize(repo, cfg, args, job_id)
+
+
+def initialize(repo: Path, cfg: dict[str, Any], args: argparse.Namespace, job_id: str) -> None:
     path = job_file(repo, job_id)
     if path.exists():
         raise SystemExit(f"Job '{job_id}' already exists at {path}")
@@ -165,6 +174,8 @@ def cmd_init(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
         "stage_spans": [],
         "history": [{"at": now, "stage": initial_stage, "round": 1, "note": "initialized"}],
     }
+    if args.issue is not None:
+        data["claim"] = acquire_issue(repo, cfg, job_id, args.issue)
     open_span(data, cfg, initial_stage, now)
     save_job(repo, job_id, data)
     print(json.dumps(data, indent=2))

@@ -67,7 +67,7 @@ def api_request(method: str, path: str, payload: dict[str, Any] | None = None) -
 
 def run_gh(args: list[str], cwd: Path | None = None) -> str:
     res = subprocess.run(
-        ["gh", *args],
+        [shutil.which("gh") or "gh", *args],
         cwd=str(cwd) if cwd else None,
         text=True,
         capture_output=True,
@@ -78,18 +78,31 @@ def run_gh(args: list[str], cwd: Path | None = None) -> str:
     return res.stdout
 
 
-def cmd_queue(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
-    slug = get_repo_slug(cfg)
+def excluded_labels(cfg: dict[str, Any]) -> set[str]:
     labels_cfg = cfg.get("labels", {})
-    queue_label = args.label if args.label is not None else (
-        labels_cfg.get("queue", "factory") if args.labeled_only else ""
-    )
-    excluded = {
+    return {
         labels_cfg.get("in_progress", "factory:in-progress"),
         labels_cfg.get("needs_info", "factory:needs-info"),
         labels_cfg.get("needs_human", "factory:needs-human"),
     }
 
+
+def cmd_eligible(_repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    path = f"/repos/{get_repo_slug(cfg)}/issues/{args.issue_number}"
+    item = json.loads(run_gh(["api", path])) if shutil.which("gh") else api_request("GET", path)
+    if item["number"] != args.issue_number or item["state"] not in {"open", "closed"}:
+        raise SystemExit("Unexpected GitHub issue response.")
+    labels = {label["name"] for label in item["labels"]}
+    print(json.dumps(item["state"] == "open" and "pull_request" not in item
+                     and labels.isdisjoint(excluded_labels(cfg))))
+
+
+def cmd_queue(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    slug = get_repo_slug(cfg)
+    queue_label = args.label if args.label is not None else (
+        cfg.get("labels", {}).get("queue", "factory") if args.labeled_only else ""
+    )
+    excluded = excluded_labels(cfg)
     if shutil.which("gh"):
         gh_cmd = [
             "issue",
@@ -591,6 +604,7 @@ def main() -> None:
     p_fetch = sub.add_parser("fetch", help="Fetch a GitHub issue to markdown")
     p_fetch.add_argument("issue_number", type=int)
     p_fetch.add_argument("--out", help="Output path for issue.md")
+    sub.add_parser("eligible", help="Check if an issue is eligible for intake").add_argument("issue_number", type=int)
 
     p_comment = sub.add_parser("comment", help="Post a comment on an issue or PR")
     p_comment.add_argument("number", type=int)
@@ -643,6 +657,7 @@ def main() -> None:
 
     handlers = {
         "queue": cmd_queue,
+        "eligible": cmd_eligible,
         "fetch": cmd_fetch,
         "comment": cmd_comment,
         "label": cmd_label,
