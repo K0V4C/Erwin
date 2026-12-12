@@ -1,3 +1,4 @@
+import 'package:erwin/core/l10n/l10n.dart';
 import 'package:erwin/core/navigation/navigation.dart';
 import 'package:erwin/core/theme/app_theme.dart';
 import 'package:erwin/core/widgets/widgets.dart';
@@ -191,6 +192,16 @@ class ComponentCatalogScreen extends StatelessWidget {
                 title: 'Detail inspector',
                 message: 'Displays side by side on wide canvases.',
               ),
+            ),
+          ),
+          SizedBox(height: tokens.spacingLg),
+          const ErwinSectionHeader(title: 'Localization'),
+          SizedBox(height: tokens.spacingSm),
+          ErwinPanelCard(
+            child: ErwinLocaleSelector(
+              selectedOption: ErwinLocaleOption.en,
+              resolvedSystemLocale: ErwinLocaleOption.en.uiLocale,
+              onSelected: (_) {},
             ),
           ),
         ],

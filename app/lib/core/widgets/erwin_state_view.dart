@@ -1,4 +1,6 @@
+import 'package:erwin/core/l10n/erwin_locale_option.dart';
 import 'package:erwin/core/theme/app_theme.dart';
+import 'package:erwin/l10n/app_localizations.dart';
 import 'package:material_ui/material_ui.dart';
 
 enum _ErwinStateKind { loading, empty, error }
@@ -7,47 +9,57 @@ enum _ErwinStateKind { loading, empty, error }
 class ErwinStateView extends StatelessWidget {
   const ErwinStateView.loading({
     super.key,
-    this.title = 'Loading',
+    this.title,
     this.message,
     this.progress,
   }) : _kind = _ErwinStateKind.loading,
        icon = null,
        actionLabel = null,
-       onAction = null;
+       onAction = null,
+       showAction = false;
 
   const ErwinStateView.empty({
     super.key,
-    required this.title,
+    required String this.title,
     this.message,
     this.icon = Icons.inbox_outlined,
     this.actionLabel,
     this.onAction,
   }) : _kind = _ErwinStateKind.empty,
-       progress = null;
+       progress = null,
+       showAction = true;
 
   const ErwinStateView.error({
     super.key,
-    required this.title,
+    required String this.title,
     this.message,
     this.icon = Icons.error_outline,
-    this.actionLabel = 'Retry',
+    this.actionLabel,
     this.onAction,
+    this.showAction = true,
   }) : _kind = _ErwinStateKind.error,
        progress = null;
 
   final _ErwinStateKind _kind;
-  final String title;
+  final String? title;
   final String? message;
   final IconData? icon;
   final String? actionLabel;
   final VoidCallback? onAction;
   final double? progress;
+  final bool showAction;
 
   @override
   Widget build(BuildContext context) {
+    final AppLocalizations l10n = ErwinL10n.of(context);
     final ColorScheme colors = Theme.of(context).colorScheme;
     final TextTheme text = Theme.of(context).textTheme;
     final ErwinTokens tokens = ErwinTokens.of(context);
+
+    final String effectiveTitle = title ?? l10n.stateLoading;
+    final String? effectiveActionLabel = _kind == _ErwinStateKind.error
+        ? (showAction ? (actionLabel ?? l10n.actionRetry) : null)
+        : actionLabel;
 
     final Widget indicator = switch (_kind) {
       _ErwinStateKind.loading => SizedBox(
@@ -56,7 +68,7 @@ class ErwinStateView extends StatelessWidget {
         child: CircularProgressIndicator(
           value: progress,
           strokeWidth: 3,
-          semanticsLabel: title,
+          semanticsLabel: effectiveTitle,
         ),
       ),
       _ErwinStateKind.empty => ExcludeSemantics(
@@ -76,10 +88,10 @@ class ErwinStateView extends StatelessWidget {
     };
 
     final bool showErrorAction =
-        _kind == _ErwinStateKind.error && actionLabel != null;
+        _kind == _ErwinStateKind.error && effectiveActionLabel != null;
     final bool showEmptyAction =
         _kind == _ErwinStateKind.empty &&
-        actionLabel != null &&
+        effectiveActionLabel != null &&
         onAction != null;
 
     return LayoutBuilder(
@@ -103,13 +115,15 @@ class ErwinStateView extends StatelessWidget {
                     Semantics(
                       container: true,
                       liveRegion: true,
-                      label: message != null ? '$title. $message' : title,
+                      label: message != null
+                          ? '$effectiveTitle. $message'
+                          : effectiveTitle,
                       child: ExcludeSemantics(
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
                             Text(
-                              title,
+                              effectiveTitle,
                               style: text.titleMedium,
                               textAlign: TextAlign.center,
                             ),
@@ -131,13 +145,13 @@ class ErwinStateView extends StatelessWidget {
                       SizedBox(height: tokens.spacingMd),
                       FilledButton(
                         onPressed: onAction,
-                        child: Text(actionLabel!),
+                        child: Text(effectiveActionLabel),
                       ),
                     ] else if (showEmptyAction) ...<Widget>[
                       SizedBox(height: tokens.spacingMd),
                       OutlinedButton(
                         onPressed: onAction,
-                        child: Text(actionLabel!),
+                        child: Text(effectiveActionLabel),
                       ),
                     ],
                   ],

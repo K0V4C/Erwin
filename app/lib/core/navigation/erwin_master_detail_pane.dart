@@ -1,5 +1,7 @@
+import 'package:erwin/core/l10n/erwin_locale_option.dart';
 import 'package:erwin/core/theme/app_theme.dart';
 import 'package:erwin/core/widgets/widgets.dart';
+import 'package:erwin/l10n/app_localizations.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// Minimum available width (in logical pixels) required to render
@@ -52,14 +54,15 @@ class ErwinMasterDetailPane extends StatelessWidget {
           return master;
         }
 
+        final AppLocalizations l10n = ErwinL10n.of(context);
         final Widget effectiveDetail =
             detail ??
             emptyDetail ??
-            const ErwinPanelCard(
+            ErwinPanelCard(
               padding: EdgeInsets.zero,
               child: ErwinStateView.empty(
-                title: 'Nothing selected',
-                message: 'Choose an item from the list to view its details.',
+                title: l10n.masterDetailNothingSelectedTitle,
+                message: l10n.masterDetailNothingSelectedMessage,
               ),
             );
 

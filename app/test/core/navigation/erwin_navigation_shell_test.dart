@@ -1,5 +1,8 @@
+import 'package:erwin/core/l10n/l10n.dart';
 import 'package:erwin/core/navigation/navigation.dart';
 import 'package:erwin/core/theme/app_theme.dart';
+import 'package:erwin/l10n/app_localizations.dart';
+import 'package:erwin/l10n/app_localizations_en.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +12,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../golden/golden_test_helpers.dart';
 
 void main() {
+  final AppLocalizations l10n = AppLocalizationsEn();
+
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
     await loadGoldenMaterialFonts();
@@ -40,6 +45,9 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         theme: theme ?? AppTheme.light(),
+        locale: ErwinLocaleOption.en.uiLocale,
+        supportedLocales: ErwinL10n.supportedLocales,
+        localizationsDelegates: ErwinL10n.localizationsDelegates,
         builder: (BuildContext context, Widget? child) {
           final MediaQueryData media = MediaQuery.of(context);
           return MediaQuery(
@@ -111,7 +119,7 @@ void main() {
         );
 
         expect(
-          find.text(ErwinDestination.home.placeholderTitle),
+          find.text(ErwinDestination.home.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
 
@@ -121,11 +129,14 @@ void main() {
           await tester.tap(
             find.descendant(
               of: find.byType(NavigationBar),
-              matching: find.text(destination.label),
+              matching: find.text(destination.localizedLabel(l10n)),
             ),
           );
           await tester.pumpAndSettle();
-          expect(find.text(destination.placeholderTitle), findsOneWidget);
+          expect(
+            find.text(destination.localizedPlaceholderTitle(l10n)),
+            findsOneWidget,
+          );
         }
 
         expect(selections, <ErwinDestination>[
@@ -199,7 +210,7 @@ void main() {
         for (final ErwinDestination destination in ErwinDestination.values) {
           final Finder sidebarItem = find.descendant(
             of: find.byKey(ErwinNavigationShell.desktopSidebarKey),
-            matching: find.text(destination.label),
+            matching: find.text(destination.localizedLabel(l10n)),
           );
           expect(sidebarItem, findsOneWidget);
           await tester.tap(sidebarItem);
@@ -208,12 +219,18 @@ void main() {
           expect(
             find.descendant(
               of: find.byKey(ErwinNavigationShell.desktopHeaderKey),
-              matching: find.text(destination.label),
+              matching: find.text(destination.localizedLabel(l10n)),
             ),
             findsOneWidget,
           );
-          expect(find.text(destination.placeholderTitle), findsOneWidget);
-          expect(find.text(destination.detailPlaceholderTitle), findsOneWidget);
+          expect(
+            find.text(destination.localizedPlaceholderTitle(l10n)),
+            findsOneWidget,
+          );
+          expect(
+            find.text(destination.localizedDetailPlaceholderTitle(l10n)),
+            findsOneWidget,
+          );
         }
       },
     );
@@ -270,7 +287,9 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(
-          find.text(ErwinDestination.investments.placeholderTitle),
+          find.text(
+            ErwinDestination.investments.localizedPlaceholderTitle(l10n),
+          ),
           findsOneWidget,
         );
 
@@ -280,11 +299,15 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.text(ErwinDestination.investments.placeholderTitle),
+          find.text(
+            ErwinDestination.investments.localizedPlaceholderTitle(l10n),
+          ),
           findsOneWidget,
         );
         expect(
-          find.text(ErwinDestination.investments.detailPlaceholderTitle),
+          find.text(
+            ErwinDestination.investments.localizedDetailPlaceholderTitle(l10n),
+          ),
           findsOneWidget,
         );
 
@@ -296,14 +319,14 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(
-          find.text(ErwinDestination.budgets.placeholderTitle),
+          find.text(ErwinDestination.budgets.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
 
         await setViewport(tester, const Size(390, 844));
         expect(find.byType(NavigationBar), findsOneWidget);
         expect(
-          find.text(ErwinDestination.budgets.placeholderTitle),
+          find.text(ErwinDestination.budgets.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
       },
@@ -322,7 +345,7 @@ void main() {
         );
 
         expect(
-          find.text(ErwinDestination.home.placeholderTitle),
+          find.text(ErwinDestination.home.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
 
@@ -336,7 +359,7 @@ void main() {
 
         expect(find.text('Custom Savings Feature'), findsOneWidget);
         expect(
-          find.text(ErwinDestination.savings.placeholderTitle),
+          find.text(ErwinDestination.savings.localizedPlaceholderTitle(l10n)),
           findsNothing,
         );
       },
@@ -401,7 +424,10 @@ void main() {
           await tester.sendKeyEvent(key);
           await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
           await tester.pumpAndSettle();
-          expect(find.text(expected.placeholderTitle), findsOneWidget);
+          expect(
+            find.text(expected.localizedPlaceholderTitle(l10n)),
+            findsOneWidget,
+          );
         }
 
         // Move focus into sidebar via Tab and navigate with ArrowDown + Enter.
@@ -412,7 +438,7 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
         await tester.pumpAndSettle();
         expect(
-          find.text(ErwinDestination.savings.placeholderTitle),
+          find.text(ErwinDestination.savings.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
 
@@ -422,7 +448,7 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.space);
         await tester.pumpAndSettle();
         expect(
-          find.text(ErwinDestination.profile.placeholderTitle),
+          find.text(ErwinDestination.profile.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
 
@@ -432,7 +458,7 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
         await tester.pumpAndSettle();
         expect(
-          find.text(ErwinDestination.home.placeholderTitle),
+          find.text(ErwinDestination.home.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
 
@@ -480,7 +506,7 @@ void main() {
               .ancestor(
                 of: find.descendant(
                   of: find.byKey(ErwinNavigationShell.desktopSidebarKey),
-                  matching: find.text(destination.label),
+                  matching: find.text(destination.localizedLabel(l10n)),
                 ),
                 matching: find.byType(InkWell),
               )
@@ -509,7 +535,7 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
         await tester.pumpAndSettle();
         expect(
-          find.text(ErwinDestination.profile.placeholderTitle),
+          find.text(ErwinDestination.profile.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
 
@@ -528,7 +554,7 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.space);
         await tester.pumpAndSettle();
         expect(
-          find.text(ErwinDestination.home.placeholderTitle),
+          find.text(ErwinDestination.home.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
       },
@@ -560,7 +586,7 @@ void main() {
               .ancestor(
                 of: find.descendant(
                   of: find.byKey(ErwinNavigationShell.desktopSidebarKey),
-                  matching: find.text(destination.label),
+                  matching: find.text(destination.localizedLabel(l10n)),
                 ),
                 matching: find.byType(InkWell),
               )
@@ -610,7 +636,7 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
         await tester.pumpAndSettle();
         expect(
-          find.text(ErwinDestination.savings.placeholderTitle),
+          find.text(ErwinDestination.savings.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
       },
@@ -660,7 +686,7 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
         await tester.pumpAndSettle();
         expect(
-          find.text(ErwinDestination.savings.placeholderTitle),
+          find.text(ErwinDestination.savings.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
 
@@ -672,7 +698,7 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.space);
         await tester.pumpAndSettle();
         expect(
-          find.text(ErwinDestination.home.placeholderTitle),
+          find.text(ErwinDestination.home.localizedPlaceholderTitle(l10n)),
           findsOneWidget,
         );
       },
@@ -741,7 +767,7 @@ void main() {
           final Finder itemInkWell = find.ancestor(
             of: find.descendant(
               of: find.byKey(ErwinNavigationShell.desktopSidebarKey),
-              matching: find.text(destination.label),
+              matching: find.text(destination.localizedLabel(l10n)),
             ),
             matching: find.byType(InkWell),
           );
@@ -773,7 +799,7 @@ void main() {
           final Finder destinationTarget = find.ancestor(
             of: find.descendant(
               of: navBarFinder,
-              matching: find.text(destination.label),
+              matching: find.text(destination.localizedLabel(l10n)),
             ),
             matching: find.byType(NavigationDestination),
           );
@@ -781,12 +807,14 @@ void main() {
           expect(
             targetSize.width,
             greaterThanOrEqualTo(48.0),
-            reason: 'Mobile nav target width for ${destination.label}',
+            reason:
+                'Mobile nav target width for ${destination.localizedLabel(l10n)}',
           );
           expect(
             targetSize.height,
             greaterThanOrEqualTo(48.0),
-            reason: 'Mobile nav target height for ${destination.label}',
+            reason:
+                'Mobile nav target height for ${destination.localizedLabel(l10n)}',
           );
         }
       },
@@ -851,29 +879,31 @@ void main() {
         for (final ErwinDestination destination in ErwinDestination.values) {
           final Finder labelFinder = find.descendant(
             of: navBarFinder,
-            matching: find.text(destination.label),
+            matching: find.text(destination.localizedLabel(l10n)),
           );
           expect(labelFinder, findsOneWidget);
           final Rect labelRect = tester.getRect(labelFinder);
           expect(
             labelRect.top,
             greaterThanOrEqualTo(navBarRect.top),
-            reason: '${destination.label} label top clipped above bar',
+            reason:
+                '${destination.localizedLabel(l10n)} label top clipped above bar',
           );
           expect(
             labelRect.bottom,
             lessThanOrEqualTo(navBarRect.bottom),
-            reason: '${destination.label} label bottom clipped below bar',
+            reason:
+                '${destination.localizedLabel(l10n)} label bottom clipped below bar',
           );
           expect(
             labelRect.left,
             greaterThanOrEqualTo(navBarRect.left),
-            reason: '${destination.label} label left clipped',
+            reason: '${destination.localizedLabel(l10n)} label left clipped',
           );
           expect(
             labelRect.right,
             lessThanOrEqualTo(navBarRect.right),
-            reason: '${destination.label} label right clipped',
+            reason: '${destination.localizedLabel(l10n)} label right clipped',
           );
           expect(labelRect.overlaps(fabRect), isFalse);
 
@@ -889,12 +919,14 @@ void main() {
           expect(
             iconRect.top,
             greaterThanOrEqualTo(navBarRect.top),
-            reason: '${destination.label} icon top clipped above bar',
+            reason:
+                '${destination.localizedLabel(l10n)} icon top clipped above bar',
           );
           expect(
             iconRect.bottom,
             lessThanOrEqualTo(navBarRect.bottom),
-            reason: '${destination.label} icon bottom clipped below bar',
+            reason:
+                '${destination.localizedLabel(l10n)} icon bottom clipped below bar',
           );
           expect(iconRect.overlaps(fabRect), isFalse);
         }
@@ -914,7 +946,7 @@ void main() {
         for (final ErwinDestination destination in ErwinDestination.values) {
           final Finder labelFinder = find.descendant(
             of: navBarFinder,
-            matching: find.text(destination.label),
+            matching: find.text(destination.localizedLabel(l10n)),
           );
           expect(labelFinder, findsOneWidget);
           final Rect labelRect = tester.getRect(labelFinder);
@@ -1073,7 +1105,7 @@ void main() {
 
         final Finder budgetsItem = find.descendant(
           of: find.byKey(ErwinNavigationShell.desktopSidebarKey),
-          matching: find.text(ErwinDestination.budgets.label),
+          matching: find.text(ErwinDestination.budgets.localizedLabel(l10n)),
         );
         await tester.tap(budgetsItem);
         await tester.pumpAndSettle();

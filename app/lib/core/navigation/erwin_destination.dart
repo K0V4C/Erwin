@@ -1,3 +1,4 @@
+import 'package:erwin/l10n/app_localizations.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// Top-level navigation destinations for Erwin's adaptive shell.
@@ -5,69 +6,57 @@ import 'package:material_ui/material_ui.dart';
 /// The canonical order is preserved across both the 5-destination mobile
 /// bottom bar and the persistent desktop sidebar.
 enum ErwinDestination {
-  home(
-    label: 'Home',
-    icon: Icons.home_outlined,
-    selectedIcon: Icons.home,
-    placeholderTitle: 'Your financial overview',
-    placeholderMessage: 'Accounts, cash flow, and recent activity will appear here once you add your first entry.',
-    detailPlaceholderTitle: 'Activity details',
-    detailPlaceholderMessage: 'Select an account or transaction on the left to inspect its breakdown.',
-  ),
-  savings(
-    label: 'Savings',
-    icon: Icons.savings_outlined,
-    selectedIcon: Icons.savings,
-    placeholderTitle: 'No savings goals yet',
-    placeholderMessage: 'Create emergency funds or target milestones to track progress over time.',
-    detailPlaceholderTitle: 'Goal inspector',
-    detailPlaceholderMessage:
-        'Select a savings goal to view contribution history and projections.',
-  ),
-  budgets(
-    label: 'Budgets',
-    icon: Icons.pie_chart_outline,
-    selectedIcon: Icons.pie_chart,
-    placeholderTitle: 'No budgets configured',
-    placeholderMessage: 'Set monthly spending envelopes to keep recurring bills and categories on track.',
-    detailPlaceholderTitle: 'Category breakdown',
-    detailPlaceholderMessage: 'Select a budget category to review transactions and remaining balance.',
-  ),
-  investments(
-    label: 'Investments',
-    icon: Icons.analytics_outlined,
-    selectedIcon: Icons.analytics,
-    placeholderTitle: 'No holdings tracked yet',
-    placeholderMessage: 'Add stocks, ETFs, or funds to monitor allocation and long-term performance.',
-    detailPlaceholderTitle: 'Position details',
-    detailPlaceholderMessage: 'Select a holding to inspect cost basis, allocation, and return metrics.',
-  ),
-  profile(
-    label: 'Profile',
-    icon: Icons.person_outline,
-    selectedIcon: Icons.person,
-    placeholderTitle: 'Workspace preferences',
-    placeholderMessage: 'Manage currency defaults, appearance, and local backup settings for Erwin.',
-    detailPlaceholderTitle: 'Setting details',
-    detailPlaceholderMessage:
-        'Choose a preference group to configure your local Erwin workspace.',
-  );
+  home(icon: Icons.home_outlined, selectedIcon: Icons.home),
+  savings(icon: Icons.savings_outlined, selectedIcon: Icons.savings),
+  budgets(icon: Icons.pie_chart_outline, selectedIcon: Icons.pie_chart),
+  investments(icon: Icons.analytics_outlined, selectedIcon: Icons.analytics),
+  profile(icon: Icons.person_outline, selectedIcon: Icons.person);
 
-  const ErwinDestination({
-    required this.label,
-    required this.icon,
-    required this.selectedIcon,
-    required this.placeholderTitle,
-    required this.placeholderMessage,
-    required this.detailPlaceholderTitle,
-    required this.detailPlaceholderMessage,
-  });
+  const ErwinDestination({required this.icon, required this.selectedIcon});
 
-  final String label;
   final IconData icon;
   final IconData selectedIcon;
-  final String placeholderTitle;
-  final String placeholderMessage;
-  final String detailPlaceholderTitle;
-  final String detailPlaceholderMessage;
+
+  String localizedLabel(AppLocalizations l10n) => switch (this) {
+    ErwinDestination.home => l10n.navHome,
+    ErwinDestination.savings => l10n.navSavings,
+    ErwinDestination.budgets => l10n.navBudgets,
+    ErwinDestination.investments => l10n.navInvestments,
+    ErwinDestination.profile => l10n.navProfile,
+  };
+
+  String localizedPlaceholderTitle(AppLocalizations l10n) => switch (this) {
+    ErwinDestination.home => l10n.homePlaceholderTitle,
+    ErwinDestination.savings => l10n.savingsPlaceholderTitle,
+    ErwinDestination.budgets => l10n.budgetsPlaceholderTitle,
+    ErwinDestination.investments => l10n.investmentsPlaceholderTitle,
+    ErwinDestination.profile => l10n.profilePlaceholderTitle,
+  };
+
+  String localizedPlaceholderMessage(AppLocalizations l10n) => switch (this) {
+    ErwinDestination.home => l10n.homePlaceholderMessage,
+    ErwinDestination.savings => l10n.savingsPlaceholderMessage,
+    ErwinDestination.budgets => l10n.budgetsPlaceholderMessage,
+    ErwinDestination.investments => l10n.investmentsPlaceholderMessage,
+    ErwinDestination.profile => l10n.profilePlaceholderMessage,
+  };
+
+  String localizedDetailPlaceholderTitle(AppLocalizations l10n) =>
+      switch (this) {
+        ErwinDestination.home => l10n.homeDetailPlaceholderTitle,
+        ErwinDestination.savings => l10n.savingsDetailPlaceholderTitle,
+        ErwinDestination.budgets => l10n.budgetsDetailPlaceholderTitle,
+        ErwinDestination.investments => l10n.investmentsDetailPlaceholderTitle,
+        ErwinDestination.profile => l10n.profileDetailPlaceholderTitle,
+      };
+
+  String localizedDetailPlaceholderMessage(AppLocalizations l10n) =>
+      switch (this) {
+        ErwinDestination.home => l10n.homeDetailPlaceholderMessage,
+        ErwinDestination.savings => l10n.savingsDetailPlaceholderMessage,
+        ErwinDestination.budgets => l10n.budgetsDetailPlaceholderMessage,
+        ErwinDestination.investments =>
+          l10n.investmentsDetailPlaceholderMessage,
+        ErwinDestination.profile => l10n.profileDetailPlaceholderMessage,
+      };
 }

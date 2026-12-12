@@ -1,0 +1,230 @@
+{
+  "@@locale": "en",
+  "appTitle": "Erwin",
+  "@appTitle": {
+    "description": "Application title shown in window title and desktop sidebar header."
+  },
+  "appSubtitle": "Personal finance",
+  "@appSubtitle": {
+    "description": "Short subtitle shown below the application title in the desktop sidebar."
+  },
+  "offlineFirstWorkspace": "Offline-first workspace",
+  "@offlineFirstWorkspace": {
+    "description": "Footer status label shown at the bottom of the desktop sidebar."
+  },
+  "navHome": "Home",
+  "@navHome": {
+    "description": "Navigation label for the Home destination."
+  },
+  "navSavings": "Savings",
+  "@navSavings": {
+    "description": "Navigation label for the Savings destination."
+  },
+  "navBudgets": "Budgets",
+  "@navBudgets": {
+    "description": "Navigation label for the Budgets destination."
+  },
+  "navInvestments": "Investments",
+  "@navInvestments": {
+    "description": "Navigation label for the Investments destination."
+  },
+  "navProfile": "Profile",
+  "@navProfile": {
+    "description": "Navigation label for the Profile destination."
+  },
+  "homePlaceholderTitle": "Your financial overview",
+  "@homePlaceholderTitle": {
+    "description": "Empty-state title for the Home destination placeholder."
+  },
+  "homePlaceholderMessage": "Accounts, cash flow, and recent activity will appear here once you add your first entry.",
+  "@homePlaceholderMessage": {
+    "description": "Empty-state message for the Home destination placeholder."
+  },
+  "homeDetailPlaceholderTitle": "Activity details",
+  "@homeDetailPlaceholderTitle": {
+    "description": "Empty detail-pane title for the Home destination placeholder."
+  },
+  "homeDetailPlaceholderMessage": "Select an account or transaction on the left to inspect its breakdown.",
+  "@homeDetailPlaceholderMessage": {
+    "description": "Empty detail-pane message for the Home destination placeholder."
+  },
+  "savingsPlaceholderTitle": "No savings goals yet",
+  "@savingsPlaceholderTitle": {
+    "description": "Empty-state title for the Savings destination placeholder."
+  },
+  "savingsPlaceholderMessage": "Create emergency funds or target milestones to track progress over time.",
+  "@savingsPlaceholderMessage": {
+    "description": "Empty-state message for the Savings destination placeholder."
+  },
+  "savingsDetailPlaceholderTitle": "Goal inspector",
+  "@savingsDetailPlaceholderTitle": {
+    "description": "Empty detail-pane title for the Savings destination placeholder."
+  },
+  "savingsDetailPlaceholderMessage": "Select a savings goal to view contribution history and projections.",
+  "@savingsDetailPlaceholderMessage": {
+    "description": "Empty detail-pane message for the Savings destination placeholder."
+  },
+  "budgetsPlaceholderTitle": "No budgets configured",
+  "@budgetsPlaceholderTitle": {
+    "description": "Empty-state title for the Budgets destination placeholder."
+  },
+  "budgetsPlaceholderMessage": "Set monthly spending envelopes to keep recurring bills and categories on track.",
+  "@budgetsPlaceholderMessage": {
+    "description": "Empty-state message for the Budgets destination placeholder."
+  },
+  "budgetsDetailPlaceholderTitle": "Category breakdown",
+  "@budgetsDetailPlaceholderTitle": {
+    "description": "Empty detail-pane title for the Budgets destination placeholder."
+  },
+  "budgetsDetailPlaceholderMessage": "Select a budget category to review transactions and remaining balance.",
+  "@budgetsDetailPlaceholderMessage": {
+    "description": "Empty detail-pane message for the Budgets destination placeholder."
+  },
+  "investmentsPlaceholderTitle": "No holdings tracked yet",
+  "@investmentsPlaceholderTitle": {
+    "description": "Empty-state title for the Investments destination placeholder."
+  },
+  "investmentsPlaceholderMessage": "Add stocks, ETFs, or funds to monitor allocation and long-term performance.",
+  "@investmentsPlaceholderMessage": {
+    "description": "Empty-state message for the Investments destination placeholder."
+  },
+  "investmentsDetailPlaceholderTitle": "Position details",
+  "@investmentsDetailPlaceholderTitle": {
+    "description": "Empty detail-pane title for the Investments destination placeholder."
+  },
+  "investmentsDetailPlaceholderMessage": "Select a holding to inspect cost basis, allocation, and return metrics.",
+  "@investmentsDetailPlaceholderMessage": {
+    "description": "Empty detail-pane message for the Investments destination placeholder."
+  },
+  "profilePlaceholderTitle": "Workspace preferences",
+  "@profilePlaceholderTitle": {
+    "description": "Empty-state title for the Profile destination placeholder."
+  },
+  "profilePlaceholderMessage": "Manage currency defaults, appearance, and local backup settings for Erwin.",
+  "@profilePlaceholderMessage": {
+    "description": "Empty-state message for the Profile destination placeholder."
+  },
+  "profileDetailPlaceholderTitle": "Setting details",
+  "@profileDetailPlaceholderTitle": {
+    "description": "Empty detail-pane title for the Profile destination placeholder."
+  },
+  "profileDetailPlaceholderMessage": "Choose a preference group to configure your local Erwin workspace.",
+  "@profileDetailPlaceholderMessage": {
+    "description": "Empty detail-pane message for the Profile destination placeholder."
+  },
+  "actionQuickAdd": "Quick add",
+  "@actionQuickAdd": {
+    "description": "Label and tooltip for the primary Quick add action."
+  },
+  "quickEntryTitle": "Quick entry",
+  "@quickEntryTitle": {
+    "description": "Title of the Quick entry dialog and bottom sheet."
+  },
+  "quickEntryMessage": "Quickly log transactions, transfers, or savings updates from anywhere in Erwin.",
+  "@quickEntryMessage": {
+    "description": "Body description shown in the Quick entry dialog and bottom sheet."
+  },
+  "actionClose": "Close",
+  "@actionClose": {
+    "description": "Generic Close button label."
+  },
+  "actionCancel": "Cancel",
+  "@actionCancel": {
+    "description": "Generic Cancel button label."
+  },
+  "actionSave": "Save",
+  "@actionSave": {
+    "description": "Generic Save button label."
+  },
+  "actionRetry": "Retry",
+  "@actionRetry": {
+    "description": "Default Retry button label in error state views."
+  },
+  "stateLoading": "Loading",
+  "@stateLoading": {
+    "description": "Default title in loading state views."
+  },
+  "searchErwin": "Search Erwin",
+  "@searchErwin": {
+    "description": "Label shown in the desktop header search trigger."
+  },
+  "searchReadyMessage": "Search across accounts, budgets, and holdings is ready to connect.",
+  "@searchReadyMessage": {
+    "description": "Feedback snackbar message when the default search trigger is pressed."
+  },
+  "masterDetailNothingSelectedTitle": "Nothing selected",
+  "@masterDetailNothingSelectedTitle": {
+    "description": "Default empty detail-pane title in ErwinMasterDetailPane."
+  },
+  "masterDetailNothingSelectedMessage": "Choose an item from the list to view its details.",
+  "@masterDetailNothingSelectedMessage": {
+    "description": "Default empty detail-pane message in ErwinMasterDetailPane."
+  },
+  "languageSectionTitle": "Language",
+  "@languageSectionTitle": {
+    "description": "Heading for the language selection section."
+  },
+  "languageSectionSubtitle": "Choose the display language and regional formatting for Erwin.",
+  "@languageSectionSubtitle": {
+    "description": "Supporting description below the language section heading."
+  },
+  "languageSystemDefault": "System default",
+  "@languageSystemDefault": {
+    "description": "Option label for following the operating system locale."
+  },
+  "languageSystemDefaultResolved": "System default ({language})",
+  "@languageSystemDefaultResolved": {
+    "description": "System default option label showing the currently resolved language name.",
+    "placeholders": {
+      "language": {
+        "type": "String"
+      }
+    }
+  },
+  "languageSaveError": "Could not save language preference. Keeping your selection for this session.",
+  "@languageSaveError": {
+    "description": "Non-fatal error notice displayed when persisting the selected locale fails."
+  },
+  "formattingPreviewTitle": "Formatting preview",
+  "@formattingPreviewTitle": {
+    "description": "Heading for the live locale formatting preview card."
+  },
+  "formattingPreviewSubtitle": "Live sample of currency, percentage, and date formatting for the active locale.",
+  "@formattingPreviewSubtitle": {
+    "description": "Supporting description for the live locale formatting preview card."
+  },
+  "formattingPreviewRsdLabel": "Serbian dinar (RSD)",
+  "@formattingPreviewRsdLabel": {
+    "description": "Row label for the RSD currency formatting sample."
+  },
+  "formattingPreviewEurLabel": "Euro (EUR)",
+  "@formattingPreviewEurLabel": {
+    "description": "Row label for the EUR currency formatting sample."
+  },
+  "formattingPreviewPercentLabel": "Monthly change",
+  "@formattingPreviewPercentLabel": {
+    "description": "Row label for the percentage formatting sample."
+  },
+  "formattingPreviewDateLabel": "Date & time",
+  "@formattingPreviewDateLabel": {
+    "description": "Row label for the date and time formatting sample."
+  },
+  "transactionCount": "{count, plural, =0{No transactions} one{{count} transaction} other{{count} transactions}}",
+  "@transactionCount": {
+    "description": "Number of transactions in a list or period summary.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "itemCount": "{count, plural, =0{No items} one{{count} item} other{{count} items}}",
+  "@itemCount": {
+    "description": "Number of generic items in a list or summary.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  }
+}

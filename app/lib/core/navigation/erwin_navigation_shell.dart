@@ -1,8 +1,10 @@
 import 'dart:math' as math;
 
+import 'package:erwin/core/l10n/erwin_locale_option.dart';
 import 'package:erwin/core/navigation/erwin_destination.dart';
 import 'package:erwin/core/navigation/erwin_destination_placeholder.dart';
 import 'package:erwin/core/theme/app_theme.dart';
+import 'package:erwin/l10n/app_localizations.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -82,16 +84,15 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
       showDialog<void>(
         context: context,
         builder: (BuildContext dialogContext) {
+          final AppLocalizations l10n = ErwinL10n.of(dialogContext);
           return AlertDialog(
             scrollable: true,
-            title: const Text('Quick entry'),
-            content: const Text(
-              'Quickly log transactions, transfers, or savings updates from anywhere in Erwin.',
-            ),
+            title: Text(l10n.quickEntryTitle),
+            content: Text(l10n.quickEntryMessage),
             actions: <Widget>[
               FilledButton(
                 onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('Close'),
+                child: Text(l10n.actionClose),
               ),
             ],
           );
@@ -106,6 +107,7 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
       isScrollControlled: true,
       useSafeArea: true,
       builder: (BuildContext sheetContext) {
+        final AppLocalizations l10n = ErwinL10n.of(sheetContext);
         final ErwinTokens tokens = ErwinTokens.of(sheetContext);
         final TextTheme text = Theme.of(sheetContext).textTheme;
         final ColorScheme colors = Theme.of(sheetContext).colorScheme;
@@ -121,10 +123,10 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Text('Quick entry', style: text.titleLarge),
+                Text(l10n.quickEntryTitle, style: text.titleLarge),
                 SizedBox(height: tokens.spacingSm),
                 Text(
-                  'Quickly log transactions, transfers, or savings updates from anywhere in Erwin.',
+                  l10n.quickEntryMessage,
                   style: text.bodyMedium?.copyWith(
                     color: colors.onSurfaceVariant,
                   ),
@@ -132,7 +134,7 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
                 SizedBox(height: tokens.spacingLg),
                 FilledButton(
                   onPressed: () => Navigator.of(sheetContext).pop(),
-                  child: const Text('Close'),
+                  child: Text(l10n.actionClose),
                 ),
               ],
             ),
@@ -149,17 +151,12 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
       return;
     }
 
+    final AppLocalizations l10n = ErwinL10n.of(context);
     final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(
       context,
     );
     messenger?.clearSnackBars();
-    messenger?.showSnackBar(
-      const SnackBar(
-        content: Text(
-          'Search across accounts, budgets, and holdings is ready to connect.',
-        ),
-      ),
-    );
+    messenger?.showSnackBar(SnackBar(content: Text(l10n.searchReadyMessage)));
   }
 
   Widget _buildDestinationBody({required bool isDesktop}) {
@@ -181,11 +178,8 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
     BuildContext context,
     double availableWidth,
   ) {
+    final AppLocalizations l10n = ErwinL10n.of(context);
     final TextScaler rawScaler = MediaQuery.textScalerOf(context);
-    if (rawScaler.scale(1.0) <= 1.0) {
-      return null;
-    }
-
     final ThemeData theme = Theme.of(context);
     final NavigationBarThemeData navigationBarTheme = NavigationBarTheme.of(
       context,
@@ -214,7 +208,10 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
     double maxLabelHeight = 0.0;
     for (final ErwinDestination destination in ErwinDestination.values) {
       final TextPainter painter = TextPainter(
-        text: TextSpan(text: destination.label, style: labelStyle),
+        text: TextSpan(
+          text: destination.localizedLabel(l10n),
+          style: labelStyle,
+        ),
         textDirection: textDirection,
         textScaler: effectiveScaler,
       );
@@ -251,11 +248,15 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
   }
 
   Widget _buildMobileLayout(BuildContext context, double maxWidth) {
+    final AppLocalizations l10n = ErwinL10n.of(context);
     final ErwinTokens tokens = ErwinTokens.of(context);
     return Scaffold(
       appBar: AppBar(
         centerTitle: false,
-        title: Semantics(header: true, child: Text(_selectedDestination.label)),
+        title: Semantics(
+          header: true,
+          child: Text(_selectedDestination.localizedLabel(l10n)),
+        ),
       ),
       body: SafeArea(
         top: false,
@@ -268,7 +269,7 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
       floatingActionButton: FloatingActionButton(
         key: ErwinNavigationShell.mobileQuickAddKey,
         onPressed: () => _handleQuickAdd(isDesktop: false),
-        tooltip: 'Quick add',
+        tooltip: l10n.actionQuickAdd,
         child: const Icon(Icons.add),
       ),
       floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
@@ -282,7 +283,7 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
             NavigationDestination(
               icon: Icon(destination.icon),
               selectedIcon: Icon(destination.selectedIcon),
-              label: destination.label,
+              label: destination.localizedLabel(l10n),
             ),
         ],
       ),
@@ -450,6 +451,7 @@ class _ErwinDesktopSidebarState extends State<_ErwinDesktopSidebar> {
 
   @override
   Widget build(BuildContext context) {
+    final AppLocalizations l10n = ErwinL10n.of(context);
     final ColorScheme colors = Theme.of(context).colorScheme;
     final TextTheme text = Theme.of(context).textTheme;
     final ErwinTokens tokens = ErwinTokens.of(context);
@@ -488,7 +490,7 @@ class _ErwinDesktopSidebarState extends State<_ErwinDesktopSidebar> {
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
                         Text(
-                          'Erwin',
+                          l10n.appTitle,
                           style: text.titleMedium?.copyWith(
                             fontWeight: FontWeight.w700,
                           ),
@@ -496,7 +498,7 @@ class _ErwinDesktopSidebarState extends State<_ErwinDesktopSidebar> {
                           overflow: TextOverflow.ellipsis,
                         ),
                         Text(
-                          'Personal finance',
+                          l10n.appSubtitle,
                           style: text.bodySmall?.copyWith(
                             color: colors.onSurfaceVariant,
                           ),
@@ -569,7 +571,7 @@ class _ErwinDesktopSidebarState extends State<_ErwinDesktopSidebar> {
                   SizedBox(width: tokens.spacingSm),
                   Expanded(
                     child: Text(
-                      'Offline-first workspace',
+                      l10n.offlineFirstWorkspace,
                       style: text.labelSmall?.copyWith(
                         color: colors.onSurfaceVariant,
                       ),
@@ -610,6 +612,7 @@ class _ErwinSidebarDestinationTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final AppLocalizations l10n = ErwinL10n.of(context);
     final ColorScheme colors = Theme.of(context).colorScheme;
     final TextTheme text = Theme.of(context).textTheme;
     final ErwinTokens tokens = ErwinTokens.of(context);
@@ -663,7 +666,7 @@ class _ErwinSidebarDestinationTile extends StatelessWidget {
                     SizedBox(width: tokens.spacingMd - tokens.spacingXs),
                     Expanded(
                       child: Text(
-                        destination.label,
+                        destination.localizedLabel(l10n),
                         style: text.titleSmall?.copyWith(
                           color: foreground,
                           fontWeight: selected
@@ -698,6 +701,7 @@ class _ErwinDesktopHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final AppLocalizations l10n = ErwinL10n.of(context);
     final ColorScheme colors = Theme.of(context).colorScheme;
     final TextTheme text = Theme.of(context).textTheme;
     final ErwinTokens tokens = ErwinTokens.of(context);
@@ -717,7 +721,7 @@ class _ErwinDesktopHeader extends StatelessWidget {
               Semantics(
                 header: true,
                 child: Text(
-                  destination.label,
+                  destination.localizedLabel(l10n),
                   style: text.headlineSmall,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -746,7 +750,7 @@ class _ErwinDesktopHeader extends StatelessWidget {
                           SizedBox(width: tokens.spacingSm),
                           Expanded(
                             child: Text(
-                              'Search Erwin',
+                              l10n.searchErwin,
                               style: text.bodyMedium?.copyWith(
                                 color: colors.onSurfaceVariant,
                               ),
@@ -765,7 +769,7 @@ class _ErwinDesktopHeader extends StatelessWidget {
                 key: ErwinNavigationShell.desktopQuickAddKey,
                 onPressed: onQuickAddPressed,
                 icon: const Icon(Icons.add),
-                label: const Text('Quick add'),
+                label: Text(l10n.actionQuickAdd),
               ),
             ],
           ),

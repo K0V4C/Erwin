@@ -6,6 +6,12 @@
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>sr</string>
+		<string>sr-Latn</string>
+	</array>
 	<key>CFBundleDisplayName</key>
 	<string>Erwin</string>
 	<key>CFBundleExecutable</key>

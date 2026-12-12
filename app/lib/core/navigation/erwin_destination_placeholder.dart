@@ -1,6 +1,8 @@
+import 'package:erwin/core/l10n/erwin_locale_option.dart';
 import 'package:erwin/core/navigation/erwin_destination.dart';
 import 'package:erwin/core/navigation/erwin_master_detail_pane.dart';
 import 'package:erwin/core/widgets/widgets.dart';
+import 'package:erwin/l10n/app_localizations.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// Default ready-state placeholder for a destination in [ErwinNavigationShell].
@@ -19,14 +21,15 @@ class ErwinDestinationPlaceholder extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final AppLocalizations l10n = ErwinL10n.of(context);
     return ErwinMasterDetailPane(
       master: ErwinPanelCard(
         padding: EdgeInsets.zero,
         child: ErwinStateView.empty(
           icon: destination.icon,
-          title: destination.placeholderTitle,
-          message: destination.placeholderMessage,
-          actionLabel: onQuickAdd != null ? 'Quick add' : null,
+          title: destination.localizedPlaceholderTitle(l10n),
+          message: destination.localizedPlaceholderMessage(l10n),
+          actionLabel: onQuickAdd != null ? l10n.actionQuickAdd : null,
           onAction: onQuickAdd,
         ),
       ),
@@ -34,8 +37,8 @@ class ErwinDestinationPlaceholder extends StatelessWidget {
         padding: EdgeInsets.zero,
         child: ErwinStateView.empty(
           icon: destination.selectedIcon,
-          title: destination.detailPlaceholderTitle,
-          message: destination.detailPlaceholderMessage,
+          title: destination.localizedDetailPlaceholderTitle(l10n),
+          message: destination.localizedDetailPlaceholderMessage(l10n),
         ),
       ),
     );

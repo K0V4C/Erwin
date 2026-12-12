@@ -22,3 +22,11 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Context:** Issue #78 removed the retired high-cost Claude model across factory config, skills, agents, and tests, routed model-based classification (intake) to claude-haiku-5.5, and added a Claude council opinion slot in review_panel while keeping factory/bin/* scripts unmodified.
 - **Options:** 1) Add haiku (claude-haiku-5.5, high) as a 4th mandatory parallel review_panel slot alongside gemini, argon, and sol without touching protected factory/bin/* scripts; 2) Modify protected factory/bin/route and factory/bin/job to support an optional opt-in review_panel flag.
 - **Choice:** Option 1: Add haiku (claude-haiku-5.5, high) as the 4th mandatory review_panel slot and route steps.intake to claude-haiku-5.5 (medium), keeping gemini-4-neon for primary reasoning/security steps and leaving factory/bin/* untouched.
+
+## D-003: Persist user locale preference with shared_preferences behind LocalePreferenceStore
+- **Date:** 2026-12-12T22:17:24+00:00
+- **Job:** issue-20-7ebaa5172e174a0bb07cff94103a35e0
+- **Status:** accepted
+- **Context:** Issue #20 requires persisting the user's explicit locale tag across Android, iOS, macOS, Linux, Windows, and Web before the local SQLite database layer lands, while keeping the persistence layer swappable.
+- **Options:** 1) shared_preferences behind an abstract LocalePreferenceStore interface; 2) bespoke dart:io file + web storage implementation; 3) wait for SQLite persistence layer.
+- **Choice:** Use shared_preferences (^2.3.0) behind LocalePreferenceStore with SharedPreferencesLocalePreferenceStore as the default implementation and InMemoryLocalePreferenceStore for tests. Also add cupertino_ui (^1.1.8, already transitive via material_ui) as a direct dependency for non-deprecated GlobalCupertinoLocalizations on Flutter 3.47+.

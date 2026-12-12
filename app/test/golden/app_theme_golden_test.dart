@@ -1,5 +1,6 @@
 import 'dart:io' show Platform;
 
+import 'package:erwin/core/l10n/l10n.dart';
 import 'package:erwin/core/theme/app_theme.dart';
 import 'package:erwin/features/catalog/component_catalog_screen.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -31,6 +32,9 @@ void main() {
       MaterialApp(
         debugShowCheckedModeBanner: false,
         theme: theme,
+        locale: ErwinLocaleOption.en.uiLocale,
+        supportedLocales: ErwinL10n.supportedLocales,
+        localizationsDelegates: ErwinL10n.localizationsDelegates,
         home: const ComponentCatalogScreen(),
       ),
     );
