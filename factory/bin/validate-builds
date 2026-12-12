@@ -157,7 +157,7 @@ def validate_platforms(
             continue
 
         proc = subprocess.run(
-            cmd,
+            [flutter_bin, *cmd[1:]],
             cwd=str(app_dir),
             text=True,
             capture_output=True,

@@ -640,6 +640,24 @@ class FactoryLifecycleTests(unittest.TestCase):
 
 
 class FactoryBuildsGithubUsageDashboardTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows batch launcher")
+    def test_validate_builds_launches_flutter_batch_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = init_temp_repo(root, with_platforms=True)
+            tools = root / "SDK tools"
+            tools.mkdir()
+            (tools / "flutter.bat").write_text(
+                '@echo off\nif "%*"=="build windows --debug" exit /b 31\nexit /b 32\n',
+                encoding="ascii",
+            )
+            result = run_script(
+                "validate-builds", "--repo", str(repo), "--platforms", "windows",
+                env={"PATH": str(tools) + os.pathsep + os.environ["PATH"]},
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["platforms"][0]["exit_code"], 31)
+
     def test_validate_builds_5_platforms_and_missing_scaffold(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(Path(td), with_platforms=True)
