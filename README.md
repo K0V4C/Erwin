@@ -53,7 +53,7 @@ Built with **Flutter** targeting **Android, iOS, macOS, Linux, Windows** (plus W
 
 ### To-Do (Cloud-Blocked — Phase 7, `blocked:cloud`)
 
-All Phase 7 issues (`#40`–`#45`) remain `blocked:cloud` until the owner explicitly confirms the target cloud provider and provisioning readiness (see [`docs/roadmap.md`](docs/roadmap.md) and [`docs/cloud-setup.html#readiness-handoff`](docs/cloud-setup.html#readiness-handoff), which currently documents Supabase/Firebase readiness checks) **plus** their per-issue prerequisite local-first slices. Azure is the planned target direction associated with [#72](https://github.com/K0V4C/Erwin/issues/72), not a provisioning workflow documented in `docs/cloud-setup.html`.
+All Phase 7 issues (`#40`–`#45`) remain `blocked:cloud` until the owner explicitly confirms the target cloud provider and provisioning readiness (see [`docs/roadmap.md`](docs/roadmap.md) and [`docs/cloud-setup.html`](docs/cloud-setup.html), §9 "Non-Secret Readiness Handoff Template", which currently documents Supabase/Firebase readiness checks) **and** all per-issue prerequisites listed in the table below are met. Azure is the planned target direction associated with [#72](https://github.com/K0V4C/Erwin/issues/72), not a provisioning workflow documented in `docs/cloud-setup.html`.
 
 | Issue | Scope | Prerequisite Slices |
 | :--- | :--- | :--- |
