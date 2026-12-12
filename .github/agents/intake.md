@@ -47,9 +47,10 @@ SURFACES: none | ui | security | ui,security
   - `low`: localized refactor, pure helper, minor copy/style tweak, or isolated test improvement.
   - `medium`: new screen/widget, state management change, or multi-file feature.
   - `high`: architecture change, auth/storage/network boundary, dependency addition, native platform config change, breaking change, or any PR/issue/contribution authored by someone other than `@K0V4C` or `@TeodorDjelic`.
-- **External Contributor Rule (Governance):**
+- **External Contributor Rule (Governance — Precedence Over Normal Verdict Routing):**
   - ONLY PRs authored by `@K0V4C` or `@TeodorDjelic` are eligible for auto-accept / auto-merge.
-  - If anyone else opens a PR, issue, or contribution, immediately mark it as a risk factor (`RISK: high` with an explicit external-contributor risk flag in `## Summary`), never auto-accept / never auto-merge, and require escalation for manual human review by `@K0V4C` and `@TeodorDjelic`.
+  - Whenever an issue, PR, or contribution is authored by anyone other than `@K0V4C` or `@TeodorDjelic` (or the author cannot be verified), immediately mark `RISK: high` with an explicit external-contributor risk flag in `## Summary`.
+  - **Precedence:** External-contributor escalation takes precedence **before** normal `INVALID`, `NEEDS-INFO`, or `ACCEPT` routing. When an external contributor is detected, the Foreman persists the risk flag, notifies `@K0V4C` and `@TeodorDjelic` (via `./factory/bin/github escalate` for issue-backed jobs, or via `gh pr comment <pr>` pinging `@K0V4C` and `@TeodorDjelic` for PR-only submissions without an issue number since `github escalate` without an issue number only prints a dry run), and parks the job for manual human review (`intake -> route -> needs-human`) instead of auto-closing, requesting more info, or advancing to `spec`.
 - **SURFACES:**
   - Include `ui` whenever user-facing widgets, layouts, navigation, theming, or interactions change.
   - Include `security` whenever auth, secrets, permissions, network requests, local storage of sensitive data, URL handling, or native platform channels are touched.
