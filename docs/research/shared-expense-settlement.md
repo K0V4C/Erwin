@@ -25,7 +25,9 @@ Erwin's shared expense engine strictly separates **accounting correctness** from
 
 ### 2.1 Integer Minor-Unit Representation & Multi-Currency Isolation
 
-- **Money unit:** Every monetary amount and net balance is represented as a signed 64-bit integer (`int64` on Android, iOS, macOS, Linux, Windows; note that if web/JS is targeted, exact integer range is $\pm (2^{53} - 1)$) denominated in the currency's ISO 4217 minor unit (e.g., `RSD` para with exponent 2, `EUR` cent with exponent 2, `USD` cent with exponent 2, `JPY` yen with exponent 0, `KWD` fils with exponent 3).
+- **Money unit & safe stored domain:** Every stored monetary amount and net balance is a signed 64-bit integer (`int64` on Android, iOS, macOS, Linux, Windows; note that if web/JS is targeted, exact integer range is $\pm (2^{53} - 1)$) denominated in the currency's ISO 4217 minor unit (e.g., `RSD` para with exponent 2, `EUR` cent with exponent 2, `USD` cent with exponent 2, `JPY` yen with exponent 0, `KWD` fils with exponent 3).
+  - Stored participant balances MUST remain within the symmetric signed 64-bit domain `[BALANCE_MIN, BALANCE_MAX]` where `BALANCE_MIN = -(2^63 - 1)` (`INT64_MIN + 1`) and `BALANCE_MAX = +(2^63 - 1)` (`INT64_MAX`), ensuring negation `-b_i` never overflows `int64`.
+  - All intermediate sums, products, quotients, remainders, validation sums, and solver subset sums MUST use arbitrary-precision integers (`BigInt`) so fixed-width modular wraparound can never occur.
 - **Floating-point prohibition:** `double` / IEEE-754 floating-point arithmetic MUST NOT be used for split allocation, balance accumulation, or settlement calculation.
 - **Per-currency balance vectors (NO silent FX conversion):**
   - A group with participant set $P$ maintains an independent balance vector per currency:
@@ -41,42 +43,41 @@ Erwin's shared expense engine strictly separates **accounting correctness** from
 
 Given an expense with total amount $A \in \mathbb{Z}_{>0}$ in currency $c$, a participating subset $S \subseteq P$ ($k = |S| \ge 1$), and canonical participant ordering by `ParticipantId` ascending (lexicographic UTF-8 code-unit order):
 
-#### Unified Overflow-Safe Largest-Remainder Allocator (Hamilton's Method)
+#### Unified Arbitrary-Precision Largest-Remainder Allocator (Hamilton's Method)
 
-For any non-negative integer weight vector $\{w_i\}_{i \in S}$ with $W = \sum_{i \in S} w_i > 0$, we compute exact integer shares $\{o_i\}_{i \in S}$ summing to $A$ without floating-point arithmetic and without 64-bit multiplication overflow:
+For any non-negative integer weight vector $\{w_i\}_{i \in S}$ with $W = \sum_{i \in S} w_i > 0$, we compute exact integer shares $\{o_i\}_{i \in S}$ summing to $A$ using **`BigInt` intermediates** for `W`, `A * w[i]`, quotients, remainders, and validation sums—preventing both floating-point drift and 64-bit signed wraparound (e.g., when $A = 2^{32}$ and $w = [2^{32}, 2^{32}]$, where $A \cdot w_i = 2^{64}$ would wrap in fixed 64-bit arithmetic):
 
 ```text
-function allocateLargestRemainder(total A, weights w[i] for i in S):
+function allocateLargestRemainder(total A: int64, weights w[i]: int64 for i in S):
   assert A > 0
-  W = sum(w[i] for i in S)
-  assert W > 0
-
-  // Overflow-safe quotient-remainder decomposition of A / W:
-  // A = Q * W + R, with 0 <= R < W
-  Q = A div W
-  R = A mod W
+  A_big = BigInt(A)
+  W_big = sum(BigInt(w[i]) for i in S)           // exact BigInt sum; cannot wrap
+  assert all(w[i] >= 0 for i in S) and W_big > 0
 
   for each i in S:
-    // Exact value of (A * w[i]) / W = Q * w[i] + (R * w[i]) / W
-    base[i]      = Q * w[i] + ((R * w[i]) div W)
-    remainder[i] = (R * w[i]) mod W              // numerator of fractional part over W
+    numerator    = A_big * BigInt(w[i])          // exact arbitrary-precision product
+    base[i]      = (numerator div W_big).toInt64()  // guaranteed 0 <= base[i] <= A <= INT64_MAX
+    remainder[i] = numerator mod W_big           // exact BigInt in [0, W_big - 1]
 
-  leftover = A - sum(base[i] for i in S)         // guaranteed 0 <= leftover < |S|
+  baseSum  = sum(BigInt(base[i]) for i in S)
+  leftover = (A_big - baseSum).toInt64()         // guaranteed 0 <= leftover < |S|
 
-  // Deterministic ordering: largest remainder DESC, tie-break by ParticipantId ASC
+  // Deterministic ordering: largest BigInt remainder DESC, tie-break by ParticipantId ASC
   ordered = sort(S, by: (remainder[i] DESC, participantId[i] ASC))
 
   for idx in 0 .. (leftover - 1):
     base[ordered[idx]] += 1
 
-  assert sum(base[i] for i in S) == A
+  assert sum(BigInt(base[i]) for i in S) == A_big
   return base
 ```
 
-**Why `0 <= leftover < |S|` always holds:**  
-Since $\sum_{i \in S} \frac{A \cdot w_i}{W} = A \cdot \frac{\sum w_i}{W} = A$ and each $\text{base}_i = \lfloor (A \cdot w_i) / W \rfloor$ satisfies $0 \le \frac{A \cdot w_i}{W} - \text{base}_i < 1$, summing over all $|S|$ participants yields $0 \le A - \sum_{i \in S} \text{base}_i < |S|$.
+**Why `0 <= leftover < |S|` and `base[i] <= INT64_MAX` always hold:**  
+Because all intermediate arithmetic is exact in $\mathbb{Z}$ (`BigInt`), $0 \le w_i \le W_{\text{big}} \implies 0 \le \text{base}_i \le A \le \text{INT64\_MAX}$. Since $\sum_{i \in S} \frac{A \cdot w_i}{W_{\text{big}}} = A$ and each $\text{base}_i = \lfloor (A \cdot w_i) / W_{\text{big}} \rfloor$ satisfies $0 \le \frac{A \cdot w_i}{W_{\text{big}}} - \text{base}_i < 1$, summing over all $|S|$ participants yields $0 \le A - \sum_{i \in S} \text{base}_i < |S|$.
 
 #### The 4 Split Modes
+
+All validation sums (`sum(p_i)`, `sum(o_i)`, `sum(w_i)`) MUST be accumulated in `BigInt` before comparing against `BigInt(A)` or `BigInt(10000)`.
 
 1. **Equal split:**
    - Every participant $i \in S$ has weight $w_i = 1$ ($W = k$).
@@ -85,29 +86,37 @@ Since $\sum_{i \in S} \frac{A \cdot w_i}{W} = A \cdot \frac{\sum w_i}{W} = A$ an
 
 2. **Exact-amount split:**
    - Caller provides explicit integer minor-unit shares $o_i \in \mathbb{Z}_{\ge 0}$ for each $i \in S$.
-   - Validation invariant: $\forall i \in S, o_i \ge 0$ and $\sum_{i \in S} o_i = A$. Invalid inputs MUST be rejected with a validation error before persisting.
+   - Validation invariant: $\forall i \in S, o_i \ge 0$ and $\sum_{i \in S} \text{BigInt}(o_i) = \text{BigInt}(A)$. Invalid inputs MUST be rejected with a validation error before persisting.
 
 3. **Percentage split (in integer basis points, `bps`):**
    - Caller provides integer basis points $w_i \in \mathbb{Z}_{\ge 0}$ where $100.00\% = 10{,}000\text{ bps}$ (0.01% resolution without floats).
-   - Validation invariant: $\forall i \in S, w_i \ge 0$ and $\sum_{i \in S} w_i = 10{,}000$. Invalid inputs MUST be rejected.
-   - Shares are computed via `allocateLargestRemainder(A, w)` with $W = 10{,}000$.
+   - Validation invariant: $\forall i \in S, w_i \ge 0$ and $\sum_{i \in S} \text{BigInt}(w_i) = 10{,}000$. Invalid inputs MUST be rejected.
+   - Shares are computed via `allocateLargestRemainder(A, w)` with $W_{\text{big}} = 10{,}000$.
 
 4. **Ratio / Shares split:**
-   - Caller provides non-negative integer weights/shares $w_i \in \mathbb{Z}_{\ge 0}$ with $W = \sum_{i \in S} w_i > 0$.
-   - Validation invariant: $\forall i \in S, w_i \ge 0$ and $W > 0$.
+   - Caller provides non-negative integer weights/shares $w_i \in \mathbb{Z}_{\ge 0}$ with $W_{\text{big}} = \sum_{i \in S} \text{BigInt}(w_i) > 0$.
+   - Validation invariant: $\forall i \in S, w_i \ge 0$ and $W_{\text{big}} > 0$.
    - Shares are computed via `allocateLargestRemainder(A, w)`.
 
-### 2.3 Ledger Event Semantics & Conservation Invariant Proof
+### 2.3 Ledger Event Semantics, Atomic Overflow Protection & Conservation Invariant Proof
 
 A group ledger for currency $c$ is a sequence of validated events $e_1, e_2, \dots, e_T$:
 
-- **Expense event:** Total $A \in \mathbb{Z}_{>0}$, paid vector $p \in \mathbb{Z}_{\ge 0}^P$ with $\sum_{i \in P} p_i = A$ (supporting both single-payer and multi-payer expenses), and allocated owed vector $o \in \mathbb{Z}_{\ge 0}^P$ with $\sum_{i \in P} o_i = A$ ($o_i = 0$ for $i \notin S$).
-  $$\Delta b_i^{(c)} = p_i - o_i \quad \forall i \in P$$
-- **Recorded settlement event (full or partial):** Payer $u \in P$ pays payee $v \in P$ ($u \neq v$) amount $s \in \mathbb{Z}_{>0}$ in currency $c$.
-  $$\Delta b_u^{(c)} = +s, \qquad \Delta b_v^{(c)} = -s, \qquad \Delta b_k^{(c)} = 0 \text{ for } k \notin \{u, v\}$$
+- **Expense event:** Total $A \in [1, \text{BALANCE\_MAX}]$, paid vector $p \in \mathbb{Z}_{\ge 0}^P$ with $\sum_{i \in P} \text{BigInt}(p_i) = \text{BigInt}(A)$ (supporting both single-payer and multi-payer expenses), and allocated owed vector $o \in \mathbb{Z}_{\ge 0}^P$ with $\sum_{i \in P} \text{BigInt}(o_i) = \text{BigInt}(A)$ ($o_i = 0$ for $i \notin S$).
+  $$\Delta b_i^{(c)} = \text{BigInt}(p_i) - \text{BigInt}(o_i) \quad \forall i \in P$$
+- **Recorded settlement event (full or partial):** Payer $u \in P$ pays payee $v \in P$ ($u \neq v$) amount $s \in [1, \text{BALANCE\_MAX}]$ in currency $c$.
+  $$\Delta b_u^{(c)} = +\text{BigInt}(s), \qquad \Delta b_v^{(c)} = -\text{BigInt}(s), \qquad \Delta b_k^{(c)} = 0 \text{ for } k \notin \{u, v\}$$
 
-**Theorem 1 (Zero-Sum Conservation Invariant).** *For every currency $c$ and after every prefix $e_1, \dots, e_t$ of valid ledger events,*
-$$\sum_{i \in P} b_i^{(c)} = 0.$$
+**Atomic Accumulated-Balance Overflow Check (REQUIRED before committing any event):**
+- Even when every individual event amount fits in `int64`, cumulative updates can overflow fixed 64-bit balances (e.g., two expenses of `INT64_MAX` paid by `A` would wrap `A`'s `int64` balance to `-2`, corrupting the true mathematical sum to $-2^{64}$ even though a modular 64-bit fold still returns `0`).
+- Therefore, before persisting any expense or settlement event:
+  1. Compute every candidate updated balance in `BigInt`: `next[i] = BigInt(b[i]) + delta[i]`.
+  2. Verify `BALANCE_MIN <= next[i] <= BALANCE_MAX` (`[-(2^63 - 1), +(2^63 - 1)]`) for **every** participant $i \in P$.
+  3. If any participant exceeds `[BALANCE_MIN, BALANCE_MAX]`, **reject the entire event atomically** with an overflow validation error and mutate zero balances.
+- All zero-sum conservation checks MUST fold in `BigInt` (`sum(BigInt(b[i])) == BigInt.zero`), never via modular fixed-width `int` addition.
+
+**Theorem 1 (Zero-Sum Conservation Invariant).** *For every currency $c$ and after every prefix $e_1, \dots, e_t$ of accepted ledger events,*
+$$\sum_{i \in P} \text{BigInt}\!\left(b_i^{(c)}\right) = 0.$$
 
 **Proof (by induction on $t$):**
 - **Base case ($t = 0$):** All balances initialize to $b_i^{(c)} = 0$, so $\sum_{i \in P} b_i^{(c)} = 0$.
@@ -209,7 +218,7 @@ The solver runs **independently per currency** $c$ and follows a three-stage pip
 
 1. **Drop zero-balance participants:** Remove all $i$ with $b_i = 0$. Let $m_{\text{active}}$ be the count of remaining non-zero participants.
    - If $m_{\text{active}} = 0$, return immediately with `transfers: []`, `transferCount: 0`, `upperBound: 0`, `optimality: exact_optimal`.
-2. **Exact opposing pair cancellation:** Sort active participants by `ParticipantId ASC`. For each debtor $u$ ($b_u < 0$), if there is an unmatched creditor $v$ with $b_v = -b_u$ (pick the smallest `ParticipantId` among ties), emit transfer `(u -> v, -b_u)` and remove both $u$ and $v$.
+2. **Exact opposing pair cancellation (in `BigInt`):** Convert active balances to `BigInt` (`B_i = BigInt(b_i)`) and sort active participants by `ParticipantId ASC`. For each debtor $u$ ($B_u < 0$), if there is an unmatched creditor $v$ with $B_v = -B_u$ (pick the smallest `ParticipantId` among ties), emit transfer `(u -> v, -B_u)` and remove both $u$ and $v$. Using `BigInt` for `-B_u` guarantees safety even if an external caller passes `INT64_MIN` (`-2^63`).
 
 **Lemma 3 (Exact Pair Cancellation Preserves Global Optimality).** *If $b_i + b_j = 0$ ($i \neq j$, $b_i \neq 0$), then there exists a maximum-cardinality zero-sum partition $\mathcal{P}^*$ containing the 2-element subset $\{i, j\}$.*
 
@@ -229,32 +238,36 @@ Let $N_{\text{rem}}$ be the number of active participants remaining after Stage 
 
 We fix **`N_exact = 14`** (applied to $N_{\text{rem}}$ *after* Stage 0 preprocessing).
 
-| $N_{\text{rem}}$ | States ($2^N$) | DP Transitions ($N \cdot 2^{N-1}$) | Typed-Array Memory (`Int64` + `Uint8` + `Uint16`) | Estimated Dart AOT Latency (mobile CPU) |
-| ---: | ---: | ---: | ---: | ---: |
-| 10 | 1,024 | 5,120 | 11 KiB | < 0.2 ms |
-| 12 | 4,096 | 24,576 | 44 KiB | < 0.8 ms |
-| **14** | **16,384** | **114,688** | **176 KiB** | **< 5 ms** (typically 1–2 ms) |
-| 16 | 65,536 | 524,288 | 704 KiB | ~10–15 ms |
-| 18 | 262,144 | 2,359,296 | 2.75 MiB | ~50–90 ms (frame drops) |
-| 20 | 1,048,576 | 10,485,760 | 11.0 MiB | > 250 ms |
+**Subset-Sum Arithmetic Safety:** Individually representable `int64` balances can still overflow a 64-bit subset sum (e.g., two balances of `INT64_MAX` plus `+2` wrap to `0 mod 2^64`, fooling a fixed-width DP into emitting an impossible one-sign subset). Therefore, the canonical Tier 1 specification stores `subsetSum` in exact **`BigInt`** (`List<BigInt>`), with an optional provably equivalent `Int64List` fast path **only** when the pre-check $\sum_{i : B_i > 0} B_i \le \text{INT64\_MAX}$ holds (guaranteeing every subset sum stays within `[-INT64_MAX, +INT64_MAX]`).
+
+| $N_{\text{rem}}$ | States ($2^N$) | DP Transitions ($N \cdot 2^{N-1}$) | Exact `BigInt` DP Memory (`List<BigInt>` + `Uint8` + `Uint16/32`) | Safe `Int64List` Fast-Path Memory (when $\sum_{B_i>0} B_i \le \text{INT64\_MAX}$) | Target Dart AOT Latency (benchmark target, not guarantee) |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 10 | 1,024 | 5,120 | ~67 KiB | 11 KiB | < 0.5 ms target |
+| 12 | 4,096 | 24,576 | ~268 KiB | 44 KiB | < 1.5 ms target |
+| **14** | **16,384** | **114,688** | **~1.1 MiB** | **176 KiB** | **< 5 ms target** |
+| 16 | 65,536 | 524,288 | ~4.3 MiB | 704 KiB | ~15–25 ms target |
+| 18 | 262,144 | 2,359,296 | ~17.5 MiB (`Uint32` parent) | 3.25 MiB (`Uint32` parent) | > 60 ms (frame drops) |
+| 20 | 1,048,576 | 10,485,760 | ~70 MiB (`Uint32` parent) | 13.0 MiB (`Uint32` parent) | > 250 ms |
+
+*(Note: `BigInt` memory assumes ~64 bytes/entry on 64-bit Dart VM for pointer + boxed 1–2 word `BigInt`, plus `Uint8List` + `Uint16List` for $N \le 16$ or `Uint32List` for $N > 16$. Latency figures are engineering benchmark targets to validate on target hardware in `#31`, not cross-platform guarantees.)*
 
 **Rationale:**
-- At $N_{\text{exact}} = 14$, the exact bitmask DP fits comfortably inside L2 cache (`176 KiB`) and completes in `< 5 ms` synchronously on all 5 Flutter targets (well below the `16.6 ms` 60fps frame budget).
+- At $N_{\text{exact}} = 14$, the exact bitmask DP uses `~1.1 MiB` in the general `BigInt` path (or `176 KiB` on the provably safe `Int64List` fast path) and targets `< 5 ms` synchronous execution—well within a `16.6 ms` 60fps frame budget.
 - Because Stage 0 removes settled participants and exact opposing pairs first, real-world groups of 16–22+ people often reduce to $N_{\text{rem}} \le 14$ and still receive a provably optimal solution.
 - Using $O(N \cdot 2^N)$ bitmask DP ($14 \cdot 2^{14} = 229{,}376$ asymptotic bound; $14 \cdot 2^{13} = 114{,}688$ exact single-bit transitions) rather than $O(3^N)$ submask enumeration ($3^{14} = 4{,}782{,}969$) achieves a ~21× speedup on the asymptotic bound ($4{,}782{,}969 / 229{,}376 \approx 20.9\times$, and ~42× on exact transition count $4{,}782{,}969 / 114{,}688 \approx 41.7\times$) at $N = 14$.
 
 ### 4.3 Tier 1: Exact Bitmask DP Solver (`N_rem <= 14`)
 
-**Key insight:** Any partition of a mask $M$ into $k$ disjoint zero-sum subsets $S_1, \dots, S_k$ corresponds to a nested chain of prefix unions $\emptyset = Z_0 \subset Z_1 \subset \dots \subset Z_k = M$ where every $Z_j = S_1 \cup \dots \cup S_j$ has `subsetSum[Z_j] == 0`. Conversely, any single-bit path from $0$ to $M$ visiting $k$ non-empty zero-sum masks defines $k$ disjoint non-empty zero-sum subsets $S_j = Z_j \setminus Z_{j-1}$ because $\sum_{x \in S_j} b_x = \text{subsetSum}[Z_j] - \text{subsetSum}[Z_{j-1}] = 0$. Therefore, single-bit transitions compute the exact maximum zero-sum partition cardinality in $O(N \cdot 2^N)$ time!
+**Key insight:** Any partition of a mask $M$ into $k$ disjoint zero-sum subsets $S_1, \dots, S_k$ corresponds to a nested chain of prefix unions $\emptyset = Z_0 \subset Z_1 \subset \dots \subset Z_k = M$ where every $Z_j = S_1 \cup \dots \cup S_j$ has `subsetSum[Z_j] == BigInt.zero`. Conversely, any single-bit path from $0$ to $M$ visiting $k$ non-empty zero-sum masks defines $k$ disjoint non-empty zero-sum subsets $S_j = Z_j \setminus Z_{j-1}$ because $\sum_{x \in S_j} B_x = \text{subsetSum}[Z_j] - \text{subsetSum}[Z_{j-1}] = 0$ in exact arbitrary-precision arithmetic. Therefore, single-bit transitions compute the exact maximum zero-sum partition cardinality in $O(N \cdot 2^N)$ transitions.
 
 ```text
-function solveTier1Exact(remParticipants[0..n-1], remBalances[0..n-1]):
+function solveTier1Exact(remParticipants[0..n-1], remBalances[0..n-1]: BigInt):
   // Precondition: 2 <= n <= 14, all remBalances[i] != 0, sum(remBalances) == 0,
   //               remParticipants sorted by ParticipantId ASC.
   M = 1 << n
-  subsetSum = Int64Array(M)     // initialized to 0
-  dp        = Uint8Array(M)     // dp[mask] = max zero-sum prefix count in mask
-  parent    = Uint16Array(M)    // predecessor mask (mask ^ (1 << chosenBit))
+  subsetSum = List<BigInt>(M, fill: BigInt.zero)  // exact arbitrary-precision sums (never wraps)
+  dp        = Uint8Array(M)                       // dp[mask] = max zero-sum prefix count in mask
+  parent    = Uint16Array(M)                      // predecessor mask (mask ^ (1 << chosenBit))
 
   for mask in 1 .. (M - 1):
     lsb = mask & -mask
@@ -273,14 +286,14 @@ function solveTier1Exact(remParticipants[0..n-1], remBalances[0..n-1]):
         bestPrev = prev
       iter ^= b
 
-    dp[mask] = best + (1 if subsetSum[mask] == 0 else 0)
+    dp[mask] = best + (1 if subsetSum[mask] == BigInt.zero else 0)
     parent[mask] = bestPrev
 
   // Reconstruct nested chain of zero-sum masks from (M - 1) down to 0
   zeroChain = []
   cur = M - 1
   while cur != 0:
-    if subsetSum[cur] == 0:
+    if subsetSum[cur] == BigInt.zero:
       zeroChain.append(cur)
     cur = parent[cur]
   zeroChain.append(0)
@@ -297,47 +310,52 @@ function solveTier1Exact(remParticipants[0..n-1], remBalances[0..n-1]):
 ```
 
 **Complexity:**
-- Time: $O(N \cdot 2^N)$ with $N \le 14 \implies \le 114{,}688$ transitions.
-- Space: $O(2^N)$ (`176 KiB` at $N = 14$).
+- Time: $O(N \cdot 2^N)$ transitions with $N \le 14 \implies \le 114{,}688$ transitions.
+- Space: $O(2^N)$ (`~1.1 MiB` with `List<BigInt>` at $N = 14$; `176 KiB` when the safe `Int64List` fast-path condition $\sum_{B_i > 0} B_i \le \text{INT64\_MAX}$ holds).
 - Determinism: Canonical `ParticipantId ASC` input ordering + strict `>` tie-breaking in DP + deterministic greedy within each irreducible subset guarantees identical output across all platforms and runs.
 
 ### 4.4 Tier 2: Bounded Deterministic Heuristic (`N_rem > 14`)
 
-When $N_{\text{rem}} > 14$ after Stage 0, exact exponential search is avoided. Tier 2 runs a strictly bounded, deterministic 3-step pipeline:
+When $N_{\text{rem}} > 14$ after Stage 0, exact exponential search is avoided. Tier 2 runs a deterministic 3-step pipeline using **`BigInt` intermediates** throughout:
 
-1. **Stage 0 exact pair cancellation** (already completed before Tier 2 dispatch).
+1. **Stage 0 exact pair cancellation** (already completed before Tier 2 dispatch; $O(m_{\text{active}} \log m_{\text{active}})$).
 2. **Bounded small-subset zero-sum peeling (`k = 3`, then `k = 4`):**
-   - With participants sorted by `ParticipantId ASC`, scan combinations of size `k = 3` (triples) and then `k = 4` (quads) in lexicographic order up to a hard budget of `MAX_SUBSET_CHECKS = 5,000` sum evaluations.
-   - Whenever a zero-sum subset $S$ of size $k$ is found, immediately settle $S$ in $k - 1$ transfers via `settleDeterministicGreedy(S)`, remove its members from the active pool, and restart the scan for size $k$ (still counting toward the same `5,000`-check budget).
+   - With participants sorted by `ParticipantId ASC`, scan combinations of size `k = 3` (triples) and then `k = 4` (quads) in lexicographic order up to a hard cap of `MAX_SUBSET_CHECKS = 5,000` `BigInt` sum evaluations (`sum(rem[i]) == BigInt.zero`).
+   - Whenever a zero-sum subset $S$ of size $k$ is found, immediately settle $S$ in $k - 1$ transfers via `settleDeterministicGreedy(S)`, remove its members from the active pool, and restart the scan for size $k$ (still counting toward the same `5,000`-check cap).
    - If removing peeled subsets reduces the remaining active count to `0`, stop; otherwise proceed to Step 3.
 3. **Deterministic max-creditor / max-debtor fallback:**
-   - Settle all remaining balances using `settleDeterministicGreedy`:
+   - Settle all remaining `BigInt` balances using `settleDeterministicGreedy`:
 
 ```text
-function settleDeterministicGreedy(balances):
-  active = { id: bal for (id, bal) in balances if bal != 0 }
+function settleDeterministicGreedy(balances: Map<ParticipantId, BigInt>):
+  active = { id: bal for (id, bal) in balances if bal != BigInt.zero }
   transfers = []
   while active is not empty:
     // Largest creditor (balance DESC, tie-break ParticipantId ASC)
-    cId = argmax(id in active where active[id] > 0, key: (active[id], -lexOrder(id)))
-    // Largest debtor (|balance| DESC, tie-break ParticipantId ASC)
-    dId = argmax(id in active where active[id] < 0, key: (-active[id], -lexOrder(id)))
+    cId = argmax(id in active where active[id] > BigInt.zero, key: (active[id], -lexOrder(id)))
+    // Largest debtor (|balance| DESC, tie-break ParticipantId ASC; safe even for -INT64_MIN)
+    dId = argmax(id in active where active[id] < BigInt.zero, key: (-active[id], -lexOrder(id)))
 
-    amount = min(active[cId], -active[dId])
+    amount = min(active[cId], -active[dId])  // BigInt > 0
     transfers.append({ from: dId, to: cId, amount: amount })
 
     active[dId] += amount
     active[cId] -= amount
-    if active[dId] == 0: delete active[dId]
-    if active[cId] == 0: delete active[cId]
+    if active[dId] == BigInt.zero: delete active[dId]
+    if active[cId] == BigInt.zero: delete active[cId]
   return transfers
 ```
 
-**Complexity & Guarantees of Tier 2:**
-- Time: $O(\text{MAX\_SUBSET\_CHECKS} + N_{\text{rem}}^2)$ with `MAX_SUBSET_CHECKS = 5,000` $\implies$ `< 2 ms` even for $N = 100$.
-- Space: $O(N_{\text{rem}})$.
-- Conservation: Every peeled subset sums to $0$ and the final greedy fallback zeroes every remaining participant, guaranteeing `residual[i] == 0` for all $i$.
-- Transfer-count bound: Always satisfies `transferCount <= m_active - 1` (`upperBound`), and typically achieves substantially fewer transfers when pairs/triples/quads exist.
+*(Implementation note: `settleDeterministicGreedy` takes $O(N_{\text{rem}}^2)$ with a linear scan per iteration, or $O(N_{\text{rem}} \log N_{\text{rem}})$ if implemented with two binary heaps keyed by `(|balance| DESC, ParticipantId ASC)`—both produce the exact same deterministic transfer sequence.)*
+
+**Exact Complexity & Guarantees of Tier 2:**
+- **Stage 0 preprocessing:** $O(m_{\text{active}} \log m_{\text{active}})$.
+- **Bounded subset-search phase:** Strictly capped at `MAX_SUBSET_CHECKS = 5,000` `BigInt` sum evaluations ($O(1)$ bounded by the constant `5,000`).
+- **Deterministic greedy fallback phase:** $O(N_{\text{rem}}^2)$ with linear scan (or $O(N_{\text{rem}} \log N_{\text{rem}})$ with two heaps).
+- **Combined Tier 2 time complexity:** $O(m_{\text{active}} \log m_{\text{active}} + \text{MAX\_SUBSET\_CHECKS} + N_{\text{rem}}^2)$ (or $O(m_{\text{active}} \log m_{\text{active}} + \text{MAX\_SUBSET\_CHECKS} + N_{\text{rem}} \log N_{\text{rem}})$ with heaps). Benchmark target: `< 2 ms` for $N = 100$ on Dart AOT (benchmark target to be measured in `#31`, not a cross-platform guarantee).
+- **Space:** $O(m_{\text{active}})$.
+- **Conservation:** Every peeled subset sums to `BigInt.zero` and the final greedy fallback zeroes every remaining participant, guaranteeing `residual[i] == BigInt.zero` for all $i$.
+- **Transfer-count bound:** Always satisfies `transferCount <= m_active - 1` (`upperBound`), and typically achieves substantially fewer transfers when pairs/triples/quads exist.
 
 ### 4.5 Explicit Optimality Metadata Contract
 
@@ -478,25 +496,68 @@ All amounts are exact integer minor units. Downstream unit tests in `#30` and `#
 - **Expected Layer 1 Net Balances:** `{p1: +501, p2: -334, p3: -167}` (sum $= +501 - 334 - 167 = 0$).
 - **Expected Layer 2 Result:** `optimality: exact_optimal`, `transferCount: 2`, `upperBound: 2`, `transfers: [(p2 -> p1, 334), (p3 -> p1, 167)]`.
 
+### TV8: Large-Weight Allocation Boundary (`BigInt` Product Overflow Regression)
+
+- **Currency:** `EUR` (cents)
+- **Expense:** Total $A = 2^{32} = 4{,}294{,}967{,}296$ paid by `p1`; **Ratio/Shares split** `{p1: 4294967296 (2^32), p2: 4294967296 (2^32)}`.
+- **Why this tests `BigInt` intermediates:** $W = 2^{33}$ fits in `int64`, but $A \cdot w_i = 2^{64}$ wraps to `0` in fixed signed 64-bit arithmetic.
+- **Expected Layer 1 Split Allocation:** `{p1: 2147483648 (2^31), p2: 2147483648 (2^31)}` (exact `BigInt` sum $= 2^{32}$, leftover $= 0$).
+
+### TV9: Accumulated Balance Overflow Rejection & `-INT64_MIN` Boundary
+
+- **Part A — Layer 1 Atomic Overflow Rejection (`EUR`):**
+  - Expense 1: Total `INT64_MAX` (`9,223,372,036,854,775,807`) paid by `A`, exact split `{B: INT64_MAX}` $\implies$ balances `{A: +INT64_MAX, B: -INT64_MAX, C: 0}` (valid; `BigInt` sum $= 0$).
+  - Expense 2: Total `INT64_MAX` paid by `A`, exact split `{C: INT64_MAX}` $\implies$ candidate `A` balance $= 2 \cdot \text{INT64\_MAX} > \text{BALANCE\_MAX}$.
+  - **Expected Result:** Expense 2 MUST be rejected atomically; stored balances remain `{A: +INT64_MAX, B: -INT64_MAX, C: 0}` with `BigInt` sum $= 0$.
+- **Part B — Layer 2 `-INT64_MIN` Direct-Input Safety (`EUR`):**
+  - Direct solver input: `{A: -9223372036854775808 (INT64_MIN), B: +4611686018427387904 (2^62), C: +4611686018427387904 (2^62)}` (`BigInt` sum $= 0$).
+  - **Expected Result:** `BigInt` debit negation `-BigInt(INT64_MIN) = +2^63` succeeds without overflow $\implies$ `optimality: exact_optimal`, `transferCount: 2`, `upperBound: 2`, `transfers: [(A -> B, 4611686018427387904), (A -> C, 4611686018427387904)]`, zero residual on all 3 participants.
+
+### TV10: 64-Bit Subset-Sum Wraparound Regression (`BigInt` DP Table)
+
+- **Currency:** `EUR` (cents)
+- **Input Net Balances ($m = 7$, 0 exact pairs, 0 proper zero-sum subsets):**
+  - `p1: +9223372036854775807` (`INT64_MAX`), `p2: +9223372036854775807` (`INT64_MAX`), `p3: +2`
+  - `p4: -4611686018427387904` (`-2^62`), `p5: -4611686018427387904` (`-2^62`), `p6: -4611686018427387904` (`-2^62`), `p7: -4611686018427387904` (`-2^62`)
+  - Exact `BigInt` sum: $(2^{64} - 2) + 2 - 4 \cdot 2^{62} = 0$.
+- **Why this tests `BigInt` subset sums:** In wrapping 64-bit arithmetic, `{p1, p2, p3}` sums to $+2^{64} \equiv 0 \pmod{2^{64}}$ and `{p4, p5, p6, p7}` sums to $-2^{64} \equiv 0 \pmod{2^{64}}$, causing a buggy `Int64Array` DP to emit impossible one-sign subsets.
+- **Expected Tier 1 Exact Result ($k^* = 1$):**
+  - `optimality`: `exact_optimal`, `transferCount`: `6`, `upperBound`: `6`
+  - `transfers`:
+    1. `p4 -> p1 : 4611686018427387904` (`2^62`)
+    2. `p5 -> p2 : 4611686018427387904` (`2^62`)
+    3. `p6 -> p1 : 4611686018427387903` (`2^62 - 1`)
+    4. `p7 -> p2 : 4611686018427387903` (`2^62 - 1`)
+    5. `p6 -> p3 : 1`
+    6. `p7 -> p3 : 1`
+  - Residual check: every participant `p1..p7` settles to exact `BigInt.zero`.
+
+### TV11: Cutoff Boundary Pair (`N_rem = 14` via Pair Cancellation vs `N_rem = 15`)
+
+- **Part A (`m_active = 16`, 1 exact pair $\implies N_{\text{rem}} = 14 \le N_{\text{exact}}$):**
+  - Currency `EUR`: `{p01: -5000, p02: +5000}` (1 exact pair) plus 14 remaining balances with 0 exact pairs: `{p03: -1000, p04: +600, p05: +400, p06: -1100, p07: +700, p08: +400, p09: -1300, p10: -200, p11: +850, p12: +650, p13: -1400, p14: -300, p15: +950, p16: +750}` (sum $= 0$).
+  - Stage 0 cancels `(p01 -> p02, 5000)` leaving $N_{\text{rem}} = 14$ $\implies$ dispatches to **Tier 1** and MUST return `optimality: exact_optimal` with zero residual.
+- **Part B (`m_active = 15`, 0 exact pairs $\implies N_{\text{rem}} = 15 > N_{\text{exact}}$):**
+  - Currency `EUR`: `{p01: -1000, p02: +600, p03: +400, p04: -1100, p05: +700, p06: +400, p07: -1300, p08: +800, p09: +500, p10: -1400, p11: +900, p12: +500, p13: -1500, p14: +950, p15: +550}` (sum $= 0$, 0 exact pairs).
+  - Stage 0 leaves $N_{\text{rem}} = 15 > 14$ $\implies$ dispatches to **Tier 2** and MUST return `optimality: bounded_heuristic` with zero residual.
+
 ---
 
 ## 6. Downstream Testable Invariants for `#30` & `#31`
 
 ### Invariants for `#30` (Layer 1 — Shared Expenses & Zero-Sum Balances)
 
-1. **Zero-Sum Conservation:** For every group, every currency $c$, and every sequence of expenses and settlements, `balances[c].values.fold(0, (a, b) => a + b) == 0`.
-2. **Integer-Only Arithmetic:** All stored amounts, split shares, basis points, weights, and net balances use `int` minor units; zero `double` values in domain balance calculations.
-3. **Allocation Completeness & Determinism:** Across equal, exact, percentage (`bps`), and ratio/shares modes, `sum(allocatedShares) == expense.totalMinor`, every share is `>= 0`, and permuting input participant order produces the exact same allocation (canonical `ParticipantId ASC` tie-breaking).
-4. **Strict Input Validation:** Rejects exact splits where `sum(shares) != total`, percentage splits where `sum(bps) != 10000`, ratio splits where `sum(weights) <= 0`, negative shares/weights, non-positive expense totals, and payer sums `!= total`.
+1. **Zero-Sum Conservation (Exact `BigInt`):** For every group, every currency $c$, and every sequence of accepted expenses and settlements, `balances[c].values.fold(BigInt.zero, (a, b) => a + BigInt.from(b)) == BigInt.zero`.
+2. **Integer-Only Arithmetic & Atomic Overflow Rejection:** All stored amounts, split shares, basis points, weights, and net balances use `int` minor units within `[BALANCE_MIN, BALANCE_MAX]` (`[-(2^63 - 1), +(2^63 - 1)]`); all intermediate sums/products use `BigInt`; any event that would push any participant outside `[BALANCE_MIN, BALANCE_MAX]` is rejected atomically (verified by TV8 and TV9A); zero `double` values in domain balance calculations.
+3. **Allocation Completeness & Determinism:** Across equal, exact, percentage (`bps`), and ratio/shares modes, `sum(BigInt(allocatedShares)) == BigInt(expense.totalMinor)`, every share is `>= 0`, and permuting input participant order produces the exact same allocation (canonical `ParticipantId ASC` tie-breaking).
+4. **Strict Input Validation:** Rejects exact splits where `sum(BigInt(shares)) != BigInt(total)`, percentage splits where `sum(BigInt(bps)) != BigInt(10000)`, ratio splits where `sum(BigInt(weights)) <= 0`, negative shares/weights, non-positive expense totals, and payer sums `!= BigInt(total)`.
 5. **Multi-Currency Isolation:** Adding an expense in currency $c_2$ MUST leave all balances in currency $c_1 \neq c_2$ bit-for-bit unchanged.
-6. **Personal Ledger Opt-In Isolation:** Recording a shared expense updates the user's personal expense ledger only when explicitly opted in, preventing silent double-counting.
 
 ### Invariants for `#31` (Layer 2 — Two-Tier Settlement Solver & Settle-Up Flow)
 
-1. **Post-Settlement Zero-Residual Invariant:** For every solver output (both Tier 1 and Tier 2), applying all `transfers` to the input balances yields `residual[i] == 0` for every participant $i$.
-2. **Transfer Validity:** Every emitted transfer has `amountMinor > 0`, `from != to`, `from` starts with a negative balance, and `to` starts with a positive balance (no circular or self-transfers).
+1. **Post-Settlement Zero-Residual Invariant (Exact `BigInt`):** For every solver output (both Tier 1 and Tier 2), applying all `transfers` to the input balances in `BigInt` yields `residual[i] == BigInt.zero` for every participant $i$.
+2. **Transfer Validity & Overflow Safety:** Every emitted transfer has `amountMinor > 0`, `from != to`, `from` starts with a negative balance, and `to` starts with a positive balance (no circular or self-transfers); `BigInt` intermediates handle `-INT64_MIN` and 64-bit subset-sum overflow inputs safely (verified by TV9B and TV10).
 3. **Transfer-Count Upper Bound:** `result.transferCount == result.transfers.length <= result.upperBound` where `upperBound == (m_active == 0 ? 0 : m_active - 1)`.
-4. **Tier 1 Provable Optimality:** For all inputs with $N_{\text{rem}} \le 14$, `result.optimality == exactOptimal` and `result.transferCount` equals the brute-force minimum transfer count (verified on TV1 and randomized small-group property tests).
-5. **Tier 2 Honest Disclosure & Bounded Runtime:** For all inputs with $N_{\text{rem}} > 14$ (including TV6 with $N = 16$ and stress tests up to $N = 100$), `result.optimality == boundedHeuristic`, execution is deterministic across repeated calls, and runtime stays within bounded linear/fixed-budget limits.
-6. **Test Vector Compliance:** All 7 test vectors (TV1–TV7) pass verbatim in unit tests under `app/test/features/splits/`.
-7. **Confirmation Atomicity:** Cancelling the Settle Up confirmation form writes zero settlement records and leaves balances unchanged; confirming a partial or full settlement persists a valid settlement event and immediately recomputes remaining balances and suggestions.
+4. **Tier 1 Provable Optimality:** For all inputs with $N_{\text{rem}} \le 14$ (including post-cancellation reductions like TV11A), `result.optimality == exactOptimal` and `result.transferCount` equals the brute-force minimum transfer count (verified on TV1 and randomized small-group property tests).
+5. **Tier 2 Honest Disclosure & Separated Complexity Bounds:** For all inputs with $N_{\text{rem}} > 14$ (including TV6, TV11B, and stress tests up to $N = 100$), `result.optimality == boundedHeuristic`, execution is deterministic across repeated calls, the bounded subset-search phase MUST NOT exceed `MAX_SUBSET_CHECKS = 5,000` evaluations (tested independently via an instrumented counter), and the deterministic greedy fallback completes within $O(N_{\text{rem}}^2)$ (or $O(N_{\text{rem}} \log N_{\text{rem}})$ with heaps).
+6. **Test Vector Compliance:** All 11 test vectors (TV1–TV11) pass verbatim in unit tests under `app/test/features/splits/`.
