@@ -30,6 +30,44 @@ def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
+def _terminate_subprocess(proc: subprocess.Popen[Any], *, deadline: float) -> None:
+    """Terminate a timed-out subprocess tree within the remaining shared monotonic deadline."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        kill_rem = max(0.0, deadline - time.monotonic())
+        if kill_rem > 0.05:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=min(0.2, kill_rem),
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    reap_rem = max(0.0, deadline - time.monotonic())
+    if reap_rem > 0:
+        try:
+            proc.wait(timeout=min(0.15, reap_rem))
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        proc.poll()
+
+
 def run_bounded_subprocess(
     cmd: list[str],
     *,
@@ -37,12 +75,11 @@ def run_bounded_subprocess(
     env: dict[str, str] | None = None,
     cwd: str | Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a subprocess with a wall-clock timeout that never stalls on descendant-held pipes."""
+    """Run a subprocess with a wall-clock timeout that never stalls on descendant-held handles."""
     wait_timeout = max(0.05, float(timeout))
+    deadline = time.monotonic() + wait_timeout
+    kill_reserve = min(0.15, wait_timeout * 0.15) if wait_timeout > 0.1 else 0.0
     kwargs: dict[str, Any] = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
         "env": env,
         "cwd": str(cwd) if cwd is not None else None,
     }
@@ -51,45 +88,25 @@ def run_bounded_subprocess(
     elif os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
-    proc = subprocess.Popen(cmd, **kwargs)
-    try:
-        stdout, stderr = proc.communicate(timeout=wait_timeout)
-        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
-    except subprocess.TimeoutExpired as exc:
-        if os.name == "posix":
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-        else:
-            try:
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=0.5,
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+    # Redirect stdout/stderr to unlinked temp files rather than pipes so an exited child
+    # with a surviving output-holding descendant can never block waiting for pipe EOF.
+    with (
+        tempfile.TemporaryFile(mode="w+b") as stdout_file,
+        tempfile.TemporaryFile(mode="w+b") as stderr_file,
+    ):
+        proc = subprocess.Popen(cmd, stdout=stdout_file, stderr=stderr_file, **kwargs)
+        wait_budget = max(0.01, (deadline - kill_reserve) - time.monotonic())
         try:
-            proc.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            pass
-        raise subprocess.TimeoutExpired(cmd, wait_timeout) from exc
+            proc.wait(timeout=wait_budget)
+        except subprocess.TimeoutExpired as exc:
+            _terminate_subprocess(proc, deadline=deadline)
+            raise subprocess.TimeoutExpired(cmd, wait_timeout) from exc
+
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        stdout = stdout_file.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
+        stderr = stderr_file.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def resolve_repo(repo_arg: str | None, *, timeout: float | None = None) -> Path:
@@ -222,7 +239,7 @@ def file_lock(path: Path, *, timeout: float = 60):
                     raise
                 if time.monotonic() >= deadline:
                     raise SystemExit(f"Timed out waiting for factory lock {path.name}") from exc
-                time.sleep(0.05)
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         yield
 
 

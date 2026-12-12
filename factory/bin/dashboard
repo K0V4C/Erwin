@@ -291,7 +291,8 @@ def _header_values(headers: Any, name: str) -> list[str]:
 
 
 def _is_same_origin_request(headers: Any, *, server_port: int | None = None) -> bool:
-    if (headers.get("X-Erwin-Dashboard") or "").strip() != "1":
+    marker_vals = _header_values(headers, "X-Erwin-Dashboard")
+    if len(marker_vals) != 1 or marker_vals[0].strip() != "1":
         return False
 
     sec_fetch_vals = _header_values(headers, "Sec-Fetch-Site")
@@ -480,13 +481,17 @@ def make_handler(repo: Path, db_override: str | None) -> type[BaseHTTPRequestHan
                     status=HTTPStatus.FORBIDDEN,
                 )
                 return
-            if self.headers.get("Transfer-Encoding"):
+            if _header_values(self.headers, "Transfer-Encoding"):
                 self.send_json(
                     {"error": "Request body not accepted"},
                     status=HTTPStatus.BAD_REQUEST,
                 )
                 return
-            raw_len = self.headers.get("Content-Length")
+            cl_vals = _header_values(self.headers, "Content-Length")
+            if len(cl_vals) > 1:
+                self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            raw_len = cl_vals[0] if cl_vals else None
             if raw_len is not None and raw_len.strip() != "":
                 try:
                     length = int(raw_len.strip())

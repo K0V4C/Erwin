@@ -15,6 +15,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -797,7 +798,8 @@ def _github_rest_get(
         },
     )
     cancel = threading.Event()
-    active_resp: list[Any] = []
+    state_lock = threading.Lock()
+    active_sock: list[Any] = []
     result_box: list[Any] = []
     error_box: list[BaseException] = []
 
@@ -807,10 +809,12 @@ def _github_rest_get(
             if connect_rem <= 0.05 or cancel.is_set():
                 raise TimeoutError("GitHub REST deadline exceeded")
             with urllib.request.urlopen(req, timeout=max(0.05, connect_rem)) as resp:
-                active_resp.append(resp)
-                if cancel.is_set():
-                    return
                 sock = _extract_response_socket(resp)
+                with state_lock:
+                    if cancel.is_set():
+                        return
+                    if sock is not None:
+                        active_sock.append(sock)
                 reader = getattr(resp, "read1", resp.read)
                 chunks: list[bytes] = []
                 while True:
@@ -829,26 +833,33 @@ def _github_rest_get(
                 if not cancel.is_set():
                     result_box.append(json.loads(b"".join(chunks).decode("utf-8")))
         except BaseException as exc:
-            if not cancel.is_set():
+            if cancel.is_set():
+                close_fn = getattr(exc, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except OSError:
+                        pass
+            else:
                 error_box.append(exc)
 
     worker = threading.Thread(target=_worker, daemon=True)
     worker.start()
-    worker.join(timeout=max(0.05, _remaining_budget(effective_deadline)))
+    worker.join(timeout=max(0.0, _remaining_budget(effective_deadline)))
     if worker.is_alive():
-        cancel.set()
-        if active_resp:
-            resp = active_resp[0]
-            sock = _extract_response_socket(resp)
-            if sock is not None:
+        with state_lock:
+            cancel.set()
+            sock = active_sock[0] if active_sock else None
+        # Shut down the underlying socket off the deadline thread so the caller never blocks
+        # on BufferedReader locks; the daemon worker closes resp in its own with-block exit.
+        if sock is not None:
+            def _abort_socket(target_sock: Any) -> None:
                 try:
-                    sock.close()
+                    target_sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-            try:
-                resp.close()
-            except OSError:
-                pass
+
+            threading.Thread(target=_abort_socket, args=(sock,), daemon=True).start()
         raise TimeoutError("GitHub REST total deadline exceeded")
     if error_box:
         raise error_box[0]
@@ -1308,9 +1319,11 @@ def _matching_claim_record(
     issue = data.get("issue")
     if not claim or type(issue) is not int or issue < 1:
         return None
-    record_data = read_record(repo, job_id)
-    if not record_data:
+    if not journal(repo, job_id).is_file():
         return None
+    record_data = read_record(repo, job_id)
+    if not isinstance(record_data, dict):
+        raise ValueError("claim WAL payload must be a JSON object")
     if record_data.get("repo") != cfg.get("repo") or record_data.get("issue") != issue:
         return None
     if record_data.get("job") != job_id or record_data.get("ref") != claim_ref(issue):
@@ -1515,7 +1528,11 @@ def _release_reconciled_claim(
     non_blocking: bool = False,
     deadline_mono: float,
 ) -> bool:
-    if _pending_reconciled_claim(repo, cfg, job_id, data) is None:
+    try:
+        if _pending_reconciled_claim(repo, cfg, job_id, data) is None:
+            return False
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        errors.append(f"{job_id}: unreadable or malformed claim WAL ({exc})")
         return False
     rem = _remaining_budget(deadline_mono)
     if rem <= 0.15:
@@ -1621,19 +1638,22 @@ def _reconcile_one_job(
                 data = load_job(repo, job_id)
                 stage_norm = normalize_stage(data.get("stage"))
                 if stage_norm in TERMINAL_STAGES:
-                    if (
-                        not dry_run
-                        and _is_reconciled_merged(data)
-                        and _needs_claim_released_metadata_sync(repo, cfg, job_id, data)
-                    ):
-                        data["claim_released"] = True
-                        save_job(repo, job_id, data)
-                        return None, {"id": job_id, "reason": "claim_metadata_synced", "stage": data.get("stage")}
-                    retry_claim = (
-                        can_release
-                        and _is_reconciled_merged(data)
-                        and _pending_reconciled_claim(repo, cfg, job_id, data) is not None
-                    )
+                    if not dry_run and _is_reconciled_merged(data):
+                        try:
+                            needs_sync = _needs_claim_released_metadata_sync(repo, cfg, job_id, data)
+                            retry_claim = (
+                                can_release
+                                and _pending_reconciled_claim(repo, cfg, job_id, data) is not None
+                            )
+                        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                            errors.append(f"{job_id}: unreadable or malformed claim WAL ({exc})")
+                            return None, {"id": job_id, "reason": "claim_wal_unreadable", "stage": data.get("stage")}
+                        if needs_sync:
+                            data["claim_released"] = True
+                            save_job(repo, job_id, data)
+                            return None, {"id": job_id, "reason": "claim_metadata_synced", "stage": data.get("stage")}
+                    else:
+                        retry_claim = False
                     if not retry_claim:
                         return None, {"id": job_id, "reason": "already_terminal", "stage": data.get("stage")}
                 else:
@@ -1776,6 +1796,7 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
     needed_prs: set[int] = set()
     pr_to_job_ids: dict[int, list[str]] = {}
     errors: list[str] = []
+    scan_skipped: list[dict[str, Any]] = []
     can_release_claims = not args.offline and not args.no_release_claims and not args.dry_run
     if args.job_id:
         jid = validate_job_id(args.job_id)
@@ -1796,7 +1817,9 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
                 continue
             try:
                 data = json.loads(jf.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
                 continue
             try:
                 jid = validate_job_id(str(data.get("id") or ""))
@@ -1809,15 +1832,19 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
                 if isinstance(data.get("pr_number"), int):
                     needed_prs.add(data["pr_number"])
                     pr_to_job_ids.setdefault(data["pr_number"], []).append(jid)
-            elif (
-                not args.dry_run
-                and _is_reconciled_merged(data)
-                and (
-                    _needs_claim_released_metadata_sync(repo, cfg, jid, data)
-                    or (can_release_claims and _pending_reconciled_claim(repo, cfg, jid, data) is not None)
-                )
-            ):
-                target_ids.append(jid)
+            elif not args.dry_run and _is_reconciled_merged(data):
+                try:
+                    needs_sync = _needs_claim_released_metadata_sync(repo, cfg, jid, data)
+                    has_pending = (
+                        can_release_claims
+                        and _pending_reconciled_claim(repo, cfg, jid, data) is not None
+                    )
+                except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                    errors.append(f"{jid}: unreadable or malformed claim WAL ({exc})")
+                    scan_skipped.append({"id": jid, "reason": "claim_wal_unreadable", "stage": data.get("stage")})
+                    continue
+                if needs_sync or has_pending:
+                    target_ids.append(jid)
 
     by_branch: dict[str, list[dict[str, Any]]] = {}
     by_number: dict[int, dict[str, Any]] = {}
@@ -1842,7 +1869,7 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
     effective_offline = args.offline or offline_fallback
     git_cache: dict[str, Any] = {}
     reconciled: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = list(scan_skipped)
     claims_released: list[str] = []
     for jid in target_ids:
         if _remaining_budget(deadline_mono) <= 0.05:
@@ -1881,7 +1908,7 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
     print(
         json.dumps(
             {
-                "checked": len(target_ids),
+                "checked": len(target_ids) + len(scan_skipped),
                 "reconciled": reconciled,
                 "skipped": skipped,
                 "claims_released": claims_released,

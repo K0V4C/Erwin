@@ -199,16 +199,98 @@ def _build_no_gh_env(fallback_dir: Path) -> dict[str, str]:
     return {"PATH": filtered_path, "GH_TOKEN": "", "GITHUB_TOKEN": ""}
 
 
+def _is_wsl_bash_launcher(path_str: str) -> bool:
+    norm = path_str.replace("/", "\\").lower()
+    return norm.endswith("\\system32\\bash.exe") or "\\windowsapps\\bash.exe" in norm
+
+
 def _find_bash() -> str | None:
-    bash_bin = shutil.which("bash")
-    if not bash_bin and os.name == "nt":
-        git_path = shutil.which("git")
-        if git_path:
-            git_root = Path(git_path).resolve().parent.parent
-            for cand in (git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"):
-                if cand.is_file():
-                    return str(cand)
-    return bash_bin
+    if os.name != "nt":
+        return shutil.which("bash")
+
+    candidates: list[Path] = []
+    git_path = shutil.which("git")
+    if git_path:
+        git_root = Path(git_path).resolve().parent.parent
+        candidates.extend([git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"])
+    for env_var, rels in (
+        ("ProgramFiles", ("Git\\bin\\bash.exe", "Git\\usr\\bin\\bash.exe")),
+        ("ProgramFiles(x86)", ("Git\\bin\\bash.exe", "Git\\usr\\bin\\bash.exe")),
+        ("LOCALAPPDATA", ("Programs\\Git\\bin\\bash.exe", "Programs\\Git\\usr\\bin\\bash.exe")),
+    ):
+        base = os.environ.get(env_var)
+        if base:
+            for rel in rels:
+                candidates.append(Path(base) / rel)
+
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        cand = Path(entry) / "bash.exe"
+        if cand.is_file() and not _is_wsl_bash_launcher(str(cand)):
+            return str(cand)
+    return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _wait_pid_dead(pid: int, timeout: float = 0.5) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _is_pid_alive(pid):
+            return True
+        time.sleep(0.02)
+    return not _is_pid_alive(pid)
+
+
+def _send_wire_request(
+    port: int,
+    method: str,
+    path: str,
+    header_pairs: list[tuple[str, str]],
+) -> int:
+    """Send an HTTP/1.1 request with exact wire-level header lines (including duplicates/blank Host)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        for name, value in header_pairs:
+            conn.putheader(name, value)
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
+    finally:
+        conn.close()
 
 
 def _write_cross_platform_shim(bin_dir: Path, name: str, script: Path | None = None) -> None:
@@ -1078,6 +1160,47 @@ class TestJobReconcile(unittest.TestCase):
                         f"Rejected POST {bad_hdrs} must not trigger reconcile",
                     )
 
+                # 4b) Wire-level duplicate, empty, whitespace, and missing/blank Host headers for ALL FIVE headers
+                valid_host = f"127.0.0.1:{port}"
+                valid_origin = f"http://127.0.0.1:{port}"
+                valid_referer = f"http://127.0.0.1:{port}/dashboard"
+                wire_cases: list[tuple[str, list[tuple[str, str]]]] = [
+                    ("missing Host", [("X-Erwin-Dashboard", "1")]),
+                    ("blank Host", [("Host", ""), ("X-Erwin-Dashboard", "1")]),
+                    ("whitespace Host", [("Host", "   "), ("X-Erwin-Dashboard", "1")]),
+                    ("duplicate valid Host", [("Host", valid_host), ("Host", valid_host), ("X-Erwin-Dashboard", "1")]),
+                    ("duplicate valid+evil Host", [("Host", valid_host), ("Host", f"evil.example:{port}"), ("X-Erwin-Dashboard", "1")]),
+                    ("empty Origin", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Origin", "")]),
+                    ("whitespace Origin", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Origin", "   ")]),
+                    ("duplicate valid Origin", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Origin", valid_origin), ("Origin", valid_origin)]),
+                    ("duplicate valid+evil Origin", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Origin", valid_origin), ("Origin", "https://evil.example")]),
+                    ("empty Referer", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Referer", "")]),
+                    ("whitespace Referer", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Referer", "   ")]),
+                    ("duplicate valid Referer", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Referer", valid_referer), ("Referer", valid_referer)]),
+                    ("duplicate valid+evil Referer", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Referer", valid_referer), ("Referer", "https://evil.example/x")]),
+                    ("empty Sec-Fetch-Site", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Sec-Fetch-Site", "")]),
+                    ("whitespace Sec-Fetch-Site", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Sec-Fetch-Site", "   ")]),
+                    ("duplicate same-origin Sec-Fetch-Site", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "same-origin")]),
+                    ("duplicate same-origin+cross-site Sec-Fetch-Site", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")]),
+                    ("empty X-Erwin-Dashboard", [("Host", valid_host), ("X-Erwin-Dashboard", "")]),
+                    ("whitespace X-Erwin-Dashboard", [("Host", valid_host), ("X-Erwin-Dashboard", "   ")]),
+                    ("duplicate X-Erwin-Dashboard 1+1", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("X-Erwin-Dashboard", "1")]),
+                    ("duplicate X-Erwin-Dashboard 1+0", [("Host", valid_host), ("X-Erwin-Dashboard", "1"), ("X-Erwin-Dashboard", "0")]),
+                ]
+                for label, hdr_pairs in wire_cases:
+                    get_status = _send_wire_request(port, "GET", "/api/state", hdr_pairs)
+                    self.assertEqual(get_status, 200, f"Wire GET /api/state ({label}) should remain read-only 200")
+                    self.assertIsNone(
+                        dash_mod._get_repo_state(repo)["last_started_at"],
+                        f"Wire GET /api/state ({label}) must not start reconcile",
+                    )
+                    post_status = _send_wire_request(port, "POST", "/api/reconcile", [*hdr_pairs, ("Content-Length", "0")])
+                    self.assertEqual(post_status, 403, f"Wire POST /api/reconcile ({label}) must return 403")
+                    self.assertIsNone(
+                        dash_mod._get_repo_state(repo)["last_started_at"],
+                        f"Wire POST /api/reconcile ({label}) must not start reconcile",
+                    )
+
                 # 5) Malformed Content-Length rejected with 400
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request(
@@ -1735,7 +1858,7 @@ sys.exit(res.returncode)
             job_after = json.loads((repo / "factory" / "jobs" / "slow-claim-job" / "job.json").read_text(encoding="utf-8"))
             self.assertTrue(job_after.get("claim_released"))
 
-            # (b) Combined slow `rev-parse --git-common-dir` (0.6s) + contended capacity_lock share ONE 1s budget
+            # (b) Combined slow `rev-parse --git-common-dir` (0.8s) + contended capacity_lock share ONE 1.5s budget
             _write_job(
                 repo,
                 {
@@ -1755,19 +1878,19 @@ sys.exit(res.returncode)
                 },
             )
             slow_rev_bin = root / "slow-rev-bin"
-            _make_git_shim(slow_rev_bin, "'--git-common-dir' in args", 0.6)
+            _make_git_shim(slow_rev_bin, "'--git-common-dir' in args", 0.8)
             env_slow_rev = {"PATH": f"{slow_rev_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
             import factory_lib
 
             t_lock = time.monotonic()
             with factory_lib.capacity_lock(repo):
                 res_lock = run_script(
-                    "job", "--repo", str(repo), "reconcile", "--offline", "--deadline-seconds", "1",
+                    "job", "--repo", str(repo), "reconcile", "--offline", "--deadline-seconds", "1.5",
                     env=env_slow_rev,
                 )
             elapsed_lock = time.monotonic() - t_lock
             self.assertEqual(res_lock.returncode, 0, res_lock.stderr)
-            self.assertLess(elapsed_lock, 1.45, f"Combined rev-parse + lock wait exceeded budget ({elapsed_lock:.2f}s)")
+            self.assertLess(elapsed_lock, 2.15, f"Combined rev-parse + lock wait exceeded budget ({elapsed_lock:.2f}s)")
             out_lock = json.loads(res_lock.stdout)
             skipped_lock = {s["id"]: s["reason"] for s in out_lock["skipped"]}
             self.assertEqual(skipped_lock.get("lock-budget-job"), "deadline_exceeded")
@@ -2031,7 +2154,7 @@ sys.exit(1)
                 self.assertEqual(j_other["stage"], "needs-human")
 
     def test_post_merge_hook_enforces_wrapper_timeout_when_job_hangs(self) -> None:
-        """Prove .githooks/post-merge's 3s Python wrapper kills a 10s-hanging job script without GNU timeout and skips broken python3 stubs."""
+        """Prove .githooks/post-merge terminates a SIGTERM-ignoring hanging job within 3.0s+0.5s AND bounds hanging python3 probes."""
         bash_bin = _find_bash()
         self.assertIsNotNone(bash_bin, "bash is required to execute .githooks/post-merge")
         real_git = shutil.which("git")
@@ -2049,11 +2172,15 @@ sys.exit(1)
 
             started_marker = root / "hook_job_started.flag"
             finished_marker = root / "hook_job_finished.flag"
+            job_pid_file = root / "hook_job.pid"
             hanging_job = repo / "factory" / "bin" / "job"
             hanging_job.write_text(
                 f"""#!/usr/bin/env python3
-import time
+import os, signal, time
 from pathlib import Path
+if hasattr(signal, "SIGTERM"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path({str(job_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
 Path({str(started_marker)!r}).write_text("started\\n", encoding="utf-8")
 time.sleep(10.0)
 Path({str(finished_marker)!r}).write_text("finished\\n", encoding="utf-8")
@@ -2067,8 +2194,8 @@ Path({str(finished_marker)!r}).write_text("finished\\n", encoding="utf-8")
             hook_dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO_ROOT / ".githooks" / "post-merge", hook_dst)
 
-            # Build a PATH without GNU timeout, with a broken Windows-Store-like `python3` stub (exits 9009)
-            # and a working `python` shim so the hook must probe and fall back to `python`.
+            # (a) PATH without GNU timeout, with a failing python3 stub and working python shim:
+            # hook must kill the SIGTERM-ignoring hanging job within 3.0s + single 0.5s grace.
             hook_bin = root / "hook-bin"
             hook_bin.mkdir(parents=True, exist_ok=True)
             git_pass_py = hook_bin / "git_pass.py"
@@ -2100,8 +2227,63 @@ Path({str(finished_marker)!r}).write_text("finished\\n", encoding="utf-8")
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertTrue(started_marker.is_file(), "post-merge hook did not launch factory/bin/job")
             self.assertFalse(finished_marker.is_file(), "hanging job was NOT terminated by post-merge wrapper")
+            self.assertTrue(job_pid_file.is_file(), "hanging job did not record its PID")
+            job_pid = int(job_pid_file.read_text(encoding="utf-8").strip())
+            self.assertTrue(
+                _wait_pid_dead(job_pid, timeout=0.5),
+                f"hanging job PID {job_pid} is still alive after post-merge returned",
+            )
             self.assertGreaterEqual(elapsed, 2.5, f"hook returned unexpectedly early ({elapsed:.2f}s)")
-            self.assertLess(elapsed, 5.0, f"post-merge wrapper failed to bound hanging job ({elapsed:.2f}s)")
+            self.assertLess(elapsed, 4.5, f"post-merge wrapper exceeded 3.0s+0.5s cap ({elapsed:.2f}s)")
+
+            # (b) Hanging python3 probe stub (sleeps 10s) must time out quickly (~1s), be killed,
+            # and fall back cleanly to working `python` to invoke factory/bin/job.
+            fast_job_marker = root / "fast_job_ran.flag"
+            hanging_job.write_text(
+                f"""#!/usr/bin/env python3
+from pathlib import Path
+Path({str(fast_job_marker)!r}).write_text("ran\\n", encoding="utf-8")
+""",
+                encoding="utf-8",
+                newline="\n",
+            )
+            hanging_job.chmod(hanging_job.stat().st_mode | stat.S_IEXEC)
+
+            probe_bin = root / "probe-bin"
+            probe_bin.mkdir(parents=True, exist_ok=True)
+            _write_cross_platform_shim(probe_bin, "git", git_pass_py)
+            _write_cross_platform_shim(probe_bin, "python")
+            probe_pid_file = root / "hanging_probe.pid"
+            hang_probe_py = probe_bin / "hang_probe.py"
+            hang_probe_py.write_text(
+                f"""import os, time
+from pathlib import Path
+Path({str(probe_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(10.0)
+""",
+                encoding="utf-8",
+            )
+            _write_cross_platform_shim(probe_bin, "python3", hang_probe_py)
+
+            t_probe = time.monotonic()
+            res_probe = subprocess.run(
+                [bash_bin, str(hook_dst)],
+                cwd=str(repo),
+                text=True,
+                capture_output=True,
+                env={**env_git, "PATH": str(probe_bin)},
+                check=False,
+            )
+            elapsed_probe = time.monotonic() - t_probe
+            self.assertEqual(res_probe.returncode, 0, res_probe.stderr)
+            self.assertTrue(fast_job_marker.is_file(), "post-merge did not fall back to working python after hanging python3 probe")
+            self.assertLess(elapsed_probe, 2.5, f"hanging python3 probe stalled post-merge for {elapsed_probe:.2f}s")
+            if probe_pid_file.is_file():
+                probe_pid = int(probe_pid_file.read_text(encoding="utf-8").strip())
+                self.assertTrue(
+                    _wait_pid_dead(probe_pid, timeout=0.5),
+                    f"hanging python3 probe PID {probe_pid} is still alive after fallback",
+                )
 
     def test_reconcile_trickling_rest_total_deadline_preserves_offline_fallback(self) -> None:
         """Trickling REST responses (1 byte / 0.08s) must hit the total deadline and preserve the offline Git fallback reserve."""
@@ -2229,20 +2411,354 @@ Path({str(finished_marker)!r}).write_text("finished\\n", encoding="utf-8")
             server.shutdown()
             server.server_close()
 
+    def test_reconcile_chunked_trickling_rest_deadline_preserves_offline_fallback(self) -> None:
+        """Chunked-transfer trickling REST responses must never block the deadline thread on resp.close()/BufferedReader."""
+        stop_trickle = threading.Event()
+        chunked_hits = {"count": 0}
+
+        class ChunkedTricklingHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                chunked_hits["count"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                try:
+                    # Emit tiny chunked frames slowly, then stall mid-chunk while reader holds BufferedReader lock.
+                    for _ in range(4):
+                        if stop_trickle.is_set():
+                            return
+                        self.wfile.write(b"1\r\n \r\n")
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                    # Advertise a 16-byte chunk and stall for 5s so worker is blocked inside chunked read.
+                    self.wfile.write(b"10\r\n[")
+                    self.wfile.flush()
+                    stop_trickle.wait(timeout=5.0)
+                except OSError:
+                    pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ChunkedTricklingHandler)
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+
+        job_mod = _load_script_module("job")
+        try:
+            # 1) Direct _github_rest_get returns strictly within the REST deadline even when worker is blocked mid-chunk
+            t_direct = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                job_mod._github_rest_get(
+                    f"http://127.0.0.1:{port}/repos/K0V4C/Erwin/pulls",
+                    "fake-token",
+                    deadline_mono=time.monotonic() + 0.35,
+                )
+            direct_elapsed = time.monotonic() - t_direct
+            self.assertLess(direct_elapsed, 0.85, f"Chunked trickling REST blocked deadline thread ({direct_elapsed:.2f}s)")
+
+            # 2) End-to-end cmd_reconcile: chunked trickling REST times out on net_deadline and offline Git fallback succeeds
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, _ = _setup_repo_with_origin(root)
+                env_git = clean_git_env()
+
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "factory/chunked-fallback"], check=True, capture_output=True, env=env_git)
+                (repo / "chunked.txt").write_text("merged locally\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "chunked.txt"], check=True, env=env_git)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: chunked fallback"], check=True, capture_output=True, env=env_git)
+                subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True, env=env_git)
+                subprocess.run(
+                    ["git", "-C", str(repo), "merge", "--no-ff", "factory/chunked-fallback", "-m", "Merge pull request #778 from K0V4C/factory/chunked-fallback"],
+                    check=True,
+                    capture_output=True,
+                    env=env_git,
+                )
+                subprocess.run(["git", "-C", str(repo), "push", "origin", "main"], check=True, capture_output=True, env=env_git)
+
+                _write_job(
+                    repo,
+                    {
+                        "id": "chunked-fallback",
+                        "title": "Chunked trickling REST fallback job",
+                        "issue": None,
+                        "stage": "needs-human",
+                        "round": 1,
+                        "branch": "factory/chunked-fallback",
+                        "worktree": str(root / "wt" / "chunked-fallback"),
+                        "pr_url": None,
+                        "pr_number": 778,
+                        "created_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T01:00:00+00:00",
+                        "stage_spans": [{"stage": "build", "round": 1, "started_at": "2020-01-01T00:00:00+00:00", "ended_at": None}],
+                        "history": [],
+                    },
+                )
+
+                no_gh = _build_no_gh_env(root / "git-only")
+                old_env = {k: os.environ.get(k) for k in ("PATH", "GH_TOKEN", "GITHUB_TOKEN")}
+                old_base = job_mod.GITHUB_API_BASE
+                os.environ["PATH"] = no_gh["PATH"]
+                os.environ["GH_TOKEN"] = "fake-rest-token"
+                os.environ["GITHUB_TOKEN"] = ""
+                job_mod.GITHUB_API_BASE = f"http://127.0.0.1:{port}"
+                try:
+                    cfg = job_mod.load_config(repo)
+                    t_rec = time.monotonic()
+                    rec_args = argparse.Namespace(
+                        job_id=None,
+                        offline=False,
+                        dry_run=False,
+                        no_release_claims=True,
+                        automatic=False,
+                        non_blocking=False,
+                        prefer_local_base=False,
+                        deadline_seconds=1.5,
+                        _deadline_mono=t_rec + 1.5,
+                    )
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        job_mod.cmd_reconcile(repo, cfg, rec_args)
+                    rec_elapsed = time.monotonic() - t_rec
+                finally:
+                    job_mod.GITHUB_API_BASE = old_base
+                    for k, v in old_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+
+                out = json.loads(buf.getvalue())
+                self.assertGreaterEqual(chunked_hits["count"], 2)
+                self.assertTrue(out["offline_fallback"], f"Expected offline fallback after chunked trickling REST: {out}")
+                self.assertEqual([r["id"] for r in out["reconciled"]], ["chunked-fallback"])
+                self.assertLess(rec_elapsed, 1.9, f"Chunked trickling REST consumed offline fallback reserve ({rec_elapsed:.2f}s)")
+                j_after = json.loads((repo / "factory" / "jobs" / "chunked-fallback" / "job.json").read_text(encoding="utf-8"))
+                self.assertEqual(j_after["stage"], "merged")
+        finally:
+            stop_trickle.set()
+            server.shutdown()
+            server.server_close()
+
     def test_run_bounded_subprocess_does_not_hang_on_descendant_pipes(self) -> None:
-        """run_bounded_subprocess must not stall waiting for a grandchild that inherited stdout/stderr pipes."""
+        """run_bounded_subprocess must return promptly when a grandchild inherits stdout/stderr — whether the parent exits or times out."""
         import factory_lib
 
-        code = (
+        # (a) Direct child writes output, spawns a 10s-sleeping grandchild holding inherited stdout/stderr, and exits 0 immediately.
+        with tempfile.TemporaryDirectory() as tmp:
+            gc_pid_file = Path(tmp) / "gc.pid"
+            exit_code = (
+                "import subprocess, sys; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10.0)']); "
+                f"open({str(gc_pid_file)!r}, 'w').write(str(p.pid)); "
+                "print('parent-done', flush=True)"
+            )
+            t_exit = time.monotonic()
+            res = factory_lib.run_bounded_subprocess([sys.executable, "-c", exit_code], timeout=1.5)
+            elapsed_exit = time.monotonic() - t_exit
+            try:
+                self.assertEqual(res.returncode, 0)
+                self.assertIn("parent-done", res.stdout)
+                self.assertLess(
+                    elapsed_exit,
+                    1.0,
+                    f"run_bounded_subprocess stalled after exited parent left surviving descendant ({elapsed_exit:.2f}s)",
+                )
+            finally:
+                if gc_pid_file.is_file():
+                    gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+                    if _is_pid_alive(gc_pid):
+                        if os.name == "nt":
+                            subprocess.run(
+                                ["taskkill", "/PID", str(gc_pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                check=False,
+                            )
+                        else:
+                            try:
+                                os.kill(gc_pid, 9)
+                            except OSError:
+                                pass
+
+        # (b) Direct child spawns a 10s-sleeping grandchild and itself hangs past timeout:
+        # must raise TimeoutExpired strictly within the shared deadline without extra post-deadline waits.
+        hang_code = (
             "import subprocess, sys, time; "
             "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10.0)']); "
             "time.sleep(10.0)"
         )
         t0 = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired):
-            factory_lib.run_bounded_subprocess([sys.executable, "-c", code], timeout=0.3)
+            factory_lib.run_bounded_subprocess([sys.executable, "-c", hang_code], timeout=0.35)
         elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.5, f"run_bounded_subprocess stalled on descendant pipes ({elapsed:.2f}s)")
+        self.assertLess(elapsed, 0.85, f"run_bounded_subprocess stalled on descendant handles ({elapsed:.2f}s)")
+
+    def test_reconcile_isolates_malformed_and_non_dict_wal_in_bulk_scans(self) -> None:
+        """Corrupt or non-dict claim WALs must be reported per job without aborting healthy jobs in --offline or --no-release-claims scans."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, origin = _setup_repo_with_origin(root)
+            env_git = clean_git_env()
+
+            # Create two reconciled-merged jobs whose claim WAL files are malformed JSON and non-dict JSON.
+            claim_a, _, wal_a = _create_remote_claim(
+                repo, origin, "corrupt-json-wal", 701, owner="a" * 32, run="a" * 32, push_remote=False
+            )
+            wal_a.write_text("{broken json", encoding="utf-8")
+            _write_job(
+                repo,
+                {
+                    "id": "corrupt-json-wal",
+                    "title": "Job with corrupt JSON WAL",
+                    "issue": 701,
+                    "claim": claim_a,
+                    "claim_released": False,
+                    "stage": "merged",
+                    "reconciled_externally": True,
+                    "round": 1,
+                    "branch": "factory/corrupt-json-wal",
+                    "worktree": str(root / "wt" / "corrupt-json-wal"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/701",
+                    "pr_number": 701,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [],
+                    "history": [],
+                },
+            )
+
+            claim_b, _, wal_b = _create_remote_claim(
+                repo, origin, "nondict-wal", 702, owner="b" * 32, run="b" * 32, push_remote=False
+            )
+            wal_b.write_text('["not-a-dict"]', encoding="utf-8")
+            _write_job(
+                repo,
+                {
+                    "id": "nondict-wal",
+                    "title": "Job with non-dict WAL",
+                    "issue": 702,
+                    "claim": claim_b,
+                    "claim_released": False,
+                    "stage": "merged",
+                    "reconciled_externally": True,
+                    "round": 1,
+                    "branch": "factory/nondict-wal",
+                    "worktree": str(root / "wt" / "nondict-wal"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/702",
+                    "pr_number": 702,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [],
+                    "history": [],
+                },
+            )
+
+            # Healthy job 1: merged locally on main for --offline scan
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "factory/healthy-offline-job"], check=True, capture_output=True, env=env_git)
+            (repo / "healthy_offline.txt").write_text("ok\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "healthy_offline.txt"], check=True, env=env_git)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: healthy offline"], check=True, capture_output=True, env=env_git)
+            subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True, env=env_git)
+            subprocess.run(
+                ["git", "-C", str(repo), "merge", "--no-ff", "factory/healthy-offline-job", "-m", "Merge pull request #703 from K0V4C/factory/healthy-offline-job"],
+                check=True,
+                capture_output=True,
+                env=env_git,
+            )
+            subprocess.run(["git", "-C", str(repo), "push", "origin", "main"], check=True, capture_output=True, env=env_git)
+            _write_job(
+                repo,
+                {
+                    "id": "healthy-offline-job",
+                    "title": "Healthy offline merge",
+                    "issue": None,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/healthy-offline-job",
+                    "worktree": str(root / "wt" / "healthy-offline-job"),
+                    "pr_url": None,
+                    "pr_number": 703,
+                    "created_at": "2020-01-01T00:00:00+00:00",
+                    "updated_at": "2020-01-01T01:00:00+00:00",
+                    "stage_spans": [{"stage": "build", "round": 1, "started_at": "2020-01-01T00:00:00+00:00", "ended_at": None}],
+                    "history": [],
+                },
+            )
+
+            # Healthy job 2: merged via GitHub PR for --no-release-claims scan
+            _write_job(
+                repo,
+                {
+                    "id": "healthy-online-job",
+                    "title": "Healthy online no-release-claims merge",
+                    "issue": None,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/healthy-online-job",
+                    "worktree": str(root / "wt" / "healthy-online-job"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/704",
+                    "pr_number": 704,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [{"stage": "build", "round": 1, "started_at": "2026-04-16T10:00:00+00:00", "ended_at": None}],
+                    "history": [],
+                },
+            )
+
+            # Pass 1: bulk --offline scan isolates corrupt WALs and reconciles healthy-offline-job
+            res_off = run_script("job", "--repo", str(repo), "reconcile", "--offline")
+            self.assertEqual(res_off.returncode, 0, res_off.stderr)
+            out_off = json.loads(res_off.stdout)
+            self.assertEqual([r["id"] for r in out_off["reconciled"]], ["healthy-offline-job"])
+            skipped_off = {s["id"]: s["reason"] for s in out_off["skipped"]}
+            self.assertEqual(skipped_off.get("corrupt-json-wal"), "claim_wal_unreadable")
+            self.assertEqual(skipped_off.get("nondict-wal"), "claim_wal_unreadable")
+            self.assertTrue(any("corrupt-json-wal:" in e and "WAL" in e for e in out_off["errors"]), out_off["errors"])
+            self.assertTrue(any("nondict-wal:" in e and "WAL" in e for e in out_off["errors"]), out_off["errors"])
+            j_off = json.loads((repo / "factory" / "jobs" / "healthy-offline-job" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j_off["stage"], "merged")
+
+            # Pass 2: bulk --no-release-claims online scan isolates corrupt WALs and reconciles healthy-online-job
+            fake_bin = root / "fake-bin-wal"
+            _write_fake_gh(
+                fake_bin,
+                [
+                    {
+                        "number": 704,
+                        "url": "https://github.com/K0V4C/Erwin/pull/704",
+                        "state": "MERGED",
+                        "mergedAt": "2026-04-16T12:00:00Z",
+                        "mergeCommit": {"oid": "8" * 40},
+                        "headRefName": "factory/healthy-online-job",
+                        "baseRefName": "main",
+                        "body": "",
+                    }
+                ],
+            )
+            env_online = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            res_nr = run_script("job", "--repo", str(repo), "reconcile", "--no-release-claims", env=env_online)
+            self.assertEqual(res_nr.returncode, 0, res_nr.stderr)
+            out_nr = json.loads(res_nr.stdout)
+            self.assertEqual([r["id"] for r in out_nr["reconciled"]], ["healthy-online-job"])
+            skipped_nr = {s["id"]: s["reason"] for s in out_nr["skipped"]}
+            self.assertEqual(skipped_nr.get("corrupt-json-wal"), "claim_wal_unreadable")
+            self.assertEqual(skipped_nr.get("nondict-wal"), "claim_wal_unreadable")
+            self.assertTrue(any("corrupt-json-wal:" in e and "WAL" in e for e in out_nr["errors"]), out_nr["errors"])
+            self.assertTrue(any("nondict-wal:" in e and "WAL" in e for e in out_nr["errors"]), out_nr["errors"])
+            j_on = json.loads((repo / "factory" / "jobs" / "healthy-online-job" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j_on["stage"], "merged")
+
+            # Pass 3: single-job reconcile on a corrupt-WAL job also reports cleanly without crashing
+            res_single = run_script("job", "--repo", str(repo), "reconcile", "corrupt-json-wal", "--offline")
+            self.assertEqual(res_single.returncode, 0, res_single.stderr)
+            out_single = json.loads(res_single.stdout)
+            self.assertEqual(out_single["skipped"], [{"id": "corrupt-json-wal", "reason": "claim_wal_unreadable", "stage": "merged"}])
+            self.assertTrue(any("corrupt-json-wal:" in e and "WAL" in e for e in out_single["errors"]), out_single["errors"])
 
     def test_reconcile_repairs_deferred_claim_released_metadata_without_remote_calls(self) -> None:
         """If capacity_lock times out after remote claim release, the next reconcile repairs claim_released=True locally with zero remote calls."""
