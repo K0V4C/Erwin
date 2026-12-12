@@ -5,13 +5,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 double _linearizeChannel(double channel) {
-  if (channel <= 0.03928) {
+  if (channel <= 0.04045) {
     return channel / 12.92;
   }
   return math.pow((channel + 0.055) / 1.055, 2.4).toDouble();
 }
 
 double _relativeLuminance(Color color) {
+  expect(
+    color.a,
+    closeTo(1.0, 0.0001),
+    reason: 'Contrast helper expects opaque colors (alpha == 1.0)',
+  );
   final double r = _linearizeChannel(color.r);
   final double g = _linearizeChannel(color.g);
   final double b = _linearizeChannel(color.b);
@@ -116,6 +121,55 @@ void main() {
           );
         }
       });
+
+      test(
+        '$mode theme panel and outlined button borders meet WCAG >= 3.0:1 against surface and surfaceContainerLow',
+        () {
+          final ThemeData theme = buildTheme();
+          final ColorScheme colors = theme.colorScheme;
+          final RoundedRectangleBorder cardShape =
+              theme.cardTheme.shape! as RoundedRectangleBorder;
+          final BorderSide outlinedSide = theme.outlinedButtonTheme.style!.side!
+              .resolve(<WidgetState>{})!;
+
+          final Map<String, (Color, Color)> borderPairs =
+              <String, (Color, Color)>{
+                'outline on surface': (colors.outline, colors.surface),
+                'outline on surfaceContainerLow': (
+                  colors.outline,
+                  colors.surfaceContainerLow,
+                ),
+                'cardTheme border on surface': (
+                  cardShape.side.color,
+                  colors.surface,
+                ),
+                'cardTheme border on surfaceContainerLow': (
+                  cardShape.side.color,
+                  colors.surfaceContainerLow,
+                ),
+                'outlinedButton border on surface': (
+                  outlinedSide.color,
+                  colors.surface,
+                ),
+                'outlinedButton border on surfaceContainerLow': (
+                  outlinedSide.color,
+                  colors.surfaceContainerLow,
+                ),
+              };
+
+          for (final MapEntry<String, (Color, Color)> entry
+              in borderPairs.entries) {
+            final (Color border, Color bg) = entry.value;
+            final double ratio = _wcagContrastRatio(border, bg);
+            expect(
+              ratio,
+              greaterThanOrEqualTo(3.0),
+              reason:
+                  '$mode ${entry.key} contrast ratio was ${ratio.toStringAsFixed(2)}:1 (< 3.0:1)',
+            );
+          }
+        },
+      );
     }
   });
 

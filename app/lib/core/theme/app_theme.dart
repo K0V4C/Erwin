@@ -271,22 +271,34 @@ abstract final class AppTheme {
   static const Color seedColor = Color(0xFFEA580C);
   static const Color _lightPrimary = Color(0xFFC2410C);
   static const Color _lightOnPrimary = Color(0xFFFFFFFF);
+  static const Color _lightOutline = Color(0xFF8A7268);
   static const Color _darkPrimary = Color(0xFFFB923C);
   static const Color _darkOnPrimary = Color(0xFF2B1100);
+  static const Color _darkOutline = Color(0xFFA08C82);
 
   static ThemeData light() {
-    final ColorScheme colorScheme = ColorScheme.fromSeed(
-      seedColor: seedColor,
-      brightness: Brightness.light,
-    ).copyWith(primary: _lightPrimary, onPrimary: _lightOnPrimary);
+    final ColorScheme colorScheme =
+        ColorScheme.fromSeed(
+          seedColor: seedColor,
+          brightness: Brightness.light,
+        ).copyWith(
+          primary: _lightPrimary,
+          onPrimary: _lightOnPrimary,
+          outline: _lightOutline,
+        );
     return _buildTheme(colorScheme: colorScheme, tokens: ErwinTokens.light);
   }
 
   static ThemeData dark() {
-    final ColorScheme colorScheme = ColorScheme.fromSeed(
-      seedColor: seedColor,
-      brightness: Brightness.dark,
-    ).copyWith(primary: _darkPrimary, onPrimary: _darkOnPrimary);
+    final ColorScheme colorScheme =
+        ColorScheme.fromSeed(
+          seedColor: seedColor,
+          brightness: Brightness.dark,
+        ).copyWith(
+          primary: _darkPrimary,
+          onPrimary: _darkOnPrimary,
+          outline: _darkOutline,
+        );
     return _buildTheme(colorScheme: colorScheme, tokens: ErwinTokens.dark);
   }
 
@@ -302,6 +314,8 @@ abstract final class AppTheme {
     return ThemeData(
       useMaterial3: true,
       colorScheme: colorScheme,
+      visualDensity: VisualDensity.standard,
+      materialTapTargetSize: MaterialTapTargetSize.padded,
       extensions: <ThemeExtension<dynamic>>[tokens],
       cardTheme: CardThemeData(
         elevation: 0,
@@ -310,7 +324,7 @@ abstract final class AppTheme {
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(tokens.cardRadius),
           side: BorderSide(
-            color: colorScheme.outlineVariant,
+            color: colorScheme.outline,
             width: tokens.panelBorderWidth,
           ),
         ),
@@ -318,6 +332,8 @@ abstract final class AppTheme {
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
           minimumSize: minButtonSize,
+          visualDensity: VisualDensity.standard,
+          tapTargetSize: MaterialTapTargetSize.padded,
           shape: buttonShape,
           padding: EdgeInsets.symmetric(
             horizontal: tokens.spacingMd,
@@ -328,6 +344,8 @@ abstract final class AppTheme {
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
           minimumSize: minButtonSize,
+          visualDensity: VisualDensity.standard,
+          tapTargetSize: MaterialTapTargetSize.padded,
           shape: buttonShape,
           side: BorderSide(
             color: colorScheme.outline,
@@ -342,6 +360,8 @@ abstract final class AppTheme {
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
           minimumSize: minButtonSize,
+          visualDensity: VisualDensity.standard,
+          tapTargetSize: MaterialTapTargetSize.padded,
           shape: buttonShape,
           padding: EdgeInsets.symmetric(
             horizontal: tokens.spacingMd,

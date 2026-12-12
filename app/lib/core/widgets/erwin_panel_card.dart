@@ -44,10 +44,7 @@ class ErwinPanelCard extends StatelessWidget {
       color: colors.surfaceContainerLow,
       shape: RoundedRectangleBorder(
         borderRadius: radius,
-        side: BorderSide(
-          color: colors.outlineVariant,
-          width: tokens.panelBorderWidth,
-        ),
+        side: BorderSide(color: colors.outline, width: tokens.panelBorderWidth),
       ),
       clipBehavior: Clip.antiAlias,
       child: content,

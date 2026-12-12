@@ -53,48 +53,91 @@ class ErwinStateView extends StatelessWidget {
       _ErwinStateKind.loading => SizedBox(
         width: tokens.spacingLg,
         height: tokens.spacingLg,
-        child: CircularProgressIndicator(value: progress, strokeWidth: 3),
+        child: CircularProgressIndicator(
+          value: progress,
+          strokeWidth: 3,
+          semanticsLabel: title,
+        ),
       ),
-      _ErwinStateKind.empty => Icon(
-        icon ?? Icons.inbox_outlined,
-        size: tokens.spacingLg + tokens.spacingSm,
-        color: colors.onSurfaceVariant,
+      _ErwinStateKind.empty => ExcludeSemantics(
+        child: Icon(
+          icon ?? Icons.inbox_outlined,
+          size: tokens.spacingLg + tokens.spacingSm,
+          color: colors.onSurfaceVariant,
+        ),
       ),
-      _ErwinStateKind.error => Icon(
-        icon ?? Icons.error_outline,
-        size: tokens.spacingLg + tokens.spacingSm,
-        color: colors.error,
+      _ErwinStateKind.error => ExcludeSemantics(
+        child: Icon(
+          icon ?? Icons.error_outline,
+          size: tokens.spacingLg + tokens.spacingSm,
+          color: colors.error,
+        ),
       ),
     };
 
-    return Center(
-      child: Padding(
-        padding: EdgeInsets.all(tokens.spacingLg),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            indicator,
-            SizedBox(height: tokens.spacingMd),
-            Text(title, style: text.titleMedium, textAlign: TextAlign.center),
-            if (message != null) ...<Widget>[
-              SizedBox(height: tokens.spacingXs),
-              Text(
-                message!,
-                style: text.bodyMedium?.copyWith(
-                  color: colors.onSurfaceVariant,
-                ),
-                textAlign: TextAlign.center,
+    final bool showErrorAction =
+        _kind == _ErwinStateKind.error && actionLabel != null;
+    final bool showEmptyAction =
+        _kind == _ErwinStateKind.empty &&
+        actionLabel != null &&
+        onAction != null;
+
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: LayoutBuilder(
+        builder: (BuildContext context, BoxConstraints constraints) {
+          return SingleChildScrollView(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                minWidth: constraints.maxWidth,
+                minHeight: constraints.hasBoundedHeight
+                    ? constraints.maxHeight
+                    : 0,
               ),
-            ],
-            if (actionLabel != null && onAction != null) ...<Widget>[
-              SizedBox(height: tokens.spacingMd),
-              if (_kind == _ErwinStateKind.error)
-                FilledButton(onPressed: onAction, child: Text(actionLabel!))
-              else
-                OutlinedButton(onPressed: onAction, child: Text(actionLabel!)),
-            ],
-          ],
-        ),
+              child: Center(
+                child: Padding(
+                  padding: EdgeInsets.all(tokens.spacingLg),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      indicator,
+                      SizedBox(height: tokens.spacingMd),
+                      Text(
+                        title,
+                        style: text.titleMedium,
+                        textAlign: TextAlign.center,
+                      ),
+                      if (message != null) ...<Widget>[
+                        SizedBox(height: tokens.spacingXs),
+                        Text(
+                          message!,
+                          style: text.bodyMedium?.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                      ],
+                      if (showErrorAction) ...<Widget>[
+                        SizedBox(height: tokens.spacingMd),
+                        FilledButton(
+                          onPressed: onAction,
+                          child: Text(actionLabel!),
+                        ),
+                      ] else if (showEmptyAction) ...<Widget>[
+                        SizedBox(height: tokens.spacingMd),
+                        OutlinedButton(
+                          onPressed: onAction,
+                          child: Text(actionLabel!),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
       ),
     );
   }

@@ -225,6 +225,196 @@ void main() {
         expect(yellowMaterial.color, expectedTokens.pastelYellow);
       }
     });
+
+    testWidgets('desktop platforms preserve >= 48x48dp rendered button sizes', (
+      WidgetTester tester,
+    ) async {
+      for (final TargetPlatform platform in <TargetPlatform>[
+        TargetPlatform.linux,
+        TargetPlatform.windows,
+      ]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.light().copyWith(platform: platform),
+            home: Scaffold(
+              body: Wrap(
+                spacing: 8,
+                children: <Widget>[
+                  FilledButton(onPressed: () {}, child: const Text('OK')),
+                  OutlinedButton(onPressed: () {}, child: const Text('OK')),
+                  TextButton(onPressed: () {}, child: const Text('OK')),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        for (final Finder finder in <Finder>[
+          find.byType(FilledButton),
+          find.byType(OutlinedButton),
+          find.byType(TextButton),
+        ]) {
+          final Size size = tester.getSize(finder);
+          expect(
+            size.width,
+            greaterThanOrEqualTo(48.0),
+            reason: '$platform $finder width was ${size.width}',
+          );
+          expect(
+            size.height,
+            greaterThanOrEqualTo(48.0),
+            reason: '$platform $finder height was ${size.height}',
+          );
+        }
+      }
+    });
+
+    testWidgets(
+      'ErwinSectionHeader handles narrow 390dp viewport at 1.5x text scale with long action label',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        int actionTaps = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.light(),
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(390, 844),
+                textScaler: TextScaler.linear(1.5),
+              ),
+              child: Scaffold(
+                body: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: ErwinSectionHeader(
+                    title: 'Recent Portfolio Activity',
+                    actionLabel: 'View all portfolio holdings',
+                    onActionPressed: () => actionTaps++,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('Recent Portfolio Activity'), findsOneWidget);
+        final Finder actionButton = find.widgetWithText(
+          TextButton,
+          'View all portfolio holdings',
+        );
+        expect(actionButton, findsOneWidget);
+        final Size buttonSize = tester.getSize(actionButton);
+        expect(buttonSize.width, greaterThanOrEqualTo(48.0));
+        expect(buttonSize.height, greaterThanOrEqualTo(48.0));
+
+        await tester.tap(actionButton);
+        await tester.pumpAndSettle();
+        expect(actionTaps, 1);
+      },
+    );
+
+    testWidgets(
+      'ErwinStateView scrolls cleanly in short 160dp parent and Retry remains tappable',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        int retryTaps = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.light(),
+            home: Scaffold(
+              body: SizedBox(
+                width: 390,
+                height: 160,
+                child: ErwinStateView.error(
+                  title: 'Unable to sync quotes',
+                  message:
+                      'Check your network connection and try refreshing again.',
+                  onAction: () => retryTaps++,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        final Finder retryButton = find.widgetWithText(FilledButton, 'Retry');
+        await tester.ensureVisible(retryButton);
+        await tester.pumpAndSettle();
+        await tester.tap(retryButton);
+        await tester.pumpAndSettle();
+        expect(retryTaps, 1);
+      },
+    );
+
+    testWidgets(
+      'ErwinStateView exposes liveRegion semantics and loading semanticsLabel',
+      (WidgetTester tester) async {
+        final SemanticsHandle handle = tester.ensureSemantics();
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: AppTheme.light(),
+              home: const Scaffold(
+                body: ErwinStateView.loading(
+                  title: 'Refreshing portfolio',
+                  progress: 0.4,
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          final CircularProgressIndicator indicator = tester.widget(
+            find.byType(CircularProgressIndicator),
+          );
+          expect(indicator.semanticsLabel, 'Refreshing portfolio');
+
+          final Finder liveSemantics = find.byWidgetPredicate(
+            (Widget widget) =>
+                widget is Semantics && widget.properties.liveRegion == true,
+          );
+          expect(liveSemantics, findsOneWidget);
+        } finally {
+          handle.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'ErwinStateView.error renders visible disabled Retry button when onAction is null',
+      (WidgetTester tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.light(),
+            home: const Scaffold(
+              body: ErwinStateView.error(
+                title: 'Sync unavailable',
+                message: 'Service is undergoing maintenance.',
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final Finder retryFinder = find.widgetWithText(FilledButton, 'Retry');
+        expect(retryFinder, findsOneWidget);
+        final FilledButton retryButton = tester.widget<FilledButton>(
+          retryFinder,
+        );
+        expect(retryButton.onPressed, isNull);
+      },
+    );
   });
 
   group('Design token discipline guard', () {
