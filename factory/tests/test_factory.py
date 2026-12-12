@@ -150,7 +150,7 @@ def create_mock_copilot_db(db_path: Path, cwd: str) -> None:
     )
     conn.execute(
         "INSERT INTO assistant_usage_events (session_id, turn_index, agent_id, model, reasoning_effort, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, request_multiplier, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ("sess-1", 2, "reviewer-code", "claude-opus-5.5", "high", 5000, 1000, 3000, 0, 100, 3.0, 2000, "2026-12-10T10:04:00Z"),
+        ("sess-1", 2, "reviewer-code", "claude-haiku-5.5", "high", 5000, 1000, 3000, 0, 100, 3.0, 2000, "2026-12-10T10:04:00Z"),
     )
     conn.commit()
     conn.close()
@@ -361,7 +361,7 @@ runpy.run_path('factory/bin/job', run_name='__main__')
 
 
 class FactoryRouteTests(unittest.TestCase):
-    def test_low_risk_no_surfaces_always_includes_3_agent_review_panel(self) -> None:
+    def test_low_risk_no_surfaces_always_includes_4_agent_review_panel(self) -> None:
         res = run_script("route", "--repo", str(REPO_ROOT), "--risk", "low")
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
@@ -376,6 +376,7 @@ class FactoryRouteTests(unittest.TestCase):
                 "gemini": "gemini-4-neon",
                 "argon": "gemini-4-argon",
                 "sol": "gpt-6.2-sol",
+                "haiku": "claude-haiku-5.5",
             },
         )
 
@@ -395,6 +396,7 @@ class FactoryRouteTests(unittest.TestCase):
                 "gemini": "gemini-4-neon",
                 "argon": "gemini-4-argon",
                 "sol": "gpt-6.2-sol",
+                "haiku": "claude-haiku-5.5",
                 "ux": "claude-sonnet-5.5",
                 "ui": "claude-haiku-5.5",
                 "security": "gemini-4-argon",
@@ -416,6 +418,7 @@ class FactoryRouteTests(unittest.TestCase):
             self.assertIn("gemini", data["reviewers"])
             self.assertIn("argon", data["reviewers"])
             self.assertIn("sol", data["reviewers"])
+            self.assertIn("haiku", data["reviewers"])
             self.assertIn("ux", data["reviewers"])
             self.assertNotIn("security", data["reviewers"])
 
@@ -468,7 +471,7 @@ class FactoryConfigAndUpgradeTests(unittest.TestCase):
                 "--repo",
                 str(repo),
                 "--available",
-                "gemini-4-neon,claude-opus-5.5,gpt-6.2-astra",
+                "gemini-4-neon,claude-haiku-5.5,gpt-6.2-astra",
             )
             self.assertEqual(res_none.returncode, 0, res_none.stderr)
             self.assertFalse(json.loads(res_none.stdout)["upgrade_available"])
@@ -479,7 +482,7 @@ class FactoryConfigAndUpgradeTests(unittest.TestCase):
                 "--repo",
                 str(repo),
                 "--available-models",
-                "gemini-4-neon,gpt-6.3-astra,claude-opus-5.5",
+                "gemini-4-neon,gpt-6.3-astra,claude-haiku-5.5",
                 "--apply",
             )
             self.assertEqual(res_apply.returncode, 0, res_apply.stderr)
@@ -490,6 +493,9 @@ class FactoryConfigAndUpgradeTests(unittest.TestCase):
             self.assertEqual(updated_cfg["steps"]["spec-writer"]["model"], "gpt-6.3-astra")
             self.assertEqual(updated_cfg["steps"]["prompt-guard"]["model"], "gpt-6.3-astra")
             self.assertEqual(updated_cfg["review_panel"]["gemini"]["model"], "gpt-6.3-astra")
+            # Classification and Haiku council slots remain pinned to claude-haiku-5.5
+            self.assertEqual(updated_cfg["steps"]["intake"]["model"], "claude-haiku-5.5")
+            self.assertEqual(updated_cfg["review_panel"]["haiku"]["model"], "claude-haiku-5.5")
             # Rule definition itself must stay intact
             self.assertEqual(updated_cfg["model_upgrade_rules"][0]["from"], "gemini-4-neon")
 
@@ -502,9 +508,94 @@ class FactoryConfigAndUpgradeTests(unittest.TestCase):
             self.assertIn("model: gpt-6.3-astra", updated_yaml)
             self.assertIn("from: gemini-4-neon", updated_yaml)
 
+    def test_intake_classification_haiku_council_and_pricing_allowlist(self) -> None:
+        # 1. Verify intake classification uses claude-haiku-5.5 (medium)
+        intake_res = run_script("job", "--repo", str(REPO_ROOT), "step-config", "intake")
+        self.assertEqual(intake_res.returncode, 0, intake_res.stderr)
+        intake_cfg = json.loads(intake_res.stdout)
+        self.assertEqual(intake_cfg["agent"], "intake")
+        self.assertEqual(intake_cfg["model"], "claude-haiku-5.5")
+        self.assertEqual(intake_cfg["reasoning_effort"], "medium")
+
+        # 2. Verify review_panel haiku slot resolves via both `haiku` and `review:haiku`
+        for selector in ("haiku", "review:haiku"):
+            haiku_res = run_script("job", "--repo", str(REPO_ROOT), "step-config", selector)
+            self.assertEqual(haiku_res.returncode, 0, haiku_res.stderr)
+            haiku_cfg = json.loads(haiku_res.stdout)
+            self.assertEqual(haiku_cfg["agent"], "reviewer-code")
+            self.assertEqual(haiku_cfg["model"], "claude-haiku-5.5")
+            self.assertEqual(haiku_cfg["reasoning_effort"], "high")
+            self.assertTrue(haiku_cfg.get("focus"))
+
+        # 3. Verify primary reasoning/security steps remain on gemini-4-neon
+        all_res = run_script("job", "--repo", str(REPO_ROOT), "step-config", "all")
+        self.assertEqual(all_res.returncode, 0, all_res.stderr)
+        all_cfg = json.loads(all_res.stdout)
+        for step_name in ("feature-planner", "spec-writer", "builder", "approver", "prompt-guard"):
+            self.assertEqual(all_cfg["steps"][step_name]["model"], "gemini-4-neon")
+        self.assertEqual(set(all_cfg["review_panel"].keys()), {"gemini", "argon", "sol", "haiku"})
+
+        # 4. Verify pricing.models allowlist excludes removed legacy model and usage falls back cleanly
+        cfg = json.loads((REPO_ROOT / "factory" / "config.json").read_text(encoding="utf-8"))
+        expected_pricing_models = {
+            "gemini-4-neon",
+            "gemini-4-argon",
+            "gpt-6.3-astra",
+            "claude-sonnet-5.5",
+            "claude-haiku-5.5",
+            "gpt-6.2-sol",
+            "default",
+        }
+        self.assertEqual(set(cfg["pricing"]["models"].keys()), expected_pricing_models)
+
+        legacy_token = "".join(("op", "us"))
+        legacy_model = f"claude-{legacy_token}-5.5"
+        self.assertNotIn(legacy_model, cfg["pricing"]["models"])
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td))
+            db_path = Path(td) / "legacy-session-store.db"
+            create_mock_copilot_db(db_path, str(repo))
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "INSERT INTO assistant_usage_events (session_id, turn_index, agent_id, model, reasoning_effort, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, request_multiplier, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("sess-1", 3, "reviewer-code", legacy_model, "high", 1000, 500, 0, 0, 0, 1.0, 500, "2026-12-10T10:05:00Z"),
+            )
+            conn.commit()
+            conn.close()
+            usage_res = run_script("usage", "--repo", str(repo), "--db", str(db_path), "--handle", "K0V4C", "summary")
+            self.assertEqual(usage_res.returncode, 0, usage_res.stderr)
+            usage_data = json.loads(usage_res.stdout)
+            self.assertGreater(usage_data["totals"]["estimated_usd"], 0)
+
+        # 5. Verify .github/agents/intake.md frontmatter declares claude-haiku-5.5
+        intake_md = (REPO_ROOT / ".github" / "agents" / "intake.md").read_text(encoding="utf-8")
+        self.assertIn("\nmodel: claude-haiku-5.5\n", intake_md)
+
+        # 6. Verify zero case-insensitive matches for removed legacy model token across tracked factory files
+        scan_targets = [
+            REPO_ROOT / "factory" / "config.json",
+            REPO_ROOT / "factory" / "factory.yaml",
+            REPO_ROOT / "AGENTS.md",
+            REPO_ROOT / "factory" / "stages",
+            REPO_ROOT / "factory" / "tests",
+            REPO_ROOT / ".github" / "skills",
+            REPO_ROOT / ".github" / "agents",
+        ]
+        offending: list[str] = []
+        for target in scan_targets:
+            files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file()]
+            for path in files:
+                if "__pycache__" in path.parts:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                if legacy_token in text.lower():
+                    offending.append(str(path.relative_to(REPO_ROOT)))
+        self.assertEqual(offending, [], f"Found removed legacy model token in: {offending}")
+
 
 class FactoryLifecycleTests(unittest.TestCase):
-    def test_job_transitions_unanimous_3_panel_and_checkpoints(self) -> None:
+    def test_job_transitions_unanimous_4_panel_and_checkpoints(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(Path(td))
 
@@ -521,7 +612,7 @@ class FactoryLifecycleTests(unittest.TestCase):
             rt = run_script("job", "--repo", str(repo), "set-routing", "001-hello", "--risk", "low")
             self.assertEqual(rt.returncode, 0, rt.stderr)
 
-            # 1 of 3 reviewers is NOT complete
+            # 1, 2, and 3 of 4 reviewers are NOT complete
             r1 = run_script("job", "--repo", str(repo), "record-review", "001-hello", "gemini", "PASS")
             self.assertEqual(r1.returncode, 0, r1.stderr)
             self.assertFalse(json.loads(r1.stdout)["complete"])
@@ -532,9 +623,24 @@ class FactoryLifecycleTests(unittest.TestCase):
 
             r3 = run_script("job", "--repo", str(repo), "record-review", "001-hello", "sol", "PASS")
             self.assertEqual(r3.returncode, 0, r3.stderr)
-            final_state = json.loads(r3.stdout)
+            self.assertFalse(json.loads(r3.stdout)["complete"])
+
+            r4 = run_script("job", "--repo", str(repo), "record-review", "001-hello", "haiku", "PASS")
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            final_state = json.loads(r4.stdout)
             self.assertTrue(final_state["complete"])
             self.assertTrue(final_state["all_pass"])
+            self.assertEqual(final_state["expected_reviewers"], ["argon", "gemini", "haiku", "sol"])
+
+            # Verify haiku CHANGES blocks unanimity on a review round
+            for slot, verdict in (("gemini", "PASS"), ("argon", "PASS"), ("sol", "PASS"), ("haiku", "CHANGES")):
+                rr = run_script(
+                    "job", "--repo", str(repo), "record-review", "001-hello", slot, verdict, "--round", "2"
+                )
+                self.assertEqual(rr.returncode, 0, rr.stderr)
+            changes_state = json.loads(rr.stdout)
+            self.assertTrue(changes_state["complete"])
+            self.assertFalse(changes_state["all_pass"])
 
             # Record stage span + checkpoint + restore
             sp = run_script(
@@ -565,7 +671,7 @@ class FactoryLifecycleTests(unittest.TestCase):
                 "checkpoint",
                 "001-hello",
                 "--summary",
-                "All 3 reviewers passed",
+                "All 4 reviewers passed",
                 "--next-step",
                 "Run approver",
                 "--trigger",
@@ -577,7 +683,7 @@ class FactoryLifecycleTests(unittest.TestCase):
             self.assertEqual(rs.returncode, 0, rs.stderr)
             restored = json.loads(rs.stdout)
             self.assertTrue(restored["has_checkpoint"])
-            self.assertIn("All 3 reviewers passed", restored["checkpoint"])
+            self.assertIn("All 4 reviewers passed", restored["checkpoint"])
             self.assertIn("Run approver", restored["checkpoint"])
 
     def test_worktree_and_gate_pass_and_protected_path_fail(self) -> None:

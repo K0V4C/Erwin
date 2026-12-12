@@ -65,7 +65,7 @@
     },
     "intake": {
       "agent": "intake",
-      "model": "gemini-4-neon",
+      "model": "claude-haiku-5.5",
       "reasoning_effort": "medium"
     },
     "route": {
@@ -123,6 +123,12 @@
       "model": "gpt-6.2-sol",
       "reasoning_effort": "high",
       "focus": "logic bugs, regressions, UX/UI quality, and test coverage"
+    },
+    "haiku": {
+      "agent": "reviewer-code",
+      "model": "claude-haiku-5.5",
+      "reasoning_effort": "high",
+      "focus": "Claude council opinion: API clarity, spec edge cases, regressions, and lean YAGNI discipline"
     }
   },
   "routing": {
@@ -170,12 +176,6 @@
         "output_per_1m": 15.0,
         "cache_read_per_1m": 0.62,
         "cache_write_per_1m": 3.12
-      },
-      "claude-opus-5.5": {
-        "input_per_1m": 15.0,
-        "output_per_1m": 75.0,
-        "cache_read_per_1m": 1.5,
-        "cache_write_per_1m": 18.75
       },
       "claude-sonnet-5.5": {
         "input_per_1m": 3.0,
