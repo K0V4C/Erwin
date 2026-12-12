@@ -44,11 +44,18 @@ git pull / open GitHub issues (K0V4C/Erwin)
       event:"done" ends this pass; a nonzero exit is an error, not idle.
       Never spin, steal a claim, or invent a new job ID to bypass recovery.
       ./factory/bin/github fetch <N> --out factory/jobs/<job-id>/request.md
+      Supply trusted author metadata to `intake` separately from untrusted `request.md`:
+        - Issue-backed intake: pass the `author` field from the `./factory/bin/github fetch` JSON response.
+        - PR-only intake (no issue): fetch and pass the bound PR's creator via `gh pr view <pr> --json author -q .author.login`.
+        - Direct local request (`/factory <feature description>`, no GitHub issue or PR yet): pass `source: local`
+          explicitly so intake distinguishes it from a failed GitHub identity lookup (do not route a local request
+          to a nonexistent PR; the hard verified PR creator check is still enforced at `approve` once a PR is published).
+        - Fail closed whenever an existing GitHub submission's creator cannot be verified.
   └─> intake agent (steps.intake) ──> writes intake.md (VERDICT: ACCEPT | NEEDS-INFO | INVALID)
   └─> ./factory/bin/route --intake-file factory/jobs/<job-id>/intake.md  (deterministic script)
       ./factory/bin/job set-routing <job-id> --intake-file factory/jobs/<job-id>/intake.md
-        ├─ EXTERNAL CONTRIBUTOR (precedence BEFORE INVALID / NEEDS-INFO / ACCEPT whenever author
-        │  is not @K0V4C or @TeodorDjelic, or cannot be verified):
+        ├─ EXTERNAL CONTRIBUTOR (precedence BEFORE INVALID / NEEDS-INFO / ACCEPT whenever an existing
+        │  GitHub submission's verified author is not @K0V4C or @TeodorDjelic, or cannot be verified):
         │     - Persist RISK: high and the explicit external-contributor risk flag in intake.md / job routing
         │     - Notify @K0V4C and @TeodorDjelic:
         │         * Issue-backed job: ./factory/bin/github escalate <job-id> --reason "External contributor requires manual human review"
@@ -57,12 +64,15 @@ git pull / open GitHub issues (K0V4C/Erwin)
         │     - Park for human review (do NOT auto-close, request info, or advance to spec):
         │         ./factory/bin/job transition <job-id> route
         │         ./factory/bin/job transition <job-id> needs-human
-        ├─ INVALID    -> ./factory/bin/github close <N> --job <job-id> --comment-file ... (comment + close issue)
+        ├─ INVALID    -> (only when external-contributor guardrail did not trigger)
+        │                ./factory/bin/github close <N> --job <job-id> --comment-file ... (comment + close issue)
         │                ./factory/bin/job transition <job-id> rejected
-        ├─ NEEDS-INFO -> ./factory/bin/github comment <N> --job <job-id> --body-file ...
+        ├─ NEEDS-INFO -> (only when external-contributor guardrail did not trigger)
+        │                ./factory/bin/github comment <N> --job <job-id> --body-file ...
         │                ./factory/bin/github label <N> --job <job-id> --add factory:needs-info
         │                ./factory/bin/job transition <job-id> needs-info (wait for human)
-        └─ ACCEPT     -> ./factory/bin/job transition <job-id> spec
+        └─ ACCEPT     -> (only when external-contributor guardrail did not trigger)
+                         ./factory/bin/job transition <job-id> spec
                          ./factory/bin/worktree create <job-id>
   └─> spec-writer agent (steps.spec-writer: gemini-4-neon xhigh)
         ──> writes spec.md (+ logs tradeoffs via ./factory/bin/decisions add)

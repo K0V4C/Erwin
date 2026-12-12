@@ -38,7 +38,7 @@ blueprint:
 
     intake:
       worker: intake
-      inputs: Open untriaged GitHub issue from K0V4C/Erwin or local request.md.
+      inputs: Open untriaged GitHub issue from K0V4C/Erwin (or bound PR / local request.md) plus Foreman-supplied trusted author metadata separate from request.md (github fetch author, bound PR creator, or explicit source=local).
       outputs: factory/jobs/<job-id>/intake.md with VERDICT (ACCEPT | NEEDS-INFO | INVALID), RISK, and SURFACES.
       prompt:
         file: stages/intake.md
@@ -46,15 +46,17 @@ blueprint:
 
     route:
       worker: foreman
-      inputs: factory/jobs/<job-id>/intake.md
-      outputs: Deterministic dispatch plan from ./factory/bin/route (close_invalid_issue | request_info | run_pipeline).
+      inputs: factory/jobs/<job-id>/intake.md and Foreman-supplied trusted author verification status.
+      outputs: External-contributor escalation (checked before normal routing) or deterministic dispatch plan from ./factory/bin/route (close_invalid_issue | request_info | run_pipeline).
       prompt:
         file: stages/route.md
       to:
-        - stage: spec
-          when: Route returned next_action=run_pipeline (VERDICT=ACCEPT) and worktree was created.
         - stage: end
-          when: Route returned close_invalid_issue (issue closed with comment) or request_info (awaiting human reply).
+          when: External-contributor guardrail triggered before normal routing (risk flag persisted, @K0V4C and @TeodorDjelic notified on the issue or bound PR, transitioned intake -> route -> needs-human, and stopped).
+        - stage: spec
+          when: External-contributor guardrail did not trigger, route returned next_action=run_pipeline (VERDICT=ACCEPT), and worktree was created.
+        - stage: end
+          when: External-contributor guardrail did not trigger, and route returned close_invalid_issue (issue closed with comment) or request_info (awaiting human reply).
 
     spec:
       worker: spec-writer
@@ -130,13 +132,13 @@ blueprint:
 
     approve:
       worker: approver
-      inputs: job.json, intake.md, spec.md, build.md, latest checks.md, builds.json, risk.json, all review-*.md, and budget status.
+      inputs: job.json, Foreman-provided verified PR creator login from GitHub metadata (gh pr view <pr> --json author -q .author.login), intake.md, spec.md, build.md, latest checks.md, builds.json, risk.json, all review-*.md, and budget status.
       outputs: factory/jobs/<job-id>/decision.md (VERDICT: APPROVE | ESCALATE).
       prompt:
         file: stages/approve.md
       gates:
         human_escalation:
-          when: Approver returned ESCALATE (risk.json auto_merge_eligible=false, assumptions, native/dependency change, budget exceeded, or max rounds hit).
+          when: Approver returned ESCALATE (non-owner/external-contributor/unverifiable PR creator, risk.json auto_merge_eligible=false, assumptions, native/dependency change, budget exceeded, or max rounds hit).
           prompt: Ping @K0V4C and @TeodorDjelic on the GitHub issue/PR with decision.md and wait for human decision.
           outputs: "'approved' to merge, 'rework' with feedback, or 'close' to abort."
       to:
