@@ -117,46 +117,48 @@ Erwin keeps a **stable bank connection identity (`connection_id` in `open_bankin
 3. **SCA Attempt (`open_banking_sca_attempts`)** tracks each transient browser/bank authentication attempt (`attempt_id`, `connection_id`, nullable `consent_id`, `attempt_type`, `state`) **without overwriting the existing grant's `consent_status`**. Cancelling or timing out a renewal/reconnect attempt therefore preserves the prior grant status (subject to any concurrent deadline lapse, expiry, revocation, or Disconnect).
 4. **Sync Health (`open_banking_connections.sync_health`)** is orthogonal to consent validity: a transient sync failure (`sync_error`) or offline device (`stale_offline`) never invalidates an active consent, and **a sync retry can NEVER restore a `sca_required`, `reconfirmation_required`, `expired`, `bank_revoked`, or `user_revoked` consent back to `active`**.
 
-**Atomic Completion & Full-Deadline Recomputation Invariant:** On every callback, bank SCA completion, or UK in-app reconfirmation, the backend **must atomically**: (a) verify that the attempt is still current/pending and neither the connection nor the grant has been revoked or disconnected, (b) update **only** the deadline/condition actually satisfied by that action (e.g., UK in-app reconfirmation updates `reconfirmation_due_at` and **never** clears an unsatisfied `sca_due_at` bank-SCA hold), and (c) **recompute effective `consent_status` across ALL applicable deadlines** (`sca_due_at`, `reconfirmation_due_at`, `consent_expires_at`) before admitting any AIS read. Where a provider does not return a statutory reconfirmation deadline (e.g., UK SCA-RTS Art. 36(6) 90-day reconfirmation), Erwin **derives `reconfirmation_due_at` locally from the last qualifying consent or reconfirmation timestamp** rather than relying solely on provider-reported dates.
+**Atomic Completion, Epoch Fence & Full-Deadline Recomputation Invariant:** On every callback, bank SCA completion, or UK in-app reconfirmation, the backend **must atomically**: (a) verify that the attempt is still current/pending and neither the connection nor the grant has been revoked or disconnected, (b) **advance `sync_eligibility_epoch` before overwriting any deadline** (preventing an in-flight sync that started before an unrecorded deadline lapse from committing results after reconfirmation overwrites the elapsed deadline!), (c) update **only** the deadline/condition actually satisfied by that action (e.g., UK in-app reconfirmation updates `reconfirmation_due_at` and **never** clears an unsatisfied `sca_due_at` bank-SCA hold), and (d) **recompute effective `consent_status` across ALL applicable deadlines** (`sca_due_at`, `reconfirmation_due_at`, `consent_expires_at`) before admitting any AIS read. Where a provider does not return a statutory reconfirmation deadline (e.g., UK SCA-RTS Art. 36(6) 90-day reconfirmation), Erwin **derives `reconfirmation_due_at` locally from the last qualifying consent or reconfirmation timestamp** rather than relying solely on provider-reported dates.
 
 #### A. Consent Grant Validity State Machine (Authoritative Backend State)
 
 ```text
-  +----------+  initial SCA attempt succeeds   +--------+
-  | unlinked |-------------------------------->| active |<----------------------------------+
-  +----------+                                 +--------+                                   |
-                                                |  |  |  \                                  |
-                         <= 14d before earliest |  |  |   \                                 |
-                         deadline (sca_due_at,  |  |  |    +--> UK 90-day TPP reconfirm     |
-                         reconfirmation_due_at, v  |  |         updates reconfirmation_due_ |
-                         or consent_expires_at)    |  |         at; recompute all deadlines |
-                                         +---------------+      (active only if all clear)->+
-                                         | expiring_soon |                                  |
-                                         +---------------+                                  |
-                                           |    |    |                                      |
-   From active OR expiring_soon:           |    |    |                                      |
-   - sca_due_at elapses / bank demands SCA v    |    |                                      |
-                                 +--------------+    |                                      |
-                                 | sca_required |----+-- bound bank SCA updates sca_due_at; |
-                                 +--------------+    |   recompute all deadlines ---------->+
-                                                     |                                      |
-   - reconfirmation_due_at elapses (UK Art. 36(6))   v                                      |
-                                         +-----------------------+                          |
-                                         | reconfirmation_       |-- UK reconfirm (updates  |
-                                         | required              |   reconfirmation_due_at) |
-                                         +-----------------------+   OR bank SCA; recompute |
-                                                     |               all deadlines -------->+
-   From active, expiring_soon, sca_required, or      |                                      |
-   reconfirmation_required:                          |                                      |
-   - consent_expires_at elapses -------------------->+---> [ expired ]                      |
-                                                     |       |- same-grant renewal -------->+
-                                                     |       +- new upstream grant -> RETAIN old
-                                                     |          expired consent_id; allocate NEW
-                                                     |          consent_id on same connection_id
-   - confirmed bank revocation --------------------->+---> [ bank_revoked ] (TERMINAL for
-                                                           this consent_id; reconnect MUST
-                                                           allocate a NEW consent_id on same
-                                                           connection_id)
+  +----------+  initial SCA attempt succeeds   +------------------------------------+
+  | unlinked |-------------------------------->| Effective-State Recompute (all     |
+  +----------+                                 | deadlines: active / expiring_soon /|
+                                               | sca_required / reconfirm_required) |
+                                               +------------------------------------+
+                                                 ^   ^   ^   ^         |
+        +----------------------------------------+   |   |   |         | (all deadlines clear
+        |                                            |   |   |         v  & > 14d remaining)
+        |                                            |   |   |     +--------+
+        |                                            |   |   |     | active |
+        |                                            |   |   |     +--------+
+        |                                            |   |   |       |  |  |
+        |                       <= 14d before earliest   |   |       |  |  |
+        |                       deadline (sca_due_at,    |   |       v  |  |
+        |                       reconfirmation_due_at,   |   | +---------------+
+        |                       or consent_expires_at)   |   | | expiring_soon |
+        |                                                |   | +---------------+
+        +-- UK 90-day TPP reconfirm or bound bank SCA ---+   |   |    |    |
+            (clears ONLY satisfied deadline; advances        |   |    |    |
+            sync_eligibility_epoch; recomputes ALL)          |   |    |    |
+                                                             |   |    |    |
+   From active OR expiring_soon (without user action):       |   |    |    |
+   - sca_due_at elapses / bank demands SCA ------------------+---+    |    |
+     ---> [ sca_required ] --(bound bank SCA; recompute ALL)-+        |    |
+   - reconfirmation_due_at elapses (UK Art. 36(6)) -------------------+    |
+     ---> [ reconfirmation_required ] --(UK reconfirm / SCA; recompute)----+
+                                                                           |
+   From active, expiring_soon, sca_required, or reconfirmation_required:   |
+   - consent_expires_at elapses -------------------------------------------+
+     ---> [ expired ]
+            |- same-grant renewal (same provider_consent_ref; recompute ALL
+            |  deadlines -> active / expiring_soon / sca_required / reconfirm_required)
+            +- new upstream grant -> RETAIN old expired consent_id; allocate NEW
+               consent_id on same connection_id
+   - confirmed bank revocation ---> [ bank_revoked ] (TERMINAL for this consent_id;
+                                    reconnect MUST allocate a NEW consent_id on same
+                                    connection_id)
 
    Disconnect (from ANY non-terminal state: active, expiring_soon, sca_required,
    reconfirmation_required, expired, or bank_revoked):
@@ -171,7 +173,7 @@ Erwin keeps a **stable bank connection identity (`connection_id` in `open_bankin
 | User starts initial bank link (`initial_link`) | `(new)` -> `pending` | No active grant yet (`unlinked`). Backend creates `connection_id` (if new), increments `connection_generation`, creates `attempt_id` bound to `(connection_id, connection_generation)` (invalidating any prior competing pending attempts on `connection_id`), and generates cryptographic `state` + PKCE `code_verifier` or pre-created provider reference (§6.3). |
 | User starts same-grant renewal (`sca_renewal`) on existing non-revoked grant | `(new)` -> `pending` | Bound to `(connection_id, connection_generation, target_consent_id)` **only** while `target_consent_id == connection.active_consent_id` and `target_consent_id` is in `active`, `expiring_soon`, `sca_required`, `reconfirmation_required`, or `expired` (never `bank_revoked` or `user_revoked`). Starting a new attempt advances `connection_generation` and invalidates competing pending attempts on `connection_id`. **Preserves existing `consent_status`**; does **not** collapse the grant to `unlinked`. |
 | User starts explicit fresh-grant reconnect (`reconnect_new_grant`) after `bank_revoked` or `expired` | `(new)` -> `pending` | Bound strictly to `(connection_id, connection_generation)` with **`target_consent_id = NULL`** (no binding to the revoked/expired grant as its target), advancing `connection_generation` and invalidating competing pending attempts on `connection_id`. Preserves the old `bank_revoked`/`expired` grant record and its history untouched. |
-| Backend callback validates `(state, attempt_id, connection_id)` + provider confirms | `pending` -> `succeeded` | **Atomically verifies** inside a single transaction that: (1) the attempt is still `pending` and matches `connection.connection_generation` (so a stale or superseded attempt can never displace a newer grant), (2) `connection_id` is live (neither disconnected/`user_revoked` nor deleted), and (3) for `sca_renewal`, `target_consent_id == connection.active_consent_id` and is neither `bank_revoked` nor `user_revoked`. On any rejection, send **only** a newly minted orphan upstream grant to revoke-only cleanup (never revoking an already-linked existing grant). If `sca_renewal` **extended the same `provider_consent_ref`**, update only the satisfied deadline(s) on `target_consent_id` and recompute effective `consent_status` across all deadlines. If `reconnect_new_grant` (or a renewal where the provider **issued a new upstream grant reference**), verify `provider_consent_ref` is distinct from **all** existing grants in the applicable provider namespace (not merely expired/revoked ones), **retain every prior `consent_id` and its history untouched**, insert a **new `consent_id`** on `connection_id`, atomically switch `active_consent_id` and advance `connection_generation` (invalidating any competing attempts), disable any previously live grant on `connection_id` for AIS (purging its read tokens and queueing upstream revocation if it may still be live), and compute effective `consent_status` across all deadlines. |
+| Backend callback validates `(state, attempt_id, connection_id)` + provider confirms | `pending` -> `succeeded` | **Atomically verifies** inside a single transaction that: (1) the attempt is still `pending` and matches `connection.connection_generation` (so a stale or superseded attempt can never displace a newer grant), (2) `connection_id` is live (neither disconnected/`user_revoked` nor deleted), and (3) for `sca_renewal`, `target_consent_id == connection.active_consent_id` and is neither `bank_revoked` nor `user_revoked`. On any rejection, send **only** a newly minted orphan upstream grant to revoke-only cleanup (never revoking an already-linked existing grant). **On every accepted completion, atomically advance `sync_eligibility_epoch` before modifying any deadline.** If `sca_renewal` **extended the same `provider_consent_ref`**, update only the satisfied deadline(s) on `target_consent_id` and recompute effective `consent_status` across all deadlines. If **`initial_link`**, **`reconnect_new_grant`**, or a renewal where the provider **issued a new upstream grant reference**, verify `provider_consent_ref` is distinct from **all** existing grants in the applicable provider namespace (not merely expired/revoked ones), **retain any prior `consent_id` and its history untouched**, insert a **new `consent_id`** on `connection_id`, atomically set/switch `active_consent_id` and advance `connection_generation` (invalidating any competing attempts), disable any previously live grant on `connection_id` for AIS (purging its read tokens and queueing upstream revocation if it may still be live), and compute effective `consent_status` across all deadlines (`active`, `expiring_soon`, `sca_required`, or `reconfirmation_required`). |
 | User cancels, `state` TTL expires, or pre-grant bank/provider error | `pending` -> `cancelled` / `expired` | **Initial link:** remains `unlinked`. **Existing grant:** prior `consent_status` is preserved (subject to any deadline lapse, expiry, or confirmed bank revocation that occurred while pending). |
 | Expiry / `bank_revoked` occurs while attempt is `pending` | Grant updates normally; same-grant renewal attempt -> `invalidated` (if `bank_revoked` requires fresh grant) | Confirmed `bank_revoked` is never overwritten by a stale renewal attempt; reconnecting after confirmed revocation **always allocates a new `consent_id`** on `connection_id`. |
 | User clicks **Disconnect** or deletes Erwin account while attempt is `pending` | **All pending attempts immediately -> `invalidated`** (with minimal encrypted references handed off to the isolated revoke workflow before account erasure) | Late or racing callbacks for invalidated attempts are **strictly rejected** and can **never** reactivate a disconnected link; if an upstream grant was minted concurrently, the isolated revoke workflow triggers immediate upstream revocation (§6.5). |
@@ -180,7 +182,7 @@ Erwin keeps a **stable bank connection identity (`connection_id` in `open_bankin
 
 | From State | Allowed Next States | Trigger / Guard |
 | :--- | :--- | :--- |
-| `unlinked` | `active` | Initial `pending` SCA attempt succeeds via backend-only callback bound to `(attempt_id, connection_id)` and single-use `state`, and recomputation across all applicable deadlines confirms access is clear. *(Cancellation/timeout of an initial attempt leaves the connection `unlinked`.)* |
+| `unlinked` | `active`, `expiring_soon`, `sca_required`, `reconfirmation_required` | Initial `pending` SCA attempt (`initial_link`) succeeds via backend-only callback bound to `(attempt_id, connection_id, connection_generation)` and single-use `state`, verifies `provider_consent_ref` uniqueness across the provider namespace, inserts a new `consent_id` and sets `active_consent_id`, advances `sync_eligibility_epoch`, and recomputes effective status across all applicable deadlines (`active` when all deadlines are clear and > 14 days away). *(Cancellation/timeout of an initial attempt leaves the connection `unlinked`.)* |
 | `active` | `expiring_soon` | Current time enters the <= 14-day warning window before the earliest applicable deadline (`sca_due_at`, `reconfirmation_due_at`, or `consent_expires_at`). |
 | `active` | `sca_required` | EU RTS Art. 10a `sca_due_at` elapses or bank/ASPSP requires fresh SCA (e.g., >90-day history request or fraud trigger) while the underlying consent grant has not expired. Syncs pause. |
 | `active` | `reconfirmation_required` | UK SCA-RTS Art. 36(6) 90-day `reconfirmation_due_at` (provider-reported or locally derived from last qualifying consent/reconfirmation) elapses without user reconfirmation while the underlying grant remains valid. Access **must pause**. |
@@ -224,7 +226,7 @@ Erwin keeps a **stable bank connection identity (`connection_id` in `open_bankin
   Offline / no network at any time ---> [stale_offline] (renders cached local ledger + last_synced_at)
 ```
 
-- **Hard invariant (one authoritative, effectively eligible grant at a time):** Both at sync dispatch **and** atomically when committing sync results, the backend MUST verify: (1) the connection is live (neither disconnected/`user_revoked` nor deleted), (2) `consent_id == connection.active_consent_id`, (3) **effective eligibility recomputed directly against current backend time, all applicable deadlines (`sca_due_at`, `reconfirmation_due_at`, `consent_expires_at`), and outstanding holds** (never trusting only a potentially stale stored `consent_status` enum when a deadline has already elapsed!), and (4) the sync job's monotonic `sync_eligibility_epoch` (incremented on every pause, hold, replacement, revocation, or Disconnect) still matches the connection's current epoch — atomically serializing result commits against grant replacement, revocation, and Disconnect so results from a sync invalidated by a pause are **always rejected even if the same grant becomes eligible again before the response arrives**.
+- **Hard invariant (one authoritative, effectively eligible grant at a time):** Both at sync dispatch **and** atomically when committing sync results, the backend MUST verify: (1) the connection is live (neither disconnected/`user_revoked` nor deleted), (2) `consent_id == connection.active_consent_id`, (3) **effective eligibility recomputed directly against current backend time, all applicable deadlines (`sca_due_at`, `reconfirmation_due_at`, `consent_expires_at`), and outstanding holds** (never trusting only a potentially stale stored `consent_status` enum when a deadline has already elapsed!), and (4) the sync job's monotonic `sync_eligibility_epoch` — incremented on **every** pause, hold, replacement, revocation, Disconnect, **and every successful consent update/reconfirmation/SCA completion (atomically before overwriting any deadline)** — still matches the connection's current epoch, serializing result commits against grant updates, replacement, revocation, and Disconnect so results from a sync invalidated by an explicit or unrecorded deadline lapse are **always rejected even if the same grant is reconfirmed/renewed before the response arrives**.
 
 ### 5.2 90-Day Planning Baseline & Resilient Offline-First UX States
 
@@ -242,7 +244,7 @@ Even where EU banks honor the mandatory 180-day Article 10a SCA interval, Erwin 
 | **Action Due Soon (`expiring_soon`)** | Consent `expiring_soon` | Within 14 days (and again at 3 days) of the earliest applicable deadline (`sca_due_at`, `reconfirmation_due_at`, or `consent_expires_at`). | Dismissible banner accurately stating whether **bank SCA verification**, **UK 90-day consent reconfirmation**, or **consent renewal** is due, showing the exact due date and a single CTA (in-app reconfirmation for eligible UK Art. 10A banks; OS-browser SCA otherwise). | Historical imported transactions remain intact locally. |
 | **Paused — Verification / Reconfirmation Required (`sca_required`, `reconfirmation_required`)** | Consent `sca_required` or `reconfirmation_required` | `sca_due_at` elapsed / bank requested SCA, or UK 90-day `reconfirmation_due_at` elapsed while the underlying grant is not expired. | Accurate paused-state badge (`"Sync paused — bank verification required"` for `sca_required`, or `"Sync paused — reconfirm read-only access"` for `reconfirmation_required`, never falsely claiming the consent was revoked); one-tap **Verify with Bank** (starts bound SCA attempt) or **Reconfirm Access** (in-app UK Art. 10A reconfirmation without fresh bank SCA where supported) plus **Disconnect**. | Local data is never deleted automatically; sync resumes only after the required action succeeds. |
 | **Expired / Bank-Revoked (`expired`, `bank_revoked`)** | Consent `expired` or `bank_revoked` | Actual underlying grant `consent_expires_at` elapsed or confirmed bank-side revocation. | Clear status badge distinguishing `"Sync paused — bank consent expired"` from `"Sync paused — access revoked at your bank"`, preserving all previously imported transactions; one-tap **Reconnect** (renews the same grant only if provider preserves the grant ref, or retains the old expired/revoked `consent_id` and allocates a new `consent_id` on the same stable `connection_id` when the provider issues a new grant) or **Disconnect** (`user_revoked`). | Local data is never deleted automatically on expiry or bank-side revocation. |
-| **Rate-Limited (Art. 36(5)(b) vs. Endpoint `429`)** | Consent `active`/`expiring_soon` + Sync `ok`/`idle` | EU RTS Art. 36(5)(b) 4x/day unattended cap reached **or** provider/ASPSP API endpoint returns `HTTP 429`. | Display `"Up to date as of <last_synced_at> — next automatic check at <time>"` rather than a red error; backend suppresses redundant retries via backoff. | Zero impact on local features. |
+| **Rate-Limited (Art. 36(5)(b) vs. Endpoint `429`)** | Consent `active`/`expiring_soon` + Sync `ok`/`idle` | EU RTS Art. 36(5)(b) 4x/day unattended cap reached **or** provider/ASPSP API endpoint returns `HTTP 429`. | Display `"Last synced: <last_synced_at> — next automatic check at <time>"` (or `"Not synced yet — next automatic check at <time>"` for a first-time link with no `last_synced_at`) rather than a red error; backend suppresses redundant retries via backoff. | Zero impact on local features. |
 | **Bank Outage / Sync Error (`sync_error`)** | Consent `active`/`expiring_soon` + Sync `sync_error` | ASPSP maintenance window or aggregator transient `5xx` / timeout. | Calm degraded-state notice attributing the delay to the bank's Open Banking API, showing `last_synced_at` and a rate-limited **Retry** option (never mutating a paused or invalid consent back to `active`). | Zero impact on local features. |
 
 ### 5.3 Cross-Platform OS-Browser SCA Handoff & Backend-Only Callback (WebViews Forbidden)
