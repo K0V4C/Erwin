@@ -1,9 +1,15 @@
+import 'dart:io';
+
 import 'package:erwin/core/theme/app_theme.dart';
 import 'package:erwin/features/catalog/component_catalog_screen.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
+  // Select by rendering host, not the widget test's simulated target platform.
+  final String suffix = !kIsWeb && Platform.isWindows ? '_windows' : '';
+
   Future<void> pumpCatalog(WidgetTester tester, ThemeData theme) async {
     tester.view.physicalSize = const Size(420, 720);
     tester.view.devicePixelRatio = 1.0;
@@ -27,7 +33,7 @@ void main() {
     expect(find.text('Erwin Component Catalog'), findsOneWidget);
     await expectLater(
       find.byType(ComponentCatalogScreen),
-      matchesGoldenFile('goldens/component_catalog_light.png'),
+      matchesGoldenFile('goldens/component_catalog_light$suffix.png'),
     );
   });
 
@@ -38,7 +44,7 @@ void main() {
     expect(find.text('Erwin Component Catalog'), findsOneWidget);
     await expectLater(
       find.byType(ComponentCatalogScreen),
-      matchesGoldenFile('goldens/component_catalog_dark.png'),
+      matchesGoldenFile('goldens/component_catalog_dark$suffix.png'),
     );
   });
 }
