@@ -1,80 +1,106 @@
 # English & Balkan Localization, Formatting, and Unicode Search Specification
 
 **Issue:** `#13`  
-**Status:** Approved Research Specification (feeds `#20` Phase A and `#39` Phase B)  
-**Verified Against:** Flutter `3.50.3` (`flutter_localizations`), Dart `3.14.3`, `intl 0.20.3` (CLDR `48.0`)
+**Status:** Proposed Research Specification (pending approval; feeds `#20` Phase A and `#39` Phase B)  
+**Verified Against:** Flutter `3.50.3` (`flutter_localizations`, `material_ui ^1.1.0`), Dart `3.14.3`, `intl 0.20.3` (CLDR `48.0`)
 
 ---
 
-## 1. Target Locale & Script Inventory (BCP-47 + Flutter/CLDR Support Matrix)
+## 1. Target Locale & Script Inventory (BCP-47 + CLDR / Flutter / `intl` Matrix)
 
-Erwin targets **English** as the canonical source locale (`en`) plus **Balkan languages and scripts** across Latin, Cyrillic, and Greek writing systems. Every supported tag below was checked directly against Flutter `3.50.3` (`GlobalMaterialLocalizations`, `GlobalCupertinoLocalizations`, `GlobalWidgetsLocalizations`) and `intl 0.20.3` (`plural_rules.dart`, `number_symbols_data.dart`, `date_time_patterns.dart`).
+Erwin targets **English** as the canonical source locale (`en`) plus **Balkan languages and scripts** across Latin, Cyrillic, and Greek writing systems. Because **upstream CLDR**, **Flutter localization delegates**, and **packaged `intl` data tables** do not always agree 1:1 on script subtags and aliases, all three layers are documented separately below.
 
-### 1.1 Support Matrix
+> **Flutter `3.50.3` Delegate Note for `#20`:** In Flutter `3.50.3`, `GlobalMaterialLocalizations` exported from `package:flutter_localizations/flutter_localizations.dart` is deprecated in favor of `package:material_ui/material_ui.dart` (already declared in `app/pubspec.yaml`). `#20` should import Material localization delegates from `package:material_ui/material_ui.dart` (alongside `GlobalWidgetsLocalizations` and `GlobalCupertinoLocalizations` from `flutter_localizations`) to stay clean under `flutter analyze --fatal-infos`.
 
-| Language / Script | BCP-47 Tag | Flutter `Locale` / ARB Suffix | `flutter_localizations` Native Support | `intl 0.20.3` (CLDR 48) Support | Script | Notes |
-| --- | --- | --- | --- | --- | --- | --- |
-| English (Baseline) | `en` | `Locale('en')` / `en` | Yes (`en`, plus `en_AU/CA/GB/IE/IN/NZ/SG/ZA`) | Yes (`en`, `en_US`, `en_GB`, …) | Latin | Canonical source ARB (`app_en.arb`). |
-| Serbian (Latin) | `sr-Latn` | `Locale.fromSubtags(languageCode: 'sr', scriptCode: 'Latn')` / `sr_Latn` | Yes (`MaterialLocalizationSrLatn`, `material_sr_Latn.arb`) | Yes (`sr_Latn` symbols & date patterns; `sr` plural rule) | Latin | Preferred default for Serbian Latin users (`sr-Latn-RS`, `sr-Latn-BA`, `sr-Latn-ME`). |
-| Serbian (Cyrillic) | `sr-Cyrl` (`sr`) | `Locale.fromSubtags(languageCode: 'sr', scriptCode: 'Cyrl')` / `sr_Cyrl` (or `sr`) | Yes (`MaterialLocalizationSr` & `MaterialLocalizationSrCyrl`; bare `sr` defaults to **Cyrillic**) | Partial key mapping: `sr` exists (Cyrillic); `sr_Cyrl` key is **absent** in `numberFormatSymbols` & `dateTimePatternMap` | Cyrillic | `FormatService` **must** normalize `sr_Cyrl` -> `'sr'` when calling `NumberFormat` / `DateFormat` so `intl` does not throw or fall back to `en`. |
-| Croatian | `hr` | `Locale('hr')` / `hr` | Yes (`MaterialLocalizationHr`) | Yes (`hr`) | Latin | Eurozone (`EUR`). |
-| Bosnian | `bs` | `Locale('bs')` / `bs` | Yes (`MaterialLocalizationBs`) | Yes (`bs`) | Latin (primary) | `bs-Latn` is default; `bs-Cyrl` falls back to `sr-Cyrl` -> `sr` -> `en`. |
-| Montenegrin | `sr-ME` / `cnr` | Mapped via fallback (not a native Flutter locale) | **No** for `cnr` (`GlobalMaterialLocalizations`, `GlobalCupertinoLocalizations`, and `GlobalWidgetsLocalizations` have zero `cnr` entries). `sr_Latn_ME` / `sr_Cyrl_ME` resolve natively via `sr_Latn` / `sr_Cyrl`. | **No** for `cnr` (absent from `plural_rules.dart`, `number_symbols_data.dart`, and `date_time_patterns.dart`). | Latin / Cyrillic | Never list `cnr` directly in `MaterialApp.supportedLocales` without custom delegates. Resolve `cnr` / `cnr-Latn` / `sr-Latn-ME` -> `sr-Latn` and `cnr-Cyrl` / `sr-Cyrl-ME` -> `sr-Cyrl`. Default currency for region `ME` is `EUR`. |
-| Slovenian | `sl` | `Locale('sl')` / `sl` | Yes (`MaterialLocalizationSl`) | Yes (`sl`) | Latin | 4-form Slavic plural rule; Eurozone (`EUR`). |
-| Macedonian | `mk` | `Locale('mk')` / `mk` | Yes (`MaterialLocalizationMk`) | Yes (`mk`) | Cyrillic | 2-form plural rule with modulo-10 `one` (`1, 21, 31…`). |
-| Bulgarian | `bg` | `Locale('bg')` / `bg` | Yes (`MaterialLocalizationBg`) | Yes (`bg`) | Cyrillic | NBSP thousands separator; CLDR 48 default currency is `EUR` (see §3.1). |
-| Albanian | `sq` | `Locale('sq')` / `sq` | Yes (`MaterialLocalizationSq`) | Yes (`sq`) | Latin | NBSP thousands separator; `ALL` in `AL`, `EUR` in `XK`/`ME`. |
-| Romanian | `ro` | `Locale('ro')` / `ro` | Yes (`MaterialLocalizationRo`) | Yes (`ro`) | Latin | 3-form plural rule (`one` / `few` / `other` with `de` preposition). |
-| Greek | `el` | `Locale('el')` / `el` | Yes (`MaterialLocalizationEl`) | Yes (`el`) | Greek | Monotonic Greek (`tonos`); Eurozone (`EUR`). |
+### 1.1 Three-Layer Support Matrix (CLDR 48 vs Flutter `3.50.3` vs `intl 0.20.3`)
 
-### 1.2 Explicit Locale Fallback Chains
+| Language / Script | BCP-47 Tag | Upstream CLDR 48 Status | Flutter `3.50.3` Delegate Behavior | Exact `intl 0.20.3` Data Keys | Script |
+| --- | --- | --- | --- | --- | --- |
+| English (Baseline) | `en` | Standard locale (`en`, `en-US`, `en-GB`, …) | Native delegates (`en`, plus `en_AU/CA/GB/IE/IN/NZ/SG/ZA`) | Present in `plural_rules` (`en`), `numberFormatSymbols`, `dateTimePatternMap` (`en`, `en_US`, `en_GB`, …) | Latin |
+| Serbian (Latin) | `sr-Latn` | Standard script-qualified locale (`sr-Latn`, `sr-Latn-RS`, `sr-Latn-BA`, `sr-Latn-ME`) | Native delegates (`MaterialLocalizationSrLatn`, `material_sr_Latn.arb`). Note: `sr-Latn-ME` selects Latin widget strings in Flutter delegates, **but** falls back to `sr` (Cyrillic) for `intl` date/number data unless normalized to `sr_Latn`. | Present in `plural_rules` (`'sr_Latn': _bs_rule`), `numberFormatSymbols['sr_Latn']`, `dateTimePatternMap()['sr_Latn']`. | Latin |
+| Serbian (Cyrillic) | `sr-Cyrl` (`sr`) | Standard locale (`sr` defaults to Cyrillic via CLDR likely-subtags `sr -> sr-Cyrl-RS`) | Native delegates (`MaterialLocalizationSr` & `MaterialLocalizationSrCyrl`; bare `sr` is Cyrillic). | `sr` is present in all 3 tables (Cyrillic). `sr_Cyrl` key is **absent**: `DateFormat.localeExists('sr_Cyrl') == false`, `NumberFormat.localeExists('sr_Cyrl') == false`, `numberFormatSymbols['sr_Cyrl'] == null`, and absent from `plural_rules`. `Intl.verifiedLocale('sr_Cyrl', ...)` falls back via `languageOnlyLocale` to `'sr'` once date data is initialized; `FormatService` should explicitly normalize `sr_Cyrl -> 'sr'` defensively. | Cyrillic |
+| Croatian | `hr` | Standard locale (`hr`, `hr-HR`, `hr-BA`) | Native delegates (`MaterialLocalizationHr`) | Present in all 3 tables (`hr`) | Latin |
+| Bosnian | `bs` | Standard locale (`bs` defaults to Latin; `bs-Cyrl` exists in CLDR) | Native delegates (`MaterialLocalizationBs`, Latin only). No `bs_Cyrl` delegate. | `bs` present in all 3 tables. `bs_Cyrl` absent from all 3 tables. | Latin (primary) / Cyrillic |
+| Montenegrin | `sr-ME` / `cnr` | Upstream CLDR `supplementalMetadata.xml` defines `cnr` as a language alias to `sr-Latn-ME` (with `sr-Latn-ME` / `sr-Cyrl-ME` regional locale data in CLDR). | **`cnr` is NOT supported** (zero entries in Material/Cupertino/Widgets delegates). Bare `sr-ME` is accepted by language code `sr` and defaults to **Cyrillic** `sr` unless Erwin's resolver explicitly routes `sr-ME` to `sr-Latn`. `sr-Latn-ME` / `sr-Cyrl-ME` select `SrLatn` / `SrCyrl` widget strings. | **`cnr` is NOT supported** (absent from `plural_rules`, `numberFormatSymbols`, `dateTimePatternMap`). `sr_Latn_ME` / `sr_Cyrl_ME` are not standalone keys and fall back to `'sr'` unless Erwin normalizes to `'sr_Latn'` / `'sr'`. | Latin / Cyrillic |
+| Slovenian | `sl` | Standard locale (`sl`, `sl-SI`) | Native delegates (`MaterialLocalizationSl`) | Present in all 3 tables (`sl`) | Latin |
+| Macedonian | `mk` | Standard locale (`mk`, `mk-MK`) | Native delegates (`MaterialLocalizationMk`) | Present in all 3 tables (`mk`) | Cyrillic |
+| Bulgarian | `bg` | Standard locale (`bg`, `bg-BG`; CLDR 48 default currency `EUR`) | Native delegates (`MaterialLocalizationBg`) | Present in all 3 tables (`bg`) | Cyrillic |
+| Albanian | `sq` | Standard locale (`sq`, `sq-AL`, `sq-XK`, `sq-MK`) | Native delegates (`MaterialLocalizationSq`) | Present in all 3 tables (`sq`) | Latin |
+| Romanian | `ro` | Standard locale (`ro`, `ro-RO`, `ro-MD`) | Native delegates (`MaterialLocalizationRo`) | Present in all 3 tables (`ro`) | Latin |
+| Greek | `el` | Standard locale (`el`, `el-GR`, `el-CY`) | Native delegates (`MaterialLocalizationEl`) | Present in all 3 tables (`el`) | Greek |
 
-Erwin's `localeListResolutionCallback` must resolve user-selected or OS-reported locales deterministically and never throw on unrecognized tags or script subtags:
+### 1.2 Locale Resolver, Alias Policy & Separate Region Preservation
 
-| Incoming OS / User Tag | Resolution & Fallback Chain | Resulting UI ARB | Resulting `intl` Formatting Locale |
+Erwin's locale resolver separates three outputs rather than collapsing everything into one `Locale` object:
+
+1. **`uiLocale`** — one of the currently **shipped, verified** ARB bundles in `ErwinApp.supportedLocales`.
+2. **`intlLocale`** — the exact verified key passed to `NumberFormat` / `DateFormat` (e.g., `'sr_Latn'` for `sr-Latn-ME`, `'sr'` for `sr-Cyrl-RS`).
+3. **`regionCode`** — optional ISO 3166-1 alpha-2 country/region preserved from the incoming OS or user locale (e.g., `ME`, `XK`, `BA`, `RS`, `GB`), used to pick default account currency (`ME -> EUR`, `XK -> EUR`, `BA -> BAM`, `AL -> ALL`, `HR -> EUR`, `RS -> RSD`) without losing regional context when collapsing to a base language ARB.
+
+#### Resolution Precedence
+
+1. **Explicit in-app user selection:** The Profile language picker lists **only** currently shipped, verified locales. Selecting a locale sets `uiLocale` and `intlLocale` directly while keeping the user's chosen account currency independent.
+2. **Ordered OS locale list (`localeListResolutionCallback`):** Iterate the OS-provided `preferredLocales` list in priority order:
+   - Extract `regionCode` from the highest-priority OS locale (if present) for initial default-currency suggestion only.
+   - Normalize the candidate tag using only **currently enabled** aliases (see below) and check whether the resulting target locale is in the currently shipped `supportedLocales`.
+   - Select the **first** candidate in the OS list that matches a shipped locale.
+   - If **no** OS locale matches a shipped locale, fall back cleanly to `uiLocale = Locale('en')`, `intlLocale = 'en'`.
+
+#### Explicit Cross-Tag Alias Policy (Complete List of Allowed Exceptions)
+
+Erwin **never** silently substitutes one distinct language for another (e.g., never route unshipped `hr` -> `sr-Latn` or unshipped `mk` -> `bg`). Exactly **two** intentional script/language-code aliases are permitted, and each activates **only** at its designated rollout gate:
+
+| Alias Exception | Mapping | Reason | Earliest Phase Permitted |
 | --- | --- | --- | --- |
-| `en`, `en-US`, `en-GB`, `en-*` | `en-*` -> `en` | `en` | Preserve region (`en_GB`, `en_US`) if in `intl`, else `en` |
-| `sr-Latn`, `sr-Latn-RS`, `sr-Latn-BA` | `sr-Latn-*` -> `sr-Latn` -> `en` | `sr_Latn` | `sr_Latn` |
-| `sr-Cyrl`, `sr-Cyrl-RS`, `sr-Cyrl-BA`, `sr`, `sr-RS` | `sr-Cyrl-*` -> `sr-Cyrl` -> `sr` -> `en` | `sr_Cyrl` (or `sr`) | `sr` (Cyrillic) |
-| `sr-Latn-ME`, `sr-ME` (defaulting to Latin for ME UI unless `Cyrl` is set) | `sr-Latn-ME` -> `sr-Latn` -> `en` | `sr_Latn` | `sr_Latn` (with `EUR` default for region `ME`) |
-| `sr-Cyrl-ME` | `sr-Cyrl-ME` -> `sr-Cyrl` -> `sr` -> `en` | `sr_Cyrl` | `sr` (with `EUR` default for region `ME`) |
-| `cnr`, `cnr-Latn`, `cnr-ME` | `cnr` -> `sr-Latn` -> `en` | `sr_Latn` | `sr_Latn` (with `EUR` default for region `ME`) |
-| `cnr-Cyrl`, `cnr-Cyrl-ME` | `cnr-Cyrl` -> `sr-Cyrl` -> `sr` -> `en` | `sr_Cyrl` | `sr` (with `EUR` default for region `ME`) |
-| `hr`, `hr-HR`, `hr-BA` | `hr-*` -> `hr` -> `en` | `hr` | `hr` |
-| `bs`, `bs-Latn`, `bs-BA` | `bs-*` -> `bs` -> `en` | `bs` | `bs` |
-| `bs-Cyrl`, `bs-Cyrl-BA` | `bs-Cyrl` -> `sr-Cyrl` -> `sr` -> `en` | `sr_Cyrl` | `sr` |
-| `sl`, `sl-SI` | `sl-*` -> `sl` -> `en` | `sl` | `sl` |
-| `mk`, `mk-MK` | `mk-*` -> `mk` -> `en` | `mk` | `mk` |
-| `bg`, `bg-BG` | `bg-*` -> `bg` -> `en` | `bg` | `bg` |
-| `sq`, `sq-AL`, `sq-XK`, `sq-MK` | `sq-*` -> `sq` -> `en` | `sq` | `sq` |
-| `ro`, `ro-RO`, `ro-MD` | `ro-*` -> `ro` -> `en` | `ro` | `ro` |
-| `el`, `el-GR`, `el-CY` | `el-*` -> `el` -> `en` | `el` | `el` |
-| Any unshipped or unsupported locale | `<unshipped>` -> `en` | `en` | `en` |
+| **Montenegrin (`cnr` & scriptless `sr-ME`)** | `cnr`, `cnr-Latn`, `sr-Latn-ME`, and Erwin's deliberate Latin routing for scriptless `sr-ME` -> `sr-Latn` (with `regionCode: 'ME'`); `cnr-Cyrl`, `sr-Cyrl-ME` -> `sr-Cyrl` (internal `sr`, with `regionCode: 'ME'`). | `cnr` is absent from Flutter delegates and `intl 0.20.3` (upstream CLDR aliases `cnr` -> `sr-Latn-ME`), and Flutter's default `sr-ME` -> Cyrillic `sr` disagrees with Latin usage in Montenegro. | **Phase B Wave 1** (or Phase A only if explicitly enabled by owner once `sr-Latn` & `sr-Cyrl` pass QA). |
+| **Bosnian Cyrillic (`bs-Cyrl`)** | `bs-Cyrl` / `bs-Cyrl-BA` -> `sr-Cyrl` (internal `sr`, with `regionCode: 'BA'`). | Neither `flutter_localizations` nor `intl 0.20.3` ships `bs_Cyrl`. | **Phase B Wave 1** (alongside verified `bs` Latin pack). |
 
-> **Important Rule for Phased Rollout:** Until a Phase B pack (for example `hr` or `sl`) is verified and shipped, its chain terminates cleanly at `en` — never silently fall back `hr` -> `sr-Latn` or `mk` -> `bg` without explicit user selection, as cross-language substitution produces culturally jarring terminology. The sole intentional language-code alias is Montenegrin (`cnr` -> `sr-Latn` / `sr-Cyrl`) because `flutter_localizations` and `intl` do not ship `cnr`.
+#### Concrete Resolution Examples (Shipped vs Unshipped Packs)
+
+| Rollout State | Incoming Ordered OS List | Resolved `uiLocale` (ARB) | Resolved `intlLocale` | Preserved `regionCode` -> Default Currency | Why |
+| --- | --- | --- | --- | --- | --- |
+| **Phase A** (`en`, `sr-Latn`, `sr-Cyrl` shipped) | `[sr-Latn-RS, en-US]` | `sr_Latn` (`app_sr_Latn.arb`) | `'sr_Latn'` | `RS` -> `RSD` | Direct match on shipped Phase A pack. |
+| **Phase A** | `[sr-Cyrl-RS, en-US]` | `sr` (`app_sr.arb`, exposed as `sr-Cyrl`) | `'sr'` | `RS` -> `RSD` | `sr-Cyrl` maps to Cyrillic base `app_sr.arb` and `intl` key `'sr'`. |
+| **Phase A** | `[hr-BA, en-US]` | `en` (`app_en.arb`) | `'en'` | `BA` -> `BAM` | `hr` is **unshipped** in Phase A; must NOT fall back to `sr-Latn`. Next OS locale `en-US` matches `en`; region `BA` is preserved for default currency. |
+| **Phase A** | `[bs-Cyrl-BA]` | `en` (`app_en.arb`) | `'en'` | `BA` -> `BAM` | `bs-Cyrl` alias is gated until Phase B Wave 1; falls back cleanly to `en`. |
+| **Phase B Wave 1** (`+ hr, bs, ME/bs-Cyrl aliases`) | `[hr-BA, en-US]` | `hr` (`app_hr.arb`) | `'hr'` | `BA` -> `BAM` | `hr` is shipped; `regionCode: BA` selects `BAM` instead of `hr-HR`'s `EUR`. |
+| **Phase B Wave 1** | `[cnr-ME]` or `[sr-ME]` | `sr_Latn` (`app_sr_Latn.arb`) | `'sr_Latn'` | `ME` -> `EUR` | Montenegrin alias active; `intlLocale` is explicitly `'sr_Latn'` (preventing `sr_Latn_ME -> sr` Cyrillic fallback); `regionCode: ME` selects `EUR`. |
+| **Phase B Wave 1** | `[bs-Cyrl-BA]` | `sr` (`app_sr.arb`) | `'sr'` | `BA` -> `BAM` | `bs-Cyrl` alias active in Wave 1; `regionCode: BA` selects `BAM`. |
+| **Phase B Wave 3** (`+ sq, ro, el`) | `[sq-XK, en-GB]` | `sq` (`app_sq.arb`) | `'sq'` | `XK` -> `EUR` | `sq` is shipped; `regionCode: XK` selects `EUR` instead of `sq-AL`'s `ALL`. |
 
 ---
 
-## 2. ICU Pluralization & Grammar Guidelines (ARB)
+## 2. ICU Pluralization, ARB Bundle Layout & Grammar Guidelines
 
 All pluralized strings in Erwin's ARB files **must** use valid ICU MessageFormat syntax (`{count, plural, ...}`) verified by Flutter's `gen-l10n` tool and automated unit tests.
 
-### 2.1 Exact CLDR / `intl 0.20.3` Plural Categories
+### 2.1 Mandatory Base `app_sr.arb` Rule (`gen_l10n`)
+
+Flutter's `gen_l10n_types.dart` **rejects** script-qualified ARB bundles (`app_sr_Latn.arb` or `app_sr_Cyrl.arb`) unless a language-only base bundle (`app_sr.arb`) also exists.
+
+To satisfy `gen_l10n` without duplicating Cyrillic translations:
+- **`app_sr.arb`** is the verified **Serbian Cyrillic** base bundle (matching CLDR and Flutter delegates where bare `sr` is Cyrillic).
+- **`app_sr_Latn.arb`** is the verified **Serbian Latin** script-qualified bundle (`Locale.fromSubtags(languageCode: 'sr', scriptCode: 'Latn')`).
+- **No duplicate `app_sr_Cyrl.arb` is required:**
+  - **Exposed UI labels (Profile picker):** `English` (`en`), `Srpski (latinica)` (`sr-Latn`), `Српски (ћирилица)` (`sr-Cyrl`).
+  - **Internal ARB / `intl` keys:** `sr-Cyrl` resolves internally to `Locale('sr')` (`app_sr.arb`) and `intlLocale: 'sr'`; `sr-Latn` resolves to `Locale.fromSubtags(languageCode: 'sr', scriptCode: 'Latn')` (`app_sr_Latn.arb`) and `intlLocale: 'sr_Latn'`.
+
+### 2.2 Exact CLDR 48 / `intl 0.20.3` Plural Categories
 
 Let `n` = absolute value of the number, `i` = integer digits, `v` = count of visible fraction digits, `f` = visible fractional digits.
 
-| Locale(s) | `intl` Rule | Categories | Exact Integer Condition (`v == 0`) | Example Counts |
+| Locale(s) | `intl` Rule | Categories | Exact Condition | Example Integer Counts |
 | --- | --- | --- | --- | --- |
-| `en` | `_ast_rule` | `one`, `other` | `one`: `i == 1` | `one`: 1; `other`: 0, 2–999 |
-| `sr`, `hr`, `bs` | `_bs_rule` | `one`, `few`, `other` | `one`: `i % 10 == 1 && i % 100 != 11`<br>`few`: `i % 10 in 2..4 && i % 100 not in 12..14`<br>`other`: all remaining | `one`: 1, 21, 31, 101<br>`few`: 2, 3, 4, 22, 23, 24<br>`other`: 0, 5–20, 25–30, 111–114 |
-| `sl` | `_sl_rule` | `one`, `two`, `few`, `other` | `one`: `i % 100 == 1`<br>`two`: `i % 100 == 2`<br>`few`: `i % 100 in 3..4` (or `v != 0`)<br>`other`: all remaining | `one`: 1, 101, 201<br>`two`: 2, 102, 202<br>`few`: 3, 4, 103, 104, 1.5<br>`other`: 0, 5–100, 105–200 |
-| `mk` | `_mk_rule` | `one`, `other` | `one`: `i % 10 == 1 && i % 100 != 11`<br>`other`: all remaining | `one`: 1, 21, 31, 101<br>`other`: 0, 2–20, 11, 22 |
-| `bg`, `sq`, `el` | `_af_rule` | `one`, `other` | `one`: `n == 1`<br>`other`: all remaining | `one`: 1; `other`: 0, 2, 21 |
-| `ro` | `_mo_rule` | `one`, `few`, `other` | `one`: `i == 1`<br>`few`: `n == 0 \|\| (n != 1 && n % 100 in 1..19)` (or `v != 0`)<br>`other`: `n % 100 == 0` or `n % 100 >= 20` | `one`: 1<br>`few`: 0, 2–19, 101–119<br>`other`: 20–100, 120–199 (requires `de`) |
+| `en` | `_ast_rule` | `one`, `other` | `one`: `i == 1 && v == 0`<br>`other`: remainder | `one`: 1<br>`other`: 0, 2–999 |
+| `sr`, `sr_Latn`, `hr`, `bs` | `_bs_rule` | `one`, `few`, `other` | `one`: `(v == 0 && i % 10 == 1 && i % 100 != 11) \|\| (f % 10 == 1 && f % 100 != 11)`<br>`few`: `(v == 0 && i % 10 in 2..4 && i % 100 not in 12..14) \|\| (f % 10 in 2..4 && f % 100 not in 12..14)`<br>`other`: remainder | `one`: 1, 21, 31, 101<br>`few`: 2, 3, 4, 22, 23, 24<br>`other`: 0, 5–20, 25–30, 111–114 |
+| `sl` | `_sl_rule` | `one`, `two`, `few`, `other` | `one`: `v == 0 && i % 100 == 1`<br>`two`: `v == 0 && i % 100 == 2`<br>`few`: `(v == 0 && i % 100 in 3..4) \|\| v != 0`<br>`other`: remainder | `one`: 1, 101, 201<br>`two`: 2, 102, 202<br>`few`: 3, 4, 103, 104, 1.5<br>`other`: 0, 5–100, 105–200 |
+| `mk` | `_mk_rule` | `one`, `other` | `one`: `(v == 0 && i % 10 == 1 && i % 100 != 11) \|\| (f % 10 == 1 && f % 100 != 11)`<br>`other`: remainder | `one`: 1, 21, 31, 101<br>`other`: 0, 2–20, 11, 22 |
+| `bg`, `sq`, `el` | `_af_rule` | `one`, `other` | `one`: `n == 1`<br>`other`: remainder | `one`: 1<br>`other`: 0, 2, 21 |
+| `ro` | `_mo_rule` | `one`, `few`, `other` | `one`: `i == 1 && v == 0`<br>`few`: `v != 0 \|\| n == 0 \|\| (n != 1 && n % 100 in 1..19)`<br>`other`: strictly the remainder after `one` and `few` (i.e., integers `n >= 20` with `n % 100 == 0` or `n % 100 >= 20`; **`0` is NOT in `other` — CLDR selects `few` for `0`**) | `one`: 1<br>`few`: **0**, 2–19, 101–119<br>`other`: 20–100, 120–199 (requires `de`) |
 
-### 2.2 Concrete ARB Plural Examples
+> **CLDR Category vs Explicit `=0` Override:** In ICU MessageFormat, an explicit exact-match branch such as `=0{Nicio tranzacție}` takes precedence over the CLDR plural category (`few` for Romanian `0`, `other` for Slavic/English `0`). When `=0` is omitted, `0` falls through to the locale's CLDR category (`few` in Romanian -> `0 tranzacții`, `other` in Serbian -> `0 transakcija`).
 
-Always include `=0` when zero has a natural empty-state phrase, and always include `other` (required by ICU):
+### 2.3 Concrete ARB Plural Examples
 
 **English (`app_en.arb`):**
 ```json
@@ -89,17 +115,17 @@ Always include `=0` when zero has a natural empty-state phrase, and always inclu
 }
 ```
 
+**Serbian Cyrillic base (`app_sr.arb`) — 3-form (`one`, `few`, `other`):**
+```json
+{
+  "transactionCount": "{count, plural, =0{Нема трансакција} one{{count} трансакција} few{{count} трансакције} other{{count} трансакција}}"
+}
+```
+
 **Serbian Latin (`app_sr_Latn.arb`) — 3-form (`one`, `few`, `other`):**
 ```json
 {
   "transactionCount": "{count, plural, =0{Nema transakcija} one{{count} transakcija} few{{count} transakcije} other{{count} transakcija}}"
-}
-```
-
-**Serbian Cyrillic (`app_sr_Cyrl.arb` / `app_sr.arb`) — 3-form (`one`, `few`, `other`):**
-```json
-{
-  "transactionCount": "{count, plural, =0{Нема трансакција} one{{count} трансакција} few{{count} трансакције} other{{count} трансакција}}"
 }
 ```
 
@@ -138,7 +164,7 @@ Always include `=0` when zero has a natural empty-state phrase, and always inclu
 }
 ```
 
-**Romanian (`app_ro.arb`) — 3-form (`one`, `few`, `other` with `de`):**
+**Romanian (`app_ro.arb`) — 3-form (`one`, `few`, `other` with `de`, plus explicit `=0` override):**
 ```json
 {
   "transactionCount": "{count, plural, =0{Nicio tranzacție} one{{count} tranzacție} few{{count} tranzacții} other{{count} de tranzacții}}"
@@ -152,16 +178,16 @@ Always include `=0` when zero has a natural empty-state phrase, and always inclu
 }
 ```
 
-### 2.3 Grammar & Inflection Guidelines (Avoiding Brittle Concatenation)
+### 2.4 Grammar & Inflection Guidelines (Avoiding Brittle Concatenation)
 
-Slavic languages (`sr`, `hr`, `bs`, `sl`), Greek (`el`), Albanian (`sq`), and Romanian (`ro`) inflect nouns, adjectives, and articles by **grammatical case** (up to 7 cases in Serbian/Croatian/Bosnian) and **grammatical gender** (masculine, feminine, neuter). To prevent ungrammatical UI strings:
+Slavic languages (`sr`, `hr`, `bs`, `sl`), Greek (`el`), Albanian (`sq`), and Romanian (`ro`) inflect nouns, adjectives, and articles by **grammatical case** (up to 7 cases in Serbian/Croatian/Bosnian) and **grammatical gender** (masculine, feminine, neuter).
 
-1. **Never concatenate fragments in Dart.** Do not write `'${l10n.spent} $amount ${l10n.inWord} $category'`. Word order, prepositions, and noun endings shift across languages. Always define a single complete ICU sentence with named placeholders:
-   - Good: `"spentInCategory": "Spent {amount} on {category}"` -> `sr_Latn`: `"Potrošeno {amount} na: {category}"` (colon cleanly isolates an arbitrary user-defined category name so it does not require accusative/locative inflection).
-2. **Isolate user-entered nouns (account names, categories, merchants) with neutral punctuation or appositives** (e.g., `Kategorija: {category}` or `Račun „{account}“`) whenever a sentence would otherwise force a specific grammatical case on an uninflectable user string.
-3. **Never reuse a single noun key for both standalone labels and mid-sentence slots.** A standalone tab label (`Budžet` — nominative) cannot be spliced after a preposition requiring genitive/locative (`u budžetu`). Create distinct keys with clear `@description` context.
-4. **Use `{count}` inside every plural branch** rather than prepending `'$count ' + l10n.items(count)` — languages like Romanian (`{count} de tranzacții`) and empty-state `=0` branches (`Nema transakcija`) require full control over placement.
-5. **Prefer gender-neutral phrasing** for user-facing status messages (e.g., passive/impersonal `Sačuvano` / `Transakcija je dodata` instead of gendered past participles referring to the user).
+1. **Never concatenate fragments in Dart.** Do not write `'${l10n.spent} $amount ${l10n.inWord} $category'`. Always define a single complete ICU sentence with named placeholders:
+   - Good: `"spentInCategory": "Spent {amount} on {category}"` -> `sr_Latn`: `"Potrošeno {amount} na: {category}"` (colon isolates arbitrary user-defined category names so they do not require accusative/locative inflection).
+2. **Isolate user-entered nouns (account names, categories, merchants) with neutral punctuation or appositives** (e.g., `Kategorija: {category}` or `Račun „{account}“`) whenever a sentence would otherwise force grammatical case inflection onto an uninflectable user string.
+3. **Never reuse a single noun key for both standalone labels and mid-sentence slots.** A standalone nominative tab label (`Budžet`) cannot be spliced after a preposition requiring locative (`u budžetu`). Create distinct keys with clear `@description` context.
+4. **Place `{count}` inside every numeric plural branch (`one`, `two`, `few`, `other`)** rather than prepending `'$count ' + l10n.items(count)` — languages like Romanian (`{count} de tranzacții`) require full control over placement. Numberless empty-state `=0` branches (e.g., `=0{No transactions}` / `=0{Nema transakcija}`) intentionally omit `{count}`.
+5. **Prefer gender-neutral phrasing** for status messages (e.g., passive/impersonal `Sačuvano` / `Transakcija je dodata` instead of gendered past participles referring to the user).
 
 ---
 
@@ -169,105 +195,123 @@ Slavic languages (`sr`, `hr`, `bs`, `sl`), Greek (`el`), Albanian (`sq`), and Ro
 
 ### 3.1 Currency & Number Formatting Matrix
 
-All Balkan locales use the **comma (`,`)** as the decimal separator and place the **currency symbol/code after the amount** separated by a non-breaking space (`\u00A0`), whereas English uses the **dot (`.`)** as decimal separator and prefixes the symbol.
+All Balkan locales use the **comma (`,`)** as decimal separator and place the **currency symbol/code after the amount** separated by a non-breaking space (`\u00A0`). Standard English locales (`en`, `en_US`, `en_GB`, `en_AU`, `en_CA`, `en_IE`, `en_NZ`) use **dot (`.`)** decimal and **comma (`,`)** grouping, **except `en_ZA`** (South Africa), which uses `,` decimal and `\u00A0` grouping in `intl 0.20.3`.
 
 | Currency (ISO 4217) | Primary Region(s) | Primary Locale(s) | Decimal Sep | Thousands Sep | Symbol / Placement | Formatted Example (`1234.56`) | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `RSD` | Serbia | `sr-Latn`, `sr-Cyrl` | `,` | `.` | Suffix + NBSP (`RSD` / `РСД` or `din.` / `дин.`) | `1.234,56 RSD` (`sr-Latn`)<br>`1.234,56 РСД` (`sr-Cyrl`) | Standard 2 decimal places (`para`); allow compact 0-decimal display in tight charts when fractional part is `.00`. |
-| `EUR` | Croatia, Slovenia, Montenegro, Greece, Kosovo, Bulgaria (from 2026) | `hr`, `sl`, `sr-Latn-ME`, `el`, `sq-XK`, `bg` | `,` | `.` (`hr`/`sl`/`sr`/`el`)<br>NBSP `\u00A0` (`bg`/`sq`) | Suffix + NBSP (`€`) in Balkans; prefix (`€`) in `en` | `1.234,56 €` (`hr`/`sl`/`el`)<br>`1 234,56 €` (`bg`)<br>`€1,234.56` (`en`) | Most widely held secondary/savings currency across the entire Balkan region. |
-| `BAM` | Bosnia & Herzegovina | `bs`, `sr-Latn-BA`, `hr-BA` | `,` | `.` | Suffix + NBSP (`KM` / `КМ`) | `1.234,56 KM` | Convertible Mark; locally displayed as `KM` (ISO code `BAM`). |
-| `MKD` | North Macedonia | `mk` | `,` | `.` | Suffix + NBSP (`ден` / `MKD`) | `1.234,56 ден` | Macedonian Denar. |
-| `BGN` | Bulgaria (legacy / historical) | `bg` | `,` | NBSP (`\u00A0`) | Suffix + NBSP (`лв.` / `BGN`) | `1 234,56 лв.` | **Eurozone Transition Note:** Bulgaria adopted `EUR` effective **2026-01-01** at the fixed ERM II rate (`1 EUR = 1.95583 BGN`), and CLDR 48 / `intl 0.20.3` already sets `bg` default currency to `EUR`. Erwin defaults new `bg` accounts to `EUR` while retaining full `BGN` formatting and conversion support for historical records and fallback. |
-| `ALL` | Albania | `sq` | `,` | NBSP (`\u00A0`) | Suffix + NBSP (`Lek` / `ALL`) | `1 234,56 Lek` | Albanian Lek. |
-| `RON` | Romania | `ro` | `,` | `.` | Suffix + NBSP (`RON` / `lei`) | `1.234,56 RON` | Romanian Leu. |
-| `USD` / `GBP` | English reference | `en`, `en-US`, `en-GB` | `.` | `,` | Prefix, no space (`$`, `£`) | `$1,234.56` / `£1,234.56` | Reference formatting when user selects `en`. |
+| `RSD` | Serbia | `sr-Latn`, `sr-Cyrl` (`sr`) | `,` | `.` | Suffix + NBSP (`RSD` / `РСД`) | `1.234,56\u00A0RSD` (`sr_Latn`)<br>`1.234,56\u00A0РСД` (`sr`) | 2 decimal places (`para`); allow compact 0-decimal display in charts when `.00`. |
+| `EUR` | Croatia, Slovenia, Montenegro, Greece, Kosovo, Bulgaria (from 2026) | `hr`, `sl`, `sr-Latn-ME`, `el`, `sq-XK`, `bg` | `,` | `.` (`hr`/`sl`/`sr`/`el`)<br>NBSP `\u00A0` (`bg`/`sq`) | Suffix + NBSP (`€`) in Balkans; prefix (`€`) in `en` | `1.234,56\u00A0€` (`hr`/`sl`/`el`)<br>`1\u00A0234,56\u00A0€` (`bg`)<br>`€1,234.56` (`en`) | Widely held secondary/savings currency across the entire Balkan region. |
+| `BAM` | Bosnia & Herzegovina | `bs`, `sr-Latn-BA`, `hr-BA` | `,` | `.` | Suffix + NBSP (`KM` / `КМ`) | `1.234,56\u00A0KM` | Convertible Mark; locally displayed as `KM` (ISO code `BAM`). |
+| `MKD` | North Macedonia | `mk` | `,` | `.` | Suffix + NBSP (`ден` / `MKD`) | `1.234,56\u00A0ден` | Macedonian Denar. |
+| `BGN` | Bulgaria (legacy / historical) | `bg` | `,` | NBSP (`\u00A0`) | Suffix + NBSP (`лв.` / `BGN`) | `1\u00A0234,56\u00A0лв.` | **Eurozone Transition Note:** Bulgaria adopted `EUR` on **2026-01-01**, and CLDR 48 / `intl 0.20.3` already defaults `bg` to `EUR`. Erwin defaults new `bg` accounts to `EUR` while retaining `BGN` display formatting for historical ledger records and fallback. |
+| `ALL` | Albania | `sq` (`sq-AL`) | `,` | NBSP (`\u00A0`) | Suffix + NBSP (`Lek` / `ALL`) | `1\u00A0234,56\u00A0Lek` | Albanian Lek (`sq-XK` defaults to `EUR` via `regionCode: XK`). |
+| `RON` | Romania | `ro` | `,` | `.` | Suffix + NBSP (`RON` / `lei`) | `1.234,56\u00A0RON` | Romanian Leu. |
+| `USD` / `GBP` | English reference | `en`, `en-US`, `en-GB` | `.` | `,` | Prefix, no space (`$`, `£`) | `$1,234.56` / `£1,234.56` | Reference formatting for `en` (note `en_ZA` uses `,` decimal and `\u00A0` grouping if regional `en_*` is preserved). |
 
-**Implementation Notes for `FormatService` (`#20`):**
-- Always use `NumberFormat.currency(locale: intlLocale, name: isoCode, symbol: localizedSymbol)` with explicit `isoCode` so formatting a `RSD` transaction while the UI is in `en` renders `RSD 1,234.56` (English separators, explicit currency) and formatting an `EUR` transaction while the UI is in `sr-Latn` renders `1.234,56 €` (Serbian separators, Euro symbol).
-- Never use raw ASCII space between amount and suffix currency symbol — always use NBSP (`\u00A0`) so Flutter never wraps `€` or `RSD` onto an orphan second line.
-- Use `tabularFigures` (`FontFeature.tabularFigures()`) on numeric columns and ledger rows so `,` and `.` align vertically.
+#### Reproducible `FormatService` Rules (`#20`)
 
-### 3.2 Date & Time Formatting Matrix
+1. **English prefix-code spacing:** In `intl 0.20.3`, `en`'s `CURRENCY_PATTERN` is `\u00A4#,##0.00` (no space). Calling `NumberFormat.currency(locale: 'en', name: 'RSD', symbol: 'RSD')` renders `RSD1,234.56` (no space). To produce readable `RSD\u00A01,234.56` (`RSD 1,234.56`) for multi-letter alphabetic codes (`RSD`, `BAM`, `MKD`, `BGN`, `ALL`, `RON`) under `en`, `FormatService` **must** pass a trailing NBSP in `symbol` (e.g., `symbol: 'RSD\u00A0'`) or use `customPattern: '\u00A4\u00A0#,##0.00'`. Single-glyph prefix symbols (`€`, `$`, `£`) remain unspaced (`€1,234.56`).
+2. **Non-breaking space for suffix symbols:** Always use NBSP (`\u00A0`) before suffix symbols/codes (`1.234,56\u00A0RSD`, `1.234,56\u00A0€`) so Flutter never wraps the currency symbol onto an orphan line.
+3. **Unicode minus sign in `hr` and `sl`:** In `intl 0.20.3`, `hr` and `sl` set `MINUS_SIGN: '\u2212'` (Unicode minus `−`, not ASCII `-`). Negative amount tests and parsers for `hr` and `sl` must expect/accept `\u2212`.
+4. **English regional locale caveat:** Either map `en` UI formatting strictly to `'en_US'` / `'en_GB'` (avoiding `en_ZA`'s comma decimal) or explicitly document and test `en_ZA` separately if arbitrary `en_*` OS regions are passed to `intl`.
+5. **Tabular numerals:** Apply `FontFeature.tabularFigures()` on numeric columns and ledger rows so `,` and `.` align vertically.
 
-| Locale | CLDR 48 Short Date (`yMd`) | Compact Tabular Date | Default Clock | CLDR 48 `jm` Pattern | Example (2026-12-12 14:30) |
-| --- | --- | --- | --- | --- | --- |
-| `en` (`en_US`) | `M/d/y` | `MM/dd/yyyy` | 12h (OS-configurable) | `h:mm a` | `12/12/2026, 2:30 PM` |
-| `en_GB` | `dd/MM/y` | `dd/MM/yyyy` | 24h | `HH:mm` | `12/12/2026, 14:30` |
-| `sr-Latn`, `sr-Cyrl` (`sr`) | `d. M. y.` | `dd.MM.yyyy.` | **24h** | `HH:mm` | `12. 12. 2026. 14:30` / `12.12.2026.` |
-| `hr` | `dd. MM. y.` | `dd.MM.yyyy.` | **24h** | `HH:mm` | `12. 12. 2026. 14:30` / `12.12.2026.` |
-| `bs` | `d. M. y.` | `dd.MM.yyyy.` | **24h** | `HH:mm` | `12. 12. 2026. 14:30` / `12.12.2026.` |
-| `sl` | `d. M. y` | `dd.MM.yyyy` (or `dd.MM.yyyy.`) | **24h** | `HH:mm` | `12. 12. 2026 14:30` |
-| `mk` | `d.M.y 'г'.` | `dd.MM.yyyy` | **24h** | `HH:mm` | `12.12.2026 г. 14:30` |
-| `bg` | `d.MM.y 'г'.` | `dd.MM.yyyy` | **24h** | `HH:mm 'ч'.` | `12.12.2026 г. 14:30 ч.` |
-| `sq` | `d.M.y` | `dd.MM.yyyy` | **24h** (note: CLDR `jm` uses `h:mm a`; default to 24h unless OS requests 12h) | `h:mm a` | `12.12.2026 14:30` |
-| `ro` | `dd.MM.y` | `dd.MM.yyyy` | **24h** | `HH:mm` | `12.12.2026 14:30` |
-| `el` | `d/M/y` | `dd/MM/yyyy` | **24h** (financial default; respect OS `alwaysUse24HourFormat`) | `h:mm a` | `12/12/2026 14:30` |
+### 3.2 Date & Time Formatting Matrix (Native CLDR 48 vs Erwin Policy)
 
-**Trailing-Dot Convention:**
-- In Serbian (`sr-Latn`, `sr-Cyrl`), Croatian (`hr`), and Bosnian (`bs`), ordinal dates carry a **trailing period after the year** (`12.12.2026.` / `12. 12. 2026.`). In Slovenian (`sl`), CLDR omits the trailing dot (`d. M. y`), though `dd.MM.yyyy.` also appears in legacy tabular forms; `FormatService` should follow CLDR `DateFormat.yMd(intlLocale)` for prose/labels and use fixed-width `dd.MM.yyyy.` for `sr`/`hr`/`bs` (and `dd.MM.yyyy` for `sl`/`mk`/`bg`/`sq`/`ro`) in dense ledger tables.
-- **24-Hour Clock:** Default to 24-hour (`HH:mm`) for all Balkan locales and `en_GB`; respect `MediaQuery.alwaysUse24HourFormatOf(context)` when running inside Flutter widgets so user OS overrides always win.
+Exact native `intl 0.20.3` / CLDR 48 skeleton output is listed separately from Erwin's compact tabular and clock policies so automated assertions never fail on invisible Unicode spaces (`U+202F` narrow no-break space):
+
+| Locale | Exact `intl 0.20.3` `yMd` Skeleton (CLDR 48) | Exact `intl 0.20.3` `jm` Skeleton (CLDR 48) | Erwin Compact Tabular Date Policy | Erwin Default Clock Policy |
+| --- | --- | --- | --- | --- |
+| `en` (`en_US`) | `M/d/y` (`12/12/2026`) | `h:mm\u202fa` (`2:30\u202fPM`) | `MM/dd/yyyy` | 12h (`h:mm\u202fa`), or 24h if OS `alwaysUse24HourFormat == true` |
+| `en_GB` | `dd/MM/y` (`12/12/2026`) | `HH:mm` (`14:30`) | `dd/MM/yyyy` | 24h (`HH:mm`) |
+| `sr`, `sr_Latn` | `d. M. y.` (`12. 12. 2026.`) | `HH:mm` (`14:30`) | `dd.MM.yyyy.` (trailing dot) | **24h** (`HH:mm`) |
+| `hr` | `dd. MM. y.` (`12. 12. 2026.`) | `HH:mm` (`14:30`) | `dd.MM.yyyy.` (trailing dot) | **24h** (`HH:mm`) |
+| `bs` | `d. M. y.` (`12. 12. 2026.`) | `HH:mm` (`14:30`) | `dd.MM.yyyy.` (trailing dot) | **24h** (`HH:mm`) |
+| `sl` | `d. M. y` (`12. 12. 2026`) | `HH:mm` (`14:30`) | `dd.MM.yyyy` (CLDR omits trailing dot) | **24h** (`HH:mm`) |
+| `mk` | `d.M.y\u202f'г'.` (`12.12.2026\u202fг.`) | `HH:mm` (`14:30`) | `dd.MM.yyyy` | **24h** (`HH:mm`) |
+| `bg` | `d.MM.y\u202f'г'.` (`12.12.2026\u202fг.`) | `HH:mm 'ч'.` (`14:30 ч.`) | `dd.MM.yyyy` | **24h** (`HH:mm`) |
+| `sq` | `d.M.y` (`12.12.2026`) | `h:mm\u202fa` (`2:30\u202fMD`) | `dd.MM.yyyy` | **24h** (`HH:mm`) |
+| `ro` | `dd.MM.y` (`12.12.2026`) | `HH:mm` (`14:30`) | `dd.MM.yyyy` | **24h** (`HH:mm`) |
+| `el` | `d/M/y` (`12/12/2026`) | `h:mm\u202fa` (`2:30\u202fμ.μ.`) | `dd/MM/yyyy` | **24h** (`HH:mm`) |
+
+#### Hour-Cycle Precedence Policy
+
+`MediaQuery.alwaysUse24HourFormatOf(context)` reliably signals `true` when the OS forces 24-hour time, **but `false` is NOT a portable explicit "force 12-hour" signal** across Android, iOS, macOS, Linux, Windows, and Flutter widget tests (desktop and test harnesses commonly report `false` even on 24h locales). Therefore, `FormatService` applies this exact precedence:
+
+1. **Explicit in-app user setting (if configured):** `24h` -> `DateFormat.Hm(intlLocale)` (`HH:mm`); `12h` -> explicit `DateFormat('h:mm\u202fa', intlLocale)` (or `DateFormat.jm(intlLocale)` when the locale's `jm` is 12h).
+2. **OS 24-hour override:** If `MediaQuery.alwaysUse24HourFormatOf(context) == true`, force `HH:mm` (`DateFormat.Hm(intlLocale)`).
+3. **Locale default (when `alwaysUse24HourFormat == false` and no user override is set):**
+   - All Balkan locales (`sr`, `sr_Latn`, `hr`, `bs`, `sl`, `mk`, `bg`, `sq`, `ro`, `el`) and `en_GB` -> **24h** (`DateFormat.Hm(intlLocale)`, `HH:mm`).
+   - `en` / `en_US` -> **12h** (`DateFormat.jm(intlLocale)`, `h:mm\u202fa`).
 
 ---
 
 ## 4. Unicode Search Normalization & Script Transliteration Rules
 
-Balkan users routinely search financial records (merchants, categories, notes, accounts) without typing diacritics (e.g., typing `cevapi` for `ćevapi` or `djordje` for `Đorđe`) and frequently mix **Latin** and **Cyrillic** scripts across bank imports, receipts, and manual entries (e.g., bank statement says `КАФА` while the user types `kafa`).
+Balkan users routinely search financial records (merchants, categories, notes, accounts) without diacritics (e.g., `cevapi` for `ćevapi`, `djordje` or `dorde` for `Đorđe`) and frequently mix **Latin** and **Cyrillic** scripts across bank statements, receipts, and manual entries.
 
-### 4.1 Deterministic Normalization Pipeline
+**Cross-Script Policy:** Cross-script Cyrillic <-> Latin search normalization is **enabled by default across all locales** (not gated by the active UI locale), because users viewing Erwin in `en` or `sr-Latn` routinely import Serbian/Macedonian/Bulgarian Cyrillic bank statements and search them in Latin (and vice versa).
 
-Apply the following **pure, deterministic, cross-platform** pipeline to both indexed target text and user search queries (no platform-specific ICU C-library dependency required):
+### 4.1 Deterministic Normalization Pipeline & Matching Predicate
 
-1. **Trim & Collapse Whitespace:** Collapse runs of Unicode whitespace (`\s+`) to a single ASCII space and trim ends.
-2. **Case Fold:** Lowercase (`toLowerCase()`), plus normalize Greek final sigma `ς` (`U+03C2`) -> `σ` (`U+03C3`).
-3. **Cyrillic -> Latin Canonical Transliteration (for cross-script matching):** Map Cyrillic characters (Serbian, Macedonian, Bulgarian) to canonical ASCII Latin equivalents (see §4.2). This makes **both** directions work seamlessly:
-   - Target `"кафа"` -> `"kafa"`, Query `"kafa"` -> `"kafa"` (match).
-   - Target `"kafa"` -> `"kafa"`, Query `"кафа"` -> `"kafa"` (match).
-   - Target `"ћевапи"` -> `"cevapi"`, Query `"ćevapi"` -> `"cevapi"` (match).
-4. **Special Non-Decomposing Letter Replacements (before/after NFKD):**
-   - `đ` (`U+0111`) -> `dj` (primary canonical form). **Optional `d` fallback:** generate a secondary search token with `đ -> d` so users who type `dordje` or `dinar` / `dukan` (for `Đorđe`, `đuvec`) also match without penalizing `djordje`!
-   - `dž` -> `dz` (already handled after diacritic stripping of `ž -> z`).
-5. **NFKD Decomposition & Combining-Mark Stripping:**
-   - Apply Unicode **NFKD** decomposition (or equivalent canonical decomposition table in pure Dart) and strip all Unicode non-spacing combining marks (`\p{Mn}`, code points `U+0300..U+036F`, `U+0483..U+0489`, etc.).
-   - Resulting folds:
-     - **Serbian / Croatian / Bosnian / Slovenian:** `č/ć -> c`, `ž -> z`, `š -> s`, `đ -> dj` (and fallback `d`), `dž -> dz`
-     - **Romanian:** `ă/â -> a`, `î -> i`, `ș/ş -> s`, `ț/ţ -> t` (explicitly handles both modern comma-below `U+0219`/`U+021B` and legacy cedilla `U+015F`/`U+0163`!)
-     - **Albanian:** `ç -> c`, `ë -> e`
-     - **Greek:** strip monotonic `tonos` and `dialytika` (`ά -> α`, `έ -> ε`, `ή -> η`, `ί/ϊ/ΐ -> ι`, `ό -> ο`, `ύ/ϋ/ΰ -> υ`, `ώ -> ω`) and fold final sigma (`ς -> σ`).
+Apply the following **pure, deterministic, cross-platform** pipeline (no platform-specific ICU C-library dependency) to produce normalized search forms:
 
-### 4.2 Cyrillic <-> Latin Transliteration Mapping
+- **Step 0 — Canonical Composition (NFC) / Combining-Sequence Normalization (BEFORE Transliteration):**
+  - Normalize input to Unicode **NFC** (or fold Cyrillic combining sequences explicitly: `к` + `U+0301` -> `ќ`, `г` + `U+0301` -> `ѓ`, `и` + `U+0306` -> `й`, `е` + `U+0300` -> `ѐ`, `и` + `U+0300` -> `ѝ`, plus Latin combining marks) so macOS/iOS NFD text maps identically to precomposed NFC text before Step 3 runs.
+- **Step 1 — Trim & Collapse Whitespace:** Collapse runs of Unicode whitespace (`\s+`) to a single ASCII space (`' '`) and trim leading/trailing spaces.
+- **Step 2 — Case Fold:** Lowercase (`toLowerCase()`) and normalize Greek final sigma `ς` (`U+03C2`) -> `σ` (`U+03C3`).
+- **Step 3 — Cyrillic -> Search-Normalized Latin Transliteration:** Map Serbian, Macedonian, and Bulgarian Cyrillic characters to canonical ASCII Latin (see §4.2). Both target and query pass through this step, so Latin queries match Cyrillic targets and Cyrillic queries match Latin targets symmetrically.
+- **Step 4 — Non-Decomposing Letter Replacements:**
+  - Primary form: `đ` (`U+0111`) -> `dj`.
+  - **Required uniform alternate form (`đ -> d`):** If the input contains `đ` (or Cyrillic `ђ`), also emit **one** uniform alternate string where every `đ`/`ђ` is mapped to `d` (e.g., `Đorđe Petrović` -> primary `djordje petrovic`, alternate `dorde petrovic`). Uniform replacement runs in $O(n)$ with zero combinatorial blowup.
+  - **Required Bulgarian digraph alternate form:** If the input contains Cyrillic `ж`, `ч`, `ш`, or `щ`, emit **one** uniform alternate string using English-style digraphs (`ж->zh`, `ч->ch`, `ш->sh`, `щ->sht`) alongside the primary Serbian-compatible form (`ж->z`, `ч->c`, `ш->s`, `щ->st`).
+- **Step 5 — NFKD Decomposition & Combining-Mark Stripping:**
+  - Decompose via **NFKD** (or pure-Dart canonical map) and strip all Unicode non-spacing combining marks (`\p{Mn}`, e.g. `U+0300..U+036F`, `U+0483..U+0489`).
+  - Resulting folds:
+    - **Serbian / Croatian / Bosnian / Slovenian:** `č/ć -> c`, `ž -> z`, `š -> s`, `đ -> dj` (plus uniform alternate `d`), `dž -> dz`
+    - **Romanian:** `ă/â -> a`, `î -> i`, `ș/ş -> s`, `ț/ţ -> t` (handles both modern comma-below `U+0219`/`U+021B` and legacy cedilla `U+015F`/`U+0163`)
+    - **Albanian:** `ç -> c`, `ë -> e`
+    - **Greek:** strip monotonic `tonos` and `dialytika` (`ά -> α`, `έ -> ε`, `ή -> η`, `ί/ϊ/ΐ -> ι`, `ό -> ο`, `ύ/ϋ/ΰ -> υ`, `ώ -> ω`) and fold final sigma (`ς -> σ`).
+- **Step 6 — Multi-Token Matching Predicate:**
+  - Let `targetForms` be the non-empty set of normalized strings generated for `input` (`{primary}` plus any uniform alternate from Step 4).
+  - Split the normalized `query` (primary form) on `' '` into non-empty tokens `q_1, q_2, ..., q_k` (an empty/whitespace-only query matches everything or returns no filter).
+  - **Match predicate:** `matches(input, query)` is `true` **iff** for **every** query token `q_i`, there exists **at least one** `t` in `targetForms` such that `t.contains(q_i)`.
 
-For **search indexing**, normalize all Cyrillic letters to ASCII Latin (diacritic-free) so Cyrillic and Latin queries share a single unified search key. For **UI/display transliteration** (e.g., if Erwin ever offers script conversion between `sr-Cyrl` and `sr-Latn`), preserve full diacritics (`č, ć, đ, š, ž, dž, lj, nj`).
+### 4.2 Cyrillic -> Search-Normalized ASCII Table
 
-| Script | Cyrillic -> Diacritic Latin (Display) | Cyrillic -> Search-Normalized ASCII |
+> **Search vs Prospective Display Transliteration:** The mapping below is designed strictly for **search indexing and query matching**. Do **not** reuse a greedy reverse Latin -> Cyrillic digraph map (`lj/nj/dj -> љ/њ/ђ`) for UI display text: Serbian reverse transliteration is not lossless without a dictionary (e.g., `injekcija` is `инјекција`, not `ињекција`; `nadživeti` is `надживети`, not `наџивети`).
+
+| Script | Primary Search-Normalized ASCII Mapping | Uniform Alternate Form (Step 4) |
 | --- | --- | --- |
-| **Serbian (Full 30-letter)** | `а->a`, `б->b`, `в->v`, `г->g`, `д->d`, `ђ->đ`, `е->e`, `ж->ž`, `з->z`, `и->i`, `ј->j`, `к->k`, `л->l`, `љ->lj`, `м->m`, `н->n`, `њ->nj`, `о->o`, `п->p`, `р->r`, `с->s`, `т->t`, `ћ->ć`, `у->u`, `ф->f`, `х->h`, `ц->c`, `ч->č`, `џ->dž`, `ш->š` | `ђ->dj` (fallback `d`), `ж->z`, `љ->lj`, `њ->nj`, `ћ->c`, `ч->c`, `џ->dz`, `ш->s`, remaining 1:1 ASCII |
-| **Macedonian Additions** | `ѓ->ǵ`, `ѕ->dz`, `ќ->ḱ` (plus shared `љ->lj`, `њ->nj`, `џ->dž`, `ј->j`) | `ѓ->gj` (fallback `g`), `ѕ->dz`, `ќ->kj` (fallback `k`) |
-| **Bulgarian Additions** | `й->y`, `щ->sht`, `ъ->a`, `ь->y`, `ю->yu`, `я->ya` (plus shared `ж->zh/z`, `ч->ch/c`, `ш->sh/s`) | `й->y`, `щ->sht` (fallback `st`), `ъ->a`, `ь->""`, `ю->yu`, `я->ya`; for Bulgarian search queries allow both `zh/ch/sh` and `z/c/s` dual-token matching |
+| **Serbian (30 letters)** | `а->a`, `б->b`, `в->v`, `г->g`, `д->d`, `ђ->dj`, `е->e`, `ж->z`, `з->z`, `и->i`, `ј->j`, `к->k`, `л->l`, `љ->lj`, `м->m`, `н->n`, `њ->nj`, `о->o`, `п->p`, `р->r`, `с->s`, `т->t`, `ћ->c`, `у->u`, `ф->f`, `х->h`, `ц->c`, `ч->c`, `џ->dz`, `ш->s` | `ђ -> d` (matches `đ -> d`) |
+| **Macedonian Additions** | `ѓ->gj`, `ѕ->dz`, `ќ->kj` (plus shared `љ->lj`, `њ->nj`, `џ->dz`, `ј->j`; `ѐ->e`, `ѝ->i` via Step 5) | `ѓ -> g`, `ќ -> k` |
+| **Bulgarian Additions** | `й->y`, `щ->st`, `ъ->a`, `ь->""`, `ю->yu`, `я->ya` (plus shared `ж->z`, `ч->c`, `ш->s`) | `ж->zh`, `ч->ch`, `ш->sh`, `щ->sht` |
 
-**Reverse Direction (Latin -> Cyrillic for Serbian display):** Match digraphs **first** (`dž -> џ`, `lj -> љ`, `nj -> њ`, and `dj -> ђ` only when unambiguous/in search mode) before single-character mappings (`č -> ч`, `ć -> ћ`, `đ -> ђ`, `š -> ш`, `ž -> ж`, etc.).
+### 4.3 Search Normalization & Cross-Script Test Vectors (19 Cases)
 
-### 4.3 Search Normalization & Cross-Script Test Cases
+Every implementation of Erwin's search normalizer **must** pass all **19** deterministic test vectors below:
 
-Every implementation of Erwin's search normalizer **must** pass at least these 14 deterministic test cases:
-
-| # | Indexed Target (`input`) | User Query (`query`) | Normalized Target (Primary) | Normalized Query | `expectedMatch` | Coverage |
+| # | Indexed Target (`input`) | User Query (`query`) | Normalized `targetForms` (Primary / Alternate) | Normalized Query Tokens | `expectedMatch` | Coverage |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `Kafa i kroasan` | `kafa` | `kafa i kroasan` | `kafa` | `true` | Case folding + substring |
-| 2 | `Кафа и кроасан` | `kafa` | `kafa i kroasan` | `kafa` | `true` | Serbian Cyrillic target, Latin query |
-| 3 | `Kafa i kroasan` | `кафа` | `kafa i kroasan` | `kafa` | `true` | Latin target, Serbian Cyrillic query |
-| 4 | `Ćevapi kod Žike` | `cevapi` | `cevapi kod zike` | `cevapi` | `true` | Diacritic folding (`ć -> c`, `ž -> z`) |
-| 5 | `Ћевапи код Жике` | `ćevapi` | `cevapi kod zike` | `cevapi` | `true` | Cyrillic target, diacritic Latin query |
-| 6 | `Ćevapi kod Žike` | `ћевапи` | `cevapi kod zike` | `cevapi` | `true` | Diacritic Latin target, Cyrillic query |
-| 7 | `Đorđe Petrović` | `djordje` | `djordje petrovic` | `djordje` | `true` | `đ -> dj` primary fold |
-| 8 | `Đorđe Petrović` | `dordje` | `djordje petrovic` (+ fallback `dordje petrovic`) | `dordje` | `true` | `đ -> d` fallback token |
-| 9 | `Љубљана Џез Фестивал` | `ljubljana dzez` | `ljubljana dzez festival` | `ljubljana dzez` | `true` | Serbian digraphs (`љ -> lj`, `џ -> dz`) |
-| 10 | `Piață și brutărie` | `piata si brutarie` | `piata si brutarie` | `piata si brutarie` | `true` | Romanian comma-below & breve (`ă/ț/ș`) |
-| 11 | `Piaţă şi brutărie` | `piata si` | `piata si brutarie` | `piata si` | `true` | Romanian legacy cedilla (`ţ/ş`) |
-| 12 | `Çaj dhe ëmbëlsirë` | `caj embelsire` | `caj dhe embelsire` | `caj embelsire` | `true` | Albanian (`ç -> c`, `ë -> e`) |
-| 13 | `Φούρνος Αθήνας` | `φουρνος αθηνας` | `φουρνοσ αθηνασ` | `φουρνοσ αθηνασ` | `true` | Greek tonos stripping + final sigma (`ς -> σ`) |
-| 14 | `Македонска кујна` | `kujna` | `makedonska kujna` | `kujna` | `true` | Macedonian Cyrillic -> Latin search |
-| 15 | `Храна и напитки` | `hrana` | `hrana i napitki` | `hrana` | `true` | Bulgarian Cyrillic -> Latin search |
-| 16 | `Ćevapi kod Žike` | `burek` | `cevapi kod zike` | `burek` | `false` | Negative non-match control |
+| 1 | `Kafa i kroasan` | `kafa` | `["kafa i kroasan"]` | `["kafa"]` | `true` | Case folding + substring |
+| 2 | `Кафа и кроасан` | `kafa` | `["kafa i kroasan"]` | `["kafa"]` | `true` | Serbian Cyrillic target, Latin query |
+| 3 | `Kafa i kroasan` | `кафа` | `["kafa i kroasan"]` | `["kafa"]` | `true` | Latin target, Serbian Cyrillic query |
+| 4 | `Ćevapi kod Žike` | `cevapi` | `["cevapi kod zike"]` | `["cevapi"]` | `true` | Diacritic folding (`ć -> c`, `ž -> z`) |
+| 5 | `Ћевапи код Жике` | `ćevapi` | `["cevapi kod zike"]` | `["cevapi"]` | `true` | Cyrillic target, diacritic Latin query |
+| 6 | `Ćevapi kod Žike` | `ћевапи` | `["cevapi kod zike"]` | `["cevapi"]` | `true` | Diacritic Latin target, Cyrillic query |
+| 7 | `Đorđe Petrović` | `djordje` | `["djordje petrovic", "dorde petrovic"]` | `["djordje"]` | `true` | `đ -> dj` primary form |
+| 8 | `Đorđe Petrović` | `dorde` | `["djordje petrovic", "dorde petrovic"]` | `["dorde"]` | `true` | Uniform `đ -> d` alternate form |
+| 9 | `Љубљана Џез Фестивал` | `ljubljana dzez` | `["ljubljana dzez festival"]` | `["ljubljana", "dzez"]` | `true` | Serbian digraphs (`љ -> lj`, `џ -> dz`) |
+| 10 | `Piață și brutărie` | `piata si brutarie` | `["piata si brutarie"]` | `["piata", "si", "brutarie"]` | `true` | Romanian comma-below & breve (`ă/ț/ș`) |
+| 11 | `Piaţă şi brutărie` | `piata si` | `["piata si brutarie"]` | `["piata", "si"]` | `true` | Romanian legacy cedilla (`ţ/ş`) |
+| 12 | `Çaj dhe ëmbëlsirë` | `caj embelsire` | `["caj dhe embelsire"]` | `["caj", "embelsire"]` | `true` | Albanian (`ç -> c`, `ë -> e`) + multi-token AND match (Step 6) |
+| 13 | `Φούρνος Αθήνας` | `φουρνος αθηνας` | `["φουρνοσ αθηνασ"]` | `["φουρνοσ", "αθηνασ"]` | `true` | Greek tonos stripping + final sigma (`ς -> σ`) |
+| 14 | `Македонска кујна` | `kujna` | `["makedonska kujna"]` | `["kujna"]` | `true` | Macedonian Cyrillic -> Latin search |
+| 15 | `Ѓорче ѕвезда ќерка` | `gjorce dzvezda kjerka` | `["gjorce dzvezda kjerka", "gorce dzvezda kerka"]` | `["gjorce", "dzvezda", "kjerka"]` | `true` | Macedonian-specific letters (`ѓ`, `ѕ`, `ќ`) |
+| 16 | `к\u0301ерка` (NFD `к` + `U+0301`) | `kjerka` | `["kjerka", "kerka"]` | `["kjerka"]` | `true` | Step 0 NFC canonical equivalence (`к` + `U+0301` == `ќ` -> `kj`) |
+| 17 | `Щастлив юли ябълка` | `shtastliv yuli yabalka` | `["stastliv yuli yabalka", "shtastliv yuli yabalka"]` | `["shtastliv", "yuli", "yabalka"]` | `true` | Bulgarian-specific letters (`щ`, `ю`, `я`, `ъ`) + alternate `щ->sht` |
+| 18 | `Шоколад и чай` | `shokolad chay` | `["sokolad i cay", "shokolad i chay"]` | `["shokolad", "chay"]` | `true` | Bulgarian dual-token (`ш->sh/s`, `ч->ch/c`, `й->y`) |
+| 19 | `Ćevapi kod Žike` | `burek` | `["cevapi kod zike"]` | `["burek"]` | `false` | Negative non-match control |
 
 ---
 
@@ -279,24 +323,24 @@ Every implementation of Erwin's search normalizer **must** pass at least these 1
 
 ### 5.2 Phase A (`#20`) — Foundation & First Verified Balkan Packs
 
-- **Shipped Locales:**
-  1. `en` (English — canonical source ARB, 100% key coverage).
-  2. `sr-Latn` (Serbian Latin) — first verified Balkan pack.
-  3. `sr-Cyrl` (Serbian Cyrillic) — second verified Balkan pack (shares grammar/plural structure with `sr-Latn` and validates dual-script switching + `sr_Cyrl -> sr` `intl` formatting normalization from Day 1).
-  4. *(Optional in Phase A only if explicitly owner-reviewed)*: `hr` / `bs` — otherwise deferred to Phase B Batch 1.
+- **Shipped ARB Bundles:**
+  1. `app_en.arb` — English canonical source (`Locale('en')`, 100% key coverage).
+  2. `app_sr.arb` — Verified Serbian **Cyrillic** base bundle (required by `gen_l10n_types.dart` whenever `app_sr_Latn.arb` exists; exposed in UI as `Српски (ћирилица)` / `sr-Cyrl`, mapped internally to `Locale('sr')` and `intlLocale: 'sr'`).
+  3. `app_sr_Latn.arb` — Verified Serbian **Latin** bundle (exposed in UI as `Srpski (latinica)` / `sr-Latn`, mapped to `Locale.fromSubtags(languageCode: 'sr', scriptCode: 'Latn')` and `intlLocale: 'sr_Latn'`).
+  4. *(Optional in Phase A only if explicitly owner-reviewed)*: `hr` / `bs` — otherwise deferred to Phase B Wave 1.
 - **Core Infrastructure Delivered in `#20`:**
-  - `app/lib/l10n/` ARB setup + `l10n.yaml` + `flutter_localizations` + `intl`.
-  - `FormatService` (`app/lib/core/l10n/format_service.dart`) handling currency, decimal/thousands, percentage, and date/time formatting across `en`, `sr-Latn`, `sr-Cyrl`, plus `RSD` and `EUR`.
-  - Reactive locale switching in `ErwinApp` with persisted preference and deterministic fallback chains (§1.2).
-  - Automated ARB key-parity and ICU validation tests in `app/test/`.
+  - `app/lib/l10n/` ARB setup + `l10n.yaml` + `package:material_ui/material_ui.dart` & `flutter_localizations` + `intl`.
+  - `FormatService` (`app/lib/core/l10n/format_service.dart`) handling currency (`RSD`, `EUR`), decimal/thousands, percentage, and date/time formatting with reproducible prefix/suffix spacing (§3.1–§3.2).
+  - Reactive locale switching in `ErwinApp` with persisted preference, separate `{uiLocale, intlLocale, regionCode}` resolution, and clean fallback to `en` for all unshipped locales (§1.2).
+  - Automated ARB key-parity, placeholder-parity, and ICU rendered-output tests in `app/test/`.
 
 ### 5.3 Phase B (`#39` and follow-up small PRs) — Prioritized Regional Packs
 
 Add **strictly one verified pack at a time** (or at most 2–3 closely related owner-reviewed packs per PR, splitting larger waves into separate PRs):
 
-1. **Wave 1 (Ex-YU Latin & Montenegrin Fallback):** `hr` (Croatian), `bs` (Bosnian), and verified `cnr` / `sr-ME` fallback routing (`EUR` default for `ME`).
-2. **Wave 2 (4-Form Slavic & South Cyrillic):** `sl` (Slovenian — validates 4-form `one/two/few/other` pluralization), `mk` (Macedonian), `bg` (Bulgarian — validates NBSP grouping and `EUR`/`BGN` formatting).
-3. **Wave 3 (Non-Slavic Balkan):** `sq` (Albanian), `ro` (Romanian — validates `one/few/other` with `de`), `el` (Greek — validates Greek script typography and tonos search folding).
+1. **Wave 1 (Ex-YU Latin & Script/Region Aliases):** `hr` (Croatian), `bs` (Bosnian), plus verified Montenegrin (`cnr` / `sr-ME` -> `sr-Latn` / `sr-Cyrl` with `regionCode: ME` -> `EUR`) and Bosnian Cyrillic (`bs-Cyrl` -> `sr` with `regionCode: BA` -> `BAM`) routing.
+2. **Wave 2 (4-Form Slavic & South Cyrillic):** `sl` (Slovenian — validates 4-form `one/two/few/other` pluralization and Unicode minus `\u2212`), `mk` (Macedonian), `bg` (Bulgarian — validates NBSP grouping, `EUR` default, and legacy `BGN` formatting).
+3. **Wave 3 (Non-Slavic Balkan):** `sq` (Albanian — with `sq-XK -> EUR` vs `sq-AL -> ALL`), `ro` (Romanian — validates `one/few/other` with `de` and `0` -> `few` vs `=0` override), `el` (Greek — validates Greek typography and tonos/final-sigma search folding).
 
 ### 5.4 Automated QA Gate Checklist (Mandatory Before Marking Any Locale Supported)
 
@@ -304,9 +348,9 @@ A locale pack may only be added to `ErwinApp.supportedLocales` and the Profile l
 
 - [ ] **100% ARB Key Parity:** Automated test verifies the locale's ARB file contains every key present in `app_en.arb` with zero missing keys, zero empty values, and zero untranslated placeholder markers.
 - [ ] **Zero Placeholder Mismatches:** Every `{placeholder}` name and type in the translated string matches `app_en.arb` metadata (`@key.placeholders`) exactly.
-- [ ] **ICU Syntax & Plural Validation:** `flutter gen-l10n` succeeds with zero warnings/errors, and unit tests invoke every pluralized getter across boundary counts (`0, 1, 2, 3, 4, 5, 11, 12, 14, 19, 20, 21, 22, 100, 101, 102, 103, 104, 111`) for the locale's CLDR rule.
-- [ ] **`FormatService` Unit Tests:** Verified assertions for currency (`RSD`, `EUR`, and the locale's local currency), decimal separator, thousands separator (`.` vs `\u00A0` vs `,`), trailing-dot date format, and 24h clock behavior.
-- [ ] **Unicode Search Normalization Tests:** All applicable test cases from §4.3 (diacritics + cross-script Cyrillic/Latin/Greek) pass for the new locale's character set.
+- [ ] **ICU Syntax & Rendered-Output Plural Assertions:** `flutter gen-l10n` succeeds with zero warnings/errors, and unit tests **assert the exact rendered string / selected plural form** across boundary counts (`0, 1, 2, 3, 4, 5, 11, 12, 14, 19, 20, 21, 22, 100, 101, 102, 103, 104, 111`) for the locale's CLDR rule (never merely calling getters without asserting output).
+- [ ] **`FormatService` Unit Tests:** Exact string assertions for currency (`RSD`, `EUR`, and the locale's local currency), decimal separator, thousands separator (`.` vs `\u00A0` vs `,`), negative sign (`-` vs `\u2212` for `hr`/`sl`), trailing-dot date format, U+202F native skeleton handling, and hour-cycle precedence (§3.2).
+- [ ] **Unicode Search Normalization Tests:** All applicable test vectors from §4.3 (19 vectors including NFC/NFD equivalence, diacritics, uniform alternates, multi-token matching, and cross-script Cyrillic/Latin/Greek) pass.
 - [ ] **Layout Overflow Widget Tests (String Expansion Resilience):** Slavic, Greek, Romanian, and German-length UI copy expands **30–40%** over English. Widget smoke tests render the navigation shell and key screens in the new locale at:
   - **Standard mobile:** `390dp` width × `1.3x` `TextScaler.linear(1.3)`
   - **Narrow mobile:** `360dp` width × `1.3x` `TextScaler.linear(1.3)`
