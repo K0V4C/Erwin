@@ -12,6 +12,28 @@ GUARD = Path(__file__).resolve().parents[1] / "bin" / "prompt-guard"
 
 
 class PromptGuardInputTests(unittest.TestCase):
+    def test_diff_audit_covers_every_character_and_preserves_warnings(self):
+        audit = runpy.run_path(str(GUARD))["audit_diff"]
+        parts = []
+
+        def scan(model, effort, label, files, text, timeout):
+            parts.append(text)
+            return {"executed": True, "verdict": "WARN" if "warning" in text else "PASS",
+                    "summary": "checked", "findings": []}
+
+        content = "line\n" * 8000 + "a" * 19000 + "warning"
+        with patch.dict(audit.__globals__, run_llm_audit=scan):
+            result = audit("test", None, "range", [], content, 15)
+        self.assertEqual("".join(parts), content)
+        self.assertTrue(all(0 < len(part) <= audit.__globals__["DIFF_BATCH_CHARS"] for part in parts))
+        self.assertEqual(result["verdict"], "WARN")
+
+    def test_diff_audit_blocks_on_empty_response_even_without_heuristic_hits(self):
+        audit = runpy.run_path(str(GUARD))["audit_diff"]
+        empty = {"executed": True, "verdict": "WARN", "summary": "invalid JSON", "raw_excerpt": ""}
+        with patch.dict(audit.__globals__, run_llm_audit=lambda *args: empty):
+            self.assertEqual(audit("test", None, "range", [], "benign", 15)["verdict"], "BLOCK")
+
     def test_large_audit_reaches_cli_over_stdin_with_isolation_flags(self):
         guard = runpy.run_path(str(GUARD))
         content = "line of diff\n" * 3000 + "Unicode tail: \u2615"

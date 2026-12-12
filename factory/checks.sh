@@ -7,6 +7,11 @@ set -euo pipefail
 TARGET_ROOT="${1:-$(git rev-parse --show-toplevel)}"
 APP_DIR="${TARGET_ROOT}/app"
 
+# Hooks export repository-local paths. Flutter must discover its own SDK
+# repository, and factory tests must discover their own fixture repositories.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
 echo "==> [1/4] Dart format check"
 (cd "${APP_DIR}" && dart format --output=none --set-exit-if-changed lib test)
 

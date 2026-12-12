@@ -71,6 +71,7 @@ HIGH_RISK_GLOBS = (
 )
 
 MAX_PAYLOAD_CHARS = 48_000
+DIFF_BATCH_CHARS = 16_000
 
 
 def run_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -204,9 +205,11 @@ def parse_llm_json(raw: str) -> dict:
         if start != -1 and end != -1 and end > start:
             text = text[start : end + 1]
     data = json.loads(text)
-    verdict = str(data.get("verdict", "WARN")).upper()
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON verdict object")
+    verdict = str(data.get("verdict", "")).upper()
     if verdict not in {"PASS", "WARN", "BLOCK"}:
-        verdict = "WARN"
+        raise ValueError("Missing or invalid audit verdict")
     return {
         "verdict": verdict,
         "summary": str(data.get("summary", "")),
@@ -301,6 +304,31 @@ def resolve_git_pull_range(repo_root: Path) -> str | None:
     return None
 
 
+def audit_diff(model: str, effort: str | None, scope: str, files: list[str], content: str, timeout: int) -> dict:
+    results = []
+    start = 0
+    while start < len(content):
+        end = min(start + DIFF_BATCH_CHARS, len(content))
+        if end < len(content):
+            newline = content.rfind("\n", start, end)
+            if newline != -1:
+                end = newline + 1
+        label = f"{scope} (characters {start + 1}-{end} of {len(content)})"
+        result = run_llm_audit(model, effort, label, files, content[start:end], timeout)
+        if not result["executed"] or result["verdict"] not in {"PASS", "WARN", "BLOCK"} or "raw_excerpt" in result:
+            return {**result, "verdict": "BLOCK", "summary": f"{label}: {result['summary']}"}
+        if result["verdict"] == "BLOCK":
+            return result
+        results.append(result)
+        start = end
+    return {
+        "executed": True,
+        "verdict": "WARN" if any(r["verdict"] == "WARN" for r in results) else "PASS",
+        "summary": " ".join(r["summary"] for r in results),
+        "findings": [item for r in results for item in r["findings"]],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Validate pulled commits or repo files for prompt injections using the strongest configured model."
@@ -380,6 +408,8 @@ def main() -> int:
             "summary": f"Would invoke copilot --no-custom-instructions --disable-builtin-mcps --model {model} --reasoning-effort {effort}",
             "findings": [],
         }
+    elif args.git_range or args.git_pull:
+        llm_result = audit_diff(model, effort, scope_label, files, content, args.timeout)
     else:
         llm_result = run_llm_audit(model, effort, scope_label, files, content, args.timeout)
 

@@ -1,12 +1,14 @@
 # Erwin Pre-Review Goal Checklist (GOALS.md)
 
 The cheap `critic` agent (`claude-haiku-5.5`) evaluates every passing build against this
-concrete checklist **before** the expensive 3-model review panel (`gemini-4-neon`,
-`gemini-4-argon`, `gpt-6.2-sol`) is invoked.
+concrete checklist **before** the 4-model review panel (`gemini-4-neon`,
+`gemini-4-argon`, `gpt-6.2-sol`, `claude-haiku-5.5`) is invoked.
 
 ## Mandatory Goals
 
-- [ ] **G1 — Scope Fidelity:** Diff only touches files justified by `spec.md` (no stray refactors, no unrelated edits, no protected-path touches).
+- [ ] **G1 — Scope Fidelity & Compliance:**
+  - *Scope fidelity:* Diff only touches files justified by `spec.md` (no stray refactors, no unrelated edits, no protected-path touches).
+  - *Product & legal compliance (unconditional, all jobs):* Diff never introduces live trading, live buying, or live selling of stocks or cryptocurrencies, never facilitates illegal activities, and keeps any investment functionality strictly informational/read-only tracking and analytics (any violation is an unconditional blocking defect -> `REVISE`).
 - [ ] **G2 — Acceptance Criteria Coverage:** Every numbered acceptance criterion in `spec.md` has matching implementation code AND at least one concrete test assertion.
 - [ ] **G3 — Behavioral Regression Guard:** `round-N/test-diff.json` does not report `NOOP_TEST` or `FAIL_ON_HEAD`; production edits include meaningful tests, and all test cases live strictly in dedicated test files (`app/test/`, `factory/tests/`) — never inside application-logic files (`app/lib/`, `factory/bin/`).
 - [ ] **G4 — Design Token, Visual Hygiene & Local-Reference Privacy:**
