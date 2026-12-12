@@ -50,6 +50,26 @@ final class _ExpenseCodec implements EntityCodec<_ExpenseRecord> {
   }
 }
 
+final class _ReusingMapCodec implements EntityCodec<_ExpenseRecord> {
+  final Map<String, Object?> _buffer = <String, Object?>{};
+
+  @override
+  Map<String, Object?> toJson(_ExpenseRecord entity) {
+    _buffer
+      ..clear()
+      ..['id'] = entity.id.toJson()
+      ..['minorUnits'] = entity.amount.minorUnits
+      ..['currency'] = entity.amount.currency.code
+      ..['date'] = entity.date.toJson()
+      ..['note'] = entity.note;
+    return _buffer;
+  }
+
+  @override
+  _ExpenseRecord fromJson(Map<String, Object?> json) =>
+      const _ExpenseCodec().fromJson(json);
+}
+
 final class _FailNextWriteBackend implements StorageBackend {
   _FailNextWriteBackend(this.inner);
 
@@ -157,6 +177,41 @@ void main() {
         expect((await repo.getAll()).length, 2);
       },
     );
+
+    test('saveAll defensively snapshots each encoded record when codec reuses a mutable map', () async {
+      final store = LocalStore.inMemory();
+      await store.open();
+
+      final repo = LocalEntityRepository<_ExpenseRecord>(
+        store: store,
+        collection: 'expenses',
+        codec: _ReusingMapCodec(),
+      );
+
+      final id1 = EntityId.parse('01J9Z000000000000000000011');
+      final id2 = EntityId.parse('01J9Z000000000000000000012');
+      await repo.saveAll(<EntityId, _ExpenseRecord>{
+        id1: _ExpenseRecord(
+          id: id1,
+          amount: const Money.fromMinorUnits(100, CurrencyCode.eur),
+          date: LocalDate(2026, 12, 1),
+          note: 'First',
+        ),
+        id2: _ExpenseRecord(
+          id: id2,
+          amount: const Money.fromMinorUnits(250, CurrencyCode.rsd),
+          date: LocalDate(2026, 12, 2),
+          note: 'Second',
+        ),
+      });
+
+      final first = await repo.getById(id1);
+      final second = await repo.getById(id2);
+      expect(first!.note, 'First');
+      expect(first.amount, const Money.fromMinorUnits(100, CurrencyCode.eur));
+      expect(second!.note, 'Second');
+      expect(second.amount, const Money.fromMinorUnits(250, CurrencyCode.rsd));
+    });
 
     test(
       'saveAll({}) enforces store lifecycle state without writing',

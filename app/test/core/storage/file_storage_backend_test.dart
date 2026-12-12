@@ -218,70 +218,6 @@ void main() {
       }
     });
 
-    test('rejects symlink storage target on read and write', () async {
-      final dir = await createTempDir();
-      final outsideFile = File(
-        '${dir.path}${Platform.pathSeparator}other.json',
-      );
-      await outsideFile.writeAsString('{}');
-
-      final linkPath =
-          '${dir.path}${Platform.pathSeparator}${FileStorageBackend.defaultFileName}';
-      try {
-        await Link(linkPath).create(outsideFile.path);
-      } on FileSystemException {
-        if (Platform.isWindows) {
-          markTestSkipped(
-            'Symlink creation requires elevated privileges on Windows.',
-          );
-          return;
-        }
-        rethrow;
-      }
-
-      final backend = FileStorageBackend(directory: dir);
-      await expectLater(backend.readRaw(), throwsA(isA<StorageIoError>()));
-      await expectLater(
-        backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
-        throwsA(isA<StorageIoError>()),
-      );
-      expect(await outsideFile.readAsString(), '{}');
-    });
-
-    test('rejects redirected symlinked parent directory on read and write', () async {
-      final root = await createTempDir();
-      final outsideDir = Directory(
-        '${root.path}${Platform.pathSeparator}outside',
-      );
-      await outsideDir.create();
-      final outsideFile = File(
-        '${outsideDir.path}${Platform.pathSeparator}${FileStorageBackend.defaultFileName}',
-      );
-      await outsideFile.writeAsString('{"outside":true}');
-
-      final symlinkDirPath =
-          '${root.path}${Platform.pathSeparator}redirected_parent';
-      try {
-        await Link(symlinkDirPath).create(outsideDir.path);
-      } on FileSystemException {
-        if (Platform.isWindows) {
-          markTestSkipped(
-            'Directory symlink creation requires elevated privileges on Windows.',
-          );
-          return;
-        }
-        rethrow;
-      }
-
-      final backend = FileStorageBackend(directory: Directory(symlinkDirPath));
-      await expectLater(backend.readRaw(), throwsA(isA<StorageIoError>()));
-      await expectLater(
-        backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
-        throwsA(isA<StorageIoError>()),
-      );
-      expect(await outsideFile.readAsString(), '{"outside":true}');
-    });
-
     test('rejects non-regular directory at storage target path on read and write', () async {
       final dir = await createTempDir();
       final targetDir = Directory(
@@ -298,42 +234,282 @@ void main() {
       expect(await targetDir.exists(), isTrue);
     });
 
-    test('failed directory lookup propagates StoragePermissionError instead of returning null or initializing fresh store', () async {
-      if (Platform.isWindows) {
-        markTestSkipped('POSIX chmod 000 permission test is POSIX-only.');
-        return;
+    test('failed directory lookup propagates StoragePermissionError across POSIX and Windows without initializing fresh store', () async {
+      final cases = <({bool isWindows, int osCode, String label})>[
+        (isWindows: false, osCode: 13, label: 'POSIX EACCES'),
+        (isWindows: true, osCode: 5, label: 'Windows ERROR_ACCESS_DENIED'),
+      ];
+
+      for (final testCase in cases) {
+        final backend = FileStorageBackend(
+          isWindows: testCase.isWindows,
+          directoryResolver: () async {
+            throw FileSystemException(
+              'Permission denied',
+              '/restricted/erwin',
+              OSError('Denied', testCase.osCode),
+            );
+          },
+        );
+
+        await expectLater(
+          backend.readRaw(),
+          throwsA(isA<StoragePermissionError>()),
+          reason:
+              '${testCase.label} must throw StoragePermissionError, not return null',
+        );
+
+        final store = LocalStore(backend: backend);
+        await expectLater(
+          store.open(),
+          throwsA(isA<StoragePermissionError>()),
+          reason:
+              '${testCase.label} must fail LocalStore.open without fresh init',
+        );
+        expect(store.isOpen, isFalse);
       }
-      // Skip if running as root where chmod 000 does not deny access.
-      final uidResult = await Process.run('id', <String>['-u']);
-      if (uidResult.stdout.toString().trim() == '0') {
-        markTestSkipped('Running as root bypasses chmod 000 checks.');
-        return;
+    });
+
+    test('verifies Darwin (macOS/iOS) and Android system-root alias rules while rejecting user symlinks', () async {
+      Future<Uint8List?> runAliasCheck({
+        required String dirPath,
+        required bool isDarwin,
+        required bool isAndroid,
+        required Map<String, FileSystemEntityType> types,
+        required Map<String, String> linkTargets,
+      }) {
+        final backend = FileStorageBackend(
+          directory: Directory(dirPath),
+          isWindows: false,
+          isDarwin: isDarwin,
+          isAndroid: isAndroid,
+          entityTypeResolver: (String path, {required bool followLinks}) async {
+            return types[path] ?? FileSystemEntityType.notFound;
+          },
+          linkTargetResolver: (String path) async {
+            final resolved = linkTargets[path];
+            if (resolved != null) {
+              return resolved;
+            }
+            throw FileSystemException(
+              'No such file or directory',
+              path,
+              const OSError('ENOENT', 2),
+            );
+          },
+        );
+        return backend.readRaw();
       }
 
-      final root = await createTempDir();
-      final lockedDir = Directory(
-        '${root.path}${Platform.pathSeparator}locked',
+      // Darwin (macOS/iOS): /var -> /private/var, /tmp -> /private/tmp, /etc -> /private/etc allowed.
+      for (final rootAlias in <String>['/var', '/tmp', '/etc']) {
+        final result = await runAliasCheck(
+          dirPath: '$rootAlias/mobile/Containers/app',
+          isDarwin: true,
+          isAndroid: false,
+          types: <String, FileSystemEntityType>{
+            rootAlias: FileSystemEntityType.link,
+            '$rootAlias/mobile': FileSystemEntityType.directory,
+            '$rootAlias/mobile/Containers': FileSystemEntityType.directory,
+          },
+          linkTargets: <String, String>{rootAlias: '/private$rootAlias'},
+        );
+        expect(result, isNull);
+      }
+
+      // Darwin: /var resolving to an unexpected target is rejected.
+      await expectLater(
+        runAliasCheck(
+          dirPath: '/var/mobile/app',
+          isDarwin: true,
+          isAndroid: false,
+          types: <String, FileSystemEntityType>{
+            '/var': FileSystemEntityType.link,
+          },
+          linkTargets: <String, String>{'/var': '/attacker/var'},
+        ),
+        throwsA(isA<StorageIoError>()),
       );
-      await lockedDir.create();
-      addTearDown(() async {
-        await Process.run('chmod', <String>['700', lockedDir.path]);
-      });
 
-      final chmodResult = await Process.run('chmod', <String>[
-        '000',
-        lockedDir.path,
-      ]);
-      expect(chmodResult.exitCode, 0);
+      // Darwin: user-controlled symlinked child under /var/mobile is rejected.
+      await expectLater(
+        runAliasCheck(
+          dirPath: '/var/mobile/user_link/app',
+          isDarwin: true,
+          isAndroid: false,
+          types: <String, FileSystemEntityType>{
+            '/var': FileSystemEntityType.link,
+            '/var/mobile': FileSystemEntityType.directory,
+            '/var/mobile/user_link': FileSystemEntityType.link,
+          },
+          linkTargets: <String, String>{
+            '/var': '/private/var',
+            '/var/mobile/user_link': '/outside',
+          },
+        ),
+        throwsA(isA<StorageIoError>()),
+      );
 
-      final backend = FileStorageBackend(directory: lockedDir);
+      // Android: /data/data -> /data/user/0 and /data/data -> /data/data allowed.
+      for (final target in <String>['/data/user/0', '/data/data']) {
+        final result = await runAliasCheck(
+          dirPath: '/data/data/com.erwin.app/files',
+          isDarwin: false,
+          isAndroid: true,
+          types: <String, FileSystemEntityType>{
+            '/data': FileSystemEntityType.directory,
+            '/data/data': FileSystemEntityType.link,
+            '/data/data/com.erwin.app': FileSystemEntityType.directory,
+          },
+          linkTargets: <String, String>{'/data/data': target},
+        );
+        expect(result, isNull);
+      }
+
+      // Android: /data/data -> /evil and user symlink under /data/data are rejected.
+      await expectLater(
+        runAliasCheck(
+          dirPath: '/data/data/com.erwin.app/files',
+          isDarwin: false,
+          isAndroid: true,
+          types: <String, FileSystemEntityType>{
+            '/data': FileSystemEntityType.directory,
+            '/data/data': FileSystemEntityType.link,
+          },
+          linkTargets: <String, String>{'/data/data': '/mnt/evil'},
+        ),
+        throwsA(isA<StorageIoError>()),
+      );
+      await expectLater(
+        runAliasCheck(
+          dirPath: '/data/data/com.erwin.app/evil_link',
+          isDarwin: false,
+          isAndroid: true,
+          types: <String, FileSystemEntityType>{
+            '/data': FileSystemEntityType.directory,
+            '/data/data': FileSystemEntityType.link,
+            '/data/data/com.erwin.app': FileSystemEntityType.directory,
+            '/data/data/com.erwin.app/evil_link': FileSystemEntityType.link,
+          },
+          linkTargets: <String, String>{
+            '/data/data': '/data/user/0',
+            '/data/data/com.erwin.app/evil_link': '/sdcard/evil',
+          },
+        ),
+        throwsA(isA<StorageIoError>()),
+      );
+
+      // Non-Darwin/non-Android (Linux): neither /var nor /data/data symlinks are exempted.
+      await expectLater(
+        runAliasCheck(
+          dirPath: '/var/app',
+          isDarwin: false,
+          isAndroid: false,
+          types: <String, FileSystemEntityType>{
+            '/var': FileSystemEntityType.link,
+          },
+          linkTargets: <String, String>{'/var': '/private/var'},
+        ),
+        throwsA(isA<StorageIoError>()),
+      );
+      await expectLater(
+        runAliasCheck(
+          dirPath: '/data/data/com.erwin.app',
+          isDarwin: false,
+          isAndroid: false,
+          types: <String, FileSystemEntityType>{
+            '/data': FileSystemEntityType.directory,
+            '/data/data': FileSystemEntityType.link,
+          },
+          linkTargets: <String, String>{'/data/data': '/data/user/0'},
+        ),
+        throwsA(isA<StorageIoError>()),
+      );
+    });
+
+    test('rejects dot and parent-traversal directory segments before creating directories', () async {
+      final root = await createTempDir();
+      final traversalPaths = <String>[
+        '${root.path}${Platform.pathSeparator}missing${Platform.pathSeparator}..${Platform.pathSeparator}escaped',
+        '${root.path}${Platform.pathSeparator}.${Platform.pathSeparator}sub',
+      ];
+
+      for (final badPath in traversalPaths) {
+        final backend = FileStorageBackend(directory: Directory(badPath));
+        await expectLater(backend.readRaw(), throwsA(isA<StorageIoError>()));
+        await expectLater(
+          backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
+          throwsA(isA<StorageIoError>()),
+        );
+      }
+
+      expect(await root.list().toList(), isEmpty);
+    });
+
+    test('enforces maxPayloadBytes on disk reads without modifying file and rejects oversized writes', () async {
+      final dir = await createTempDir();
+
+      expect(
+        () => FileStorageBackend(directory: dir, maxPayloadBytes: 0),
+        throwsArgumentError,
+      );
+      expect(
+        () => FileStorageBackend(directory: dir, maxPayloadBytes: -1),
+        throwsArgumentError,
+      );
+
+      final backend = FileStorageBackend(directory: dir, maxPayloadBytes: 64);
+
+      // Oversized write fails before creating or mutating any file.
+      await expectLater(
+        backend.writeRaw(Uint8List(65)),
+        throwsA(isA<StorageIoError>()),
+      );
+      final file = File(
+        '${dir.path}${Platform.pathSeparator}${FileStorageBackend.defaultFileName}',
+      );
+      expect(await file.exists(), isFalse);
+
+      // Oversized real file on disk fails with StorageCorruptionError and remains untouched.
+      final oversizedBytes = Uint8List.fromList(List<int>.filled(128, 0x41));
+      await file.writeAsBytes(oversizedBytes);
+
       await expectLater(
         backend.readRaw(),
-        throwsA(isA<StoragePermissionError>()),
+        throwsA(isA<StorageCorruptionError>()),
+      );
+      final store = LocalStore(backend: backend);
+      await expectLater(store.open(), throwsA(isA<StorageCorruptionError>()));
+      expect(await file.readAsBytes(), equals(oversizedBytes));
+    });
+
+    test('rejects storage target that appears concurrently during notFound validation', () async {
+      final dir = await createTempDir();
+      final canonicalDir = await dir.resolveSymbolicLinks();
+      final targetPath =
+          '$canonicalDir${Platform.pathSeparator}${FileStorageBackend.defaultFileName}';
+
+      final backend = FileStorageBackend(
+        directory: dir,
+        entityTypeResolver: (String path, {required bool followLinks}) async {
+          if (path == targetPath) {
+            return FileSystemEntityType.notFound;
+          }
+          return FileSystemEntity.type(path, followLinks: followLinks);
+        },
+        linkTargetResolver: (String path) async {
+          if (path == targetPath) {
+            // Simulate a file/link appearing concurrently after notFound.
+            return targetPath;
+          }
+          return Directory(path).resolveSymbolicLinks();
+        },
       );
 
-      final store = LocalStore(backend: backend);
-      await expectLater(store.open(), throwsA(isA<StoragePermissionError>()));
-      expect(store.isOpen, isFalse);
+      await expectLater(
+        backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
+        throwsA(isA<StorageIoError>()),
+      );
     });
   });
 }

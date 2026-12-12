@@ -8,6 +8,7 @@ const int kCurrentStorageSchemaVersion = 1;
 const int kMaxRecordKeyLength = 128;
 const int kMaxFileNameLength = 128;
 const int kMaxJsonNestingDepth = 32;
+const int kMaxRawJsonNestingDepth = 128;
 const int kMaxStoragePayloadBytes = 32 * 1024 * 1024;
 
 final RegExp _collectionNamePattern = RegExp(r'^[a-z][a-z0-9_]{0,63}$');
@@ -148,10 +149,10 @@ Object? cloneJsonValue(Object? value, {int depth = 0}) {
       'JSON value exceeds maximum nesting depth of $kMaxJsonNestingDepth.',
     );
   }
-  if (value == null || value is bool || value is int || value is String) {
+  if (value == null || value is bool || value is String) {
     return value;
   }
-  if (value is double) {
+  if (value is num) {
     if (value.isNaN || value.isInfinite) {
       throw ArgumentError('JSON numbers must be finite.');
     }
@@ -270,6 +271,8 @@ final class StorageSnapshot {
         cause: error,
       );
     }
+
+    _assertJsonNestingDepthWithinLimit(text);
 
     final Object? decoded;
     try {
@@ -395,6 +398,45 @@ final class StorageSnapshot {
       updatedAtUtc: parsedUpdatedAt.toUtc(),
       collections: validatedCollections,
     );
+  }
+}
+
+/// Performs an iterative O(N) pre-parse scan to reject excessively nested JSON
+/// containers before `jsonDecode`, preventing JS/VM stack overflows on corrupt
+/// payloads while remaining high enough for future schema versions.
+void _assertJsonNestingDepthWithinLimit(
+  String text, {
+  int maxDepth = kMaxRawJsonNestingDepth,
+}) {
+  var depth = 0;
+  var inString = false;
+  var escaped = false;
+  for (var i = 0; i < text.length; i++) {
+    final c = text.codeUnitAt(i);
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == 0x5c) {
+        escaped = true;
+      } else if (c == 0x22) {
+        inString = false;
+      }
+      continue;
+    }
+    if (c == 0x22) {
+      inString = true;
+    } else if (c == 0x7b || c == 0x5b) {
+      depth++;
+      if (depth > maxDepth) {
+        throw const StorageCorruptionError(
+          'Persisted store exceeds maximum JSON nesting depth.',
+        );
+      }
+    } else if (c == 0x7d || c == 0x5d) {
+      if (depth > 0) {
+        depth--;
+      }
+    }
   }
 }
 

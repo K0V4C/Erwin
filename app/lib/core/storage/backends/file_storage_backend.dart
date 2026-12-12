@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import '../storage_backend.dart';
@@ -10,6 +11,11 @@ typedef StorageFileReplacer = Future<void> Function(
   File tempFile,
   String targetPath,
 );
+typedef StorageEntityTypeResolver = Future<FileSystemEntityType> Function(
+  String path, {
+  required bool followLinks,
+});
+typedef StorageLinkTargetResolver = Future<String> Function(String path);
 
 /// Native filesystem [StorageBackend] using atomic temp-file + flush + rename.
 final class FileStorageBackend implements StorageBackend {
@@ -17,14 +23,32 @@ final class FileStorageBackend implements StorageBackend {
     Directory? directory,
     StorageDirectoryResolver? directoryResolver,
     this.fileName = defaultFileName,
+    this.maxPayloadBytes = kMaxStoragePayloadBytes,
     this._replaceFile,
     bool? isWindows,
+    bool? isDarwin,
+    bool? isAndroid,
+    StorageEntityTypeResolver? entityTypeResolver,
+    StorageLinkTargetResolver? linkTargetResolver,
   }) : _directory = directory,
        _directoryResolver = directoryResolver,
-       _isWindows = isWindows ?? Platform.isWindows {
+       _isWindows = isWindows ?? Platform.isWindows,
+       _isDarwin = isDarwin ?? (Platform.isMacOS || Platform.isIOS),
+       _isAndroid = isAndroid ?? Platform.isAndroid,
+       _entityType = entityTypeResolver ?? FileSystemEntity.type,
+       _resolveSymlinks =
+           linkTargetResolver ??
+           ((String path) => Directory(path).resolveSymbolicLinks()) {
     if (directory == null && directoryResolver == null) {
       throw ArgumentError(
         'Either directory or directoryResolver must be provided.',
+      );
+    }
+    if (maxPayloadBytes <= 0) {
+      throw ArgumentError.value(
+        maxPayloadBytes,
+        'maxPayloadBytes',
+        'Maximum payload size must be greater than zero.',
       );
     }
     validateStorageFileName(fileName);
@@ -32,7 +56,7 @@ final class FileStorageBackend implements StorageBackend {
 
   static const String defaultFileName = 'erwin_store.json';
 
-  static int _tempFileSequence = 0;
+  static final Random _secureRandom = Random.secure();
 
   // POSIX: EPERM (1), EACCES (13), EROFS (30).
   static const Set<int> _posixPermissionErrorCodes = <int>{1, 13, 30};
@@ -46,18 +70,29 @@ final class FileStorageBackend implements StorageBackend {
   // Windows: ERROR_FILE_NOT_FOUND (2), ERROR_PATH_NOT_FOUND (3).
   static const Set<int> _windowsNotFoundErrorCodes = <int>{2, 3};
 
-  // Standard macOS root symlinks (/var -> /private/var, etc.) used by system temp.
-  static const Set<String> _macOsSystemRootAliases = <String>{
+  // Standard macOS/iOS root symlinks (/var -> /private/var, etc.).
+  static const Set<String> _darwinSystemRootAliases = <String>{
     '/var',
     '/tmp',
     '/etc',
   };
 
+  // Standard Android /data/data alias targets.
+  static const Set<String> _androidDataAliasTargets = <String>{
+    '/data/user/0',
+    '/data/data',
+  };
+
   final Directory? _directory;
   final StorageDirectoryResolver? _directoryResolver;
   final String fileName;
+  final int maxPayloadBytes;
   final StorageFileReplacer? _replaceFile;
   final bool _isWindows;
+  final bool _isDarwin;
+  final bool _isAndroid;
+  final StorageEntityTypeResolver _entityType;
+  final StorageLinkTargetResolver _resolveSymlinks;
 
   @override
   Future<Uint8List?> readRaw() async {
@@ -67,7 +102,7 @@ final class FileStorageBackend implements StorageBackend {
 
       final String canonicalDir;
       try {
-        canonicalDir = await dir.resolveSymbolicLinks();
+        canonicalDir = await _resolveSymlinks(dir.path);
       } on FileSystemException catch (error) {
         if (_isNotFoundError(error)) {
           return null;
@@ -75,10 +110,7 @@ final class FileStorageBackend implements StorageBackend {
         throw _mapFileSystemException(error, operation: 'read');
       }
 
-      final dirType = await FileSystemEntity.type(
-        canonicalDir,
-        followLinks: false,
-      );
+      final dirType = await _entityType(canonicalDir, followLinks: false);
       if (dirType != FileSystemEntityType.directory) {
         throw const StorageIoError(
           'Storage directory path is not a directory.',
@@ -87,10 +119,7 @@ final class FileStorageBackend implements StorageBackend {
       }
 
       final targetPath = _joinPath(canonicalDir, fileName);
-      final entityType = await FileSystemEntity.type(
-        targetPath,
-        followLinks: false,
-      );
+      final entityType = await _entityType(targetPath, followLinks: false);
       if (entityType == FileSystemEntityType.link) {
         throw const StorageIoError(
           'Refusing to read symbolic link at storage target.',
@@ -116,16 +145,49 @@ final class FileStorageBackend implements StorageBackend {
       }
 
       try {
-        final resolvedTarget = await File(targetPath).resolveSymbolicLinks();
+        final postOpenType = await _entityType(targetPath, followLinks: false);
+        if (postOpenType != FileSystemEntityType.file) {
+          throw const StorageIoError(
+            'Storage target is not a regular file.',
+            operation: 'read',
+          );
+        }
+        final resolvedTarget = await _resolveSymlinks(targetPath);
         if (resolvedTarget != targetPath) {
           throw const StorageIoError(
             'Refusing to read redirected storage target.',
             operation: 'read',
           );
         }
+
         final length = await raf.length();
-        final bytes = await raf.read(length);
-        return Uint8List.fromList(bytes);
+        if (length > maxPayloadBytes) {
+          throw const StorageCorruptionError(
+            'Persisted store exceeds maximum allowed payload size.',
+          );
+        }
+
+        final builder = BytesBuilder(copy: false);
+        var totalBytes = 0;
+        const chunkSize = 64 * 1024;
+        while (true) {
+          final remainingBudget = (maxPayloadBytes + 1) - totalBytes;
+          final toRead = remainingBudget < chunkSize
+              ? remainingBudget
+              : chunkSize;
+          final chunk = await raf.read(toRead);
+          if (chunk.isEmpty) {
+            break;
+          }
+          totalBytes += chunk.length;
+          if (totalBytes > maxPayloadBytes) {
+            throw const StorageCorruptionError(
+              'Persisted store exceeds maximum allowed payload size.',
+            );
+          }
+          builder.add(chunk);
+        }
+        return builder.takeBytes();
       } finally {
         await raf.close();
       }
@@ -144,6 +206,13 @@ final class FileStorageBackend implements StorageBackend {
 
   @override
   Future<void> writeRaw(Uint8List bytes) async {
+    if (bytes.length > maxPayloadBytes) {
+      throw const StorageIoError(
+        'Storage payload exceeds maximum allowed payload size.',
+        operation: 'write',
+      );
+    }
+
     File? tempFile;
     var committed = false;
 
@@ -153,20 +222,17 @@ final class FileStorageBackend implements StorageBackend {
 
       String canonicalDir;
       try {
-        canonicalDir = await dir.resolveSymbolicLinks();
+        canonicalDir = await _resolveSymlinks(dir.path);
       } on FileSystemException catch (error) {
         if (!_isNotFoundError(error)) {
           throw _mapFileSystemException(error, operation: 'write');
         }
-        await dir.create(recursive: true);
+        await _createDirectoryStepByStep(dir.path);
         await _assertNoSymlinkedPathComponents(dir.path, operation: 'write');
-        canonicalDir = await dir.resolveSymbolicLinks();
+        canonicalDir = await _resolveSymlinks(dir.path);
       }
 
-      final dirType = await FileSystemEntity.type(
-        canonicalDir,
-        followLinks: false,
-      );
+      final dirType = await _entityType(canonicalDir, followLinks: false);
       if (dirType != FileSystemEntityType.directory) {
         throw const StorageIoError(
           'Storage directory path is not a directory.',
@@ -180,12 +246,20 @@ final class FileStorageBackend implements StorageBackend {
       tempFile = await _createExclusiveTempFile(canonicalDir);
       final raf = await tempFile.open(mode: FileMode.writeOnly);
       try {
+        await _assertContainedRegularTempFile(
+          tempFile.path,
+          canonicalDir: canonicalDir,
+        );
         await raf.writeFrom(bytes);
         await raf.flush();
       } finally {
         await raf.close();
       }
 
+      await _assertContainedRegularTempFile(
+        tempFile.path,
+        canonicalDir: canonicalDir,
+      );
       await _assertRegularFileOrAbsent(targetPath, operation: 'write');
 
       final replacer = _replaceFile;
@@ -220,18 +294,54 @@ final class FileStorageBackend implements StorageBackend {
     return _directoryResolver!();
   }
 
+  void _assertNoRelativeSegments(String dirPath, {required String operation}) {
+    final segments = _isWindows
+        ? dirPath.split(RegExp(r'[/\\]'))
+        : dirPath.split('/');
+    for (final segment in segments) {
+      if (segment == '.' || segment == '..') {
+        throw StorageIoError(
+          'Storage directory path must not contain relative traversal segments.',
+          operation: operation,
+        );
+      }
+    }
+  }
+
+  String _absolutePath(String dirPath) {
+    if (!_isWindows && dirPath.startsWith('/')) {
+      return dirPath;
+    }
+    return Directory(dirPath).absolute.path;
+  }
+
+  Future<bool> _isAllowedSystemRootAlias(String prefix) async {
+    if (_isDarwin && _darwinSystemRootAliases.contains(prefix)) {
+      final resolved = await _resolveSymlinks(prefix);
+      return resolved == '/private$prefix';
+    }
+    if (_isAndroid && prefix == '/data/data') {
+      final resolved = await _resolveSymlinks(prefix);
+      return _androidDataAliasTargets.contains(resolved);
+    }
+    return false;
+  }
+
   Future<void> _assertNoSymlinkedPathComponents(
     String dirPath, {
     required String operation,
   }) async {
-    final absPath = Directory(dirPath).absolute.path;
+    _assertNoRelativeSegments(dirPath, operation: operation);
+    final absPath = _absolutePath(dirPath);
+    _assertNoRelativeSegments(absPath, operation: operation);
+
     final prefixes = _pathPrefixes(absPath);
     for (final prefix in prefixes) {
-      if (Platform.isMacOS && _macOsSystemRootAliases.contains(prefix)) {
-        continue;
-      }
-      final type = await FileSystemEntity.type(prefix, followLinks: false);
+      final type = await _entityType(prefix, followLinks: false);
       if (type == FileSystemEntityType.link) {
+        if (await _isAllowedSystemRootAlias(prefix)) {
+          continue;
+        }
         throw StorageIoError(
           'Refusing to traverse symbolic link in storage directory path.',
           operation: operation,
@@ -249,9 +359,47 @@ final class FileStorageBackend implements StorageBackend {
     }
   }
 
+  Future<void> _createDirectoryStepByStep(String dirPath) async {
+    _assertNoRelativeSegments(dirPath, operation: 'write');
+    final absPath = _absolutePath(dirPath);
+    _assertNoRelativeSegments(absPath, operation: 'write');
+
+    final prefixes = _pathPrefixes(absPath);
+    for (final prefix in prefixes) {
+      final type = await _entityType(prefix, followLinks: false);
+      if (type == FileSystemEntityType.directory) {
+        continue;
+      }
+      if (type == FileSystemEntityType.link) {
+        if (await _isAllowedSystemRootAlias(prefix)) {
+          continue;
+        }
+        throw const StorageIoError(
+          'Refusing to traverse symbolic link in storage directory path.',
+          operation: 'write',
+        );
+      }
+      if (type == FileSystemEntityType.notFound) {
+        await Directory(prefix).create(recursive: false);
+        final createdType = await _entityType(prefix, followLinks: false);
+        if (createdType != FileSystemEntityType.directory) {
+          throw const StorageIoError(
+            'Created storage directory component is not a directory.',
+            operation: 'write',
+          );
+        }
+        continue;
+      }
+      throw const StorageIoError(
+        'Storage directory path contains a non-directory component.',
+        operation: 'write',
+      );
+    }
+  }
+
   List<String> _pathPrefixes(String absPath) {
     final prefixes = <String>[];
-    if (Platform.isWindows) {
+    if (_isWindows) {
       final normalized = absPath.replaceAll('/', r'\');
       final segments = normalized.split(r'\');
       if (segments.isEmpty) {
@@ -281,14 +429,38 @@ final class FileStorageBackend implements StorageBackend {
     return prefixes;
   }
 
+  Future<void> _assertContainedRegularTempFile(
+    String tempPath, {
+    required String canonicalDir,
+  }) async {
+    final resolvedDir = await _resolveSymlinks(canonicalDir);
+    if (resolvedDir != canonicalDir) {
+      throw const StorageIoError(
+        'Storage directory was redirected during write.',
+        operation: 'write',
+      );
+    }
+    final type = await _entityType(tempPath, followLinks: false);
+    if (type != FileSystemEntityType.file) {
+      throw const StorageIoError(
+        'Temporary storage file is no longer a regular file.',
+        operation: 'write',
+      );
+    }
+    final resolvedTemp = await _resolveSymlinks(tempPath);
+    if (resolvedTemp != tempPath) {
+      throw const StorageIoError(
+        'Refusing to write to redirected temporary storage file.',
+        operation: 'write',
+      );
+    }
+  }
+
   Future<void> _assertRegularFileOrAbsent(
     String targetPath, {
     required String operation,
   }) async {
-    final targetType = await FileSystemEntity.type(
-      targetPath,
-      followLinks: false,
-    );
+    final targetType = await _entityType(targetPath, followLinks: false);
     if (targetType == FileSystemEntityType.link) {
       throw StorageIoError(
         'Refusing to overwrite symbolic link at storage target.',
@@ -303,7 +475,7 @@ final class FileStorageBackend implements StorageBackend {
       );
     }
     if (targetType == FileSystemEntityType.file) {
-      final resolvedTarget = await File(targetPath).resolveSymbolicLinks();
+      final resolvedTarget = await _resolveSymlinks(targetPath);
       if (resolvedTarget != targetPath) {
         throw StorageIoError(
           'Refusing to overwrite redirected storage target.',
@@ -315,35 +487,30 @@ final class FileStorageBackend implements StorageBackend {
 
     // Confirm genuine absence rather than a masked permission/lookup failure.
     try {
-      await File(targetPath).resolveSymbolicLinks();
+      await _resolveSymlinks(targetPath);
     } on FileSystemException catch (error) {
       if (_isNotFoundError(error)) {
         return;
       }
       throw _mapFileSystemException(error, operation: operation);
     }
+    throw StorageIoError(
+      'Storage target appeared concurrently during validation.',
+      operation: operation,
+    );
   }
 
   Future<File> _createExclusiveTempFile(String canonicalDir) async {
     const maxAttempts = 4;
     for (var attempt = 0; attempt < maxAttempts; attempt++) {
-      final uniqueSuffix =
-          '$pid.${DateTime.now().microsecondsSinceEpoch}.${_tempFileSequence++}';
-      final candidate = File(
-        _joinPath(canonicalDir, '.$fileName.$uniqueSuffix.tmp'),
-      );
+      final token = _randomHexToken(16);
+      final candidate = File(_joinPath(canonicalDir, '.$fileName.$token.tmp'));
       try {
         await candidate.create(exclusive: true);
-        final createdType = await FileSystemEntity.type(
+        await _assertContainedRegularTempFile(
           candidate.path,
-          followLinks: false,
+          canonicalDir: canonicalDir,
         );
-        if (createdType != FileSystemEntityType.file) {
-          throw const StorageIoError(
-            'Created temporary storage file is not a regular file.',
-            operation: 'write',
-          );
-        }
         return candidate;
       } on FileSystemException catch (error) {
         if (attempt + 1 < maxAttempts && _isAlreadyExistsError(error)) {
@@ -356,6 +523,16 @@ final class FileStorageBackend implements StorageBackend {
       'Unable to allocate exclusive temporary storage file.',
       operation: 'write',
     );
+  }
+
+  static String _randomHexToken(int byteCount) {
+    final buffer = StringBuffer();
+    for (var i = 0; i < byteCount; i++) {
+      buffer.write(
+        _secureRandom.nextInt(256).toRadixString(16).padLeft(2, '0'),
+      );
+    }
+    return buffer.toString();
   }
 
   bool _isNotFoundError(FileSystemException error) {
@@ -379,7 +556,7 @@ final class FileStorageBackend implements StorageBackend {
   }
 
   String _joinPath(String dirPath, String childName) {
-    final sep = Platform.pathSeparator;
+    final sep = _isWindows ? r'\' : '/';
     if (dirPath.endsWith(sep) || dirPath.endsWith('/')) {
       return '$dirPath$childName';
     }
@@ -388,7 +565,8 @@ final class FileStorageBackend implements StorageBackend {
 
   Future<void> _bestEffortDelete(File file) async {
     try {
-      if (await file.exists()) {
+      final type = await _entityType(file.path, followLinks: false);
+      if (type == FileSystemEntityType.file) {
         await file.delete();
       }
     } on Object {

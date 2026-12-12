@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import '../storage_backend.dart';
 import '../storage_error.dart';
+import '../storage_snapshot.dart';
 
 /// Synchronous string key-value primitive implemented by browser `localStorage`
 /// on Web and by lightweight fakes in Dart VM unit tests.
@@ -17,6 +18,7 @@ final class KeyValueStorageBackend implements StorageBackend {
   KeyValueStorageBackend({
     required this._store,
     this.storageKey = defaultStorageKey,
+    this.maxPayloadBytes = kMaxStoragePayloadBytes,
   }) {
     if (storageKey.isEmpty) {
       throw ArgumentError.value(
@@ -25,12 +27,20 @@ final class KeyValueStorageBackend implements StorageBackend {
         'Storage key must not be empty.',
       );
     }
+    if (maxPayloadBytes <= 0) {
+      throw ArgumentError.value(
+        maxPayloadBytes,
+        'maxPayloadBytes',
+        'Maximum payload size must be greater than zero.',
+      );
+    }
   }
 
   static const String defaultStorageKey = 'erwin.local_store.v1';
 
   final KeyValueStore _store;
   final String storageKey;
+  final int maxPayloadBytes;
 
   @override
   Future<Uint8List?> readRaw() async {
@@ -42,7 +52,20 @@ final class KeyValueStorageBackend implements StorageBackend {
       if (raw.isEmpty) {
         return Uint8List(0);
       }
-      return Uint8List.fromList(utf8.encode(raw));
+      // Every UTF-16 code unit encodes to >= 1 UTF-8 byte, so length > cap
+      // guarantees the UTF-8 byte length also exceeds maxPayloadBytes.
+      if (raw.length > maxPayloadBytes) {
+        throw const StorageCorruptionError(
+          'Persisted store exceeds maximum allowed payload size.',
+        );
+      }
+      final encoded = utf8.encode(raw);
+      if (encoded.length > maxPayloadBytes) {
+        throw const StorageCorruptionError(
+          'Persisted store exceeds maximum allowed payload size.',
+        );
+      }
+      return encoded;
     } on StorageError {
       rethrow;
     } on Object catch (error) {
@@ -52,6 +75,13 @@ final class KeyValueStorageBackend implements StorageBackend {
 
   @override
   Future<void> writeRaw(Uint8List bytes) async {
+    if (bytes.length > maxPayloadBytes) {
+      throw const StorageIoError(
+        'Storage payload exceeds maximum allowed payload size.',
+        operation: 'write',
+      );
+    }
+
     final String encoded;
     try {
       encoded = utf8.decode(bytes, allowMalformed: false);

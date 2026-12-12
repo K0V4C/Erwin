@@ -846,5 +846,54 @@ void main() {
       expect(store.schemaVersion, 1);
       expect((await store.get('notes', 'n1'))!['note'], 'ok');
     });
+
+    test('rejects deeply nested JSON payloads (> kMaxJsonNestingDepth and 5000 containers) with StorageCorruptionError without wiping bytes', () async {
+      String nestedArrays(int depth) => '${'[' * depth}0${']' * depth}';
+      String nestedObjects(int depth) => '${'{"a":' * depth}0${'}' * depth}';
+
+      final moderateOverflow = Uint8List.fromList(
+        utf8.encode(
+          '{"format":"erwin.local_store","schemaVersion":1,'
+          '"updatedAtUtc":"2026-12-12T18:00:00.000Z",'
+          '"collections":{"notes":{"n1":{"deep":${nestedArrays(kMaxJsonNestingDepth + 8)}}}}}',
+        ),
+      );
+      final extremeArrayDepth = Uint8List.fromList(
+        utf8.encode(nestedArrays(5000)),
+      );
+      final extremeObjectDepth = Uint8List.fromList(
+        utf8.encode(nestedObjects(5000)),
+      );
+
+      for (final payload in <Uint8List>[
+        moderateOverflow,
+        extremeArrayDepth,
+        extremeObjectDepth,
+      ]) {
+        final backend = InMemoryStorageBackend(initialBytes: payload);
+        final store = LocalStore(backend: backend);
+        await expectLater(store.open(), throwsA(isA<StorageCorruptionError>()));
+        expect(store.isOpen, isFalse);
+        expect(backend.rawBytesSnapshot, equals(payload));
+      }
+
+      // Control: bracket/brace characters inside JSON strings do not count toward nesting depth.
+      final bracketString = '${'[' * 500}\\"${'{' * 500}';
+      final controlPayload = Uint8List.fromList(
+        utf8.encode(
+          '{"format":"erwin.local_store","schemaVersion":1,'
+          '"updatedAtUtc":"2026-12-12T18:00:00.000Z",'
+          '"collections":{"notes":{"n1":{"text":"$bracketString"}}}}',
+        ),
+      );
+      final controlStore = LocalStore(
+        backend: InMemoryStorageBackend(initialBytes: controlPayload),
+      );
+      await controlStore.open();
+      expect(
+        (await controlStore.get('notes', 'n1'))!['text'],
+        '${'[' * 500}"${'{' * 500}',
+      );
+    });
   });
 }

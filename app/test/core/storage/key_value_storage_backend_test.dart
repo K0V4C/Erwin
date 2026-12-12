@@ -91,12 +91,66 @@ void main() {
       expect(kv.data[KeyValueStorageBackend.defaultStorageKey], '{"ok":true}');
     });
 
-    test('rejects empty storageKey', () {
+    test('rejects empty storageKey and non-positive maxPayloadBytes', () {
       expect(
         () =>
             KeyValueStorageBackend(store: _FakeKeyValueStore(), storageKey: ''),
         throwsArgumentError,
       );
+      expect(
+        () => KeyValueStorageBackend(
+          store: _FakeKeyValueStore(),
+          maxPayloadBytes: 0,
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => KeyValueStorageBackend(
+          store: _FakeKeyValueStore(),
+          maxPayloadBytes: -5,
+        ),
+        throwsArgumentError,
+      );
     });
+
+    test(
+      'enforces maxPayloadBytes symmetrically on readRaw and writeRaw',
+      () async {
+        final kv = _FakeKeyValueStore();
+        final backend = KeyValueStorageBackend(store: kv, maxPayloadBytes: 16);
+
+        await expectLater(
+          backend.writeRaw(
+            Uint8List.fromList(utf8.encode('12345678901234567')),
+          ),
+          throwsA(isA<StorageIoError>()),
+        );
+        expect(
+          kv.data.containsKey(KeyValueStorageBackend.defaultStorageKey),
+          isFalse,
+        );
+
+        // Oversized UTF-8 persisted entry fails readRaw with StorageCorruptionError without wiping.
+        const oversized = '0123456789abcdefX';
+        kv.data[KeyValueStorageBackend.defaultStorageKey] = oversized;
+        await expectLater(
+          backend.readRaw(),
+          throwsA(isA<StorageCorruptionError>()),
+        );
+        expect(kv.data[KeyValueStorageBackend.defaultStorageKey], oversized);
+
+        // Multi-byte UTF-8 entry whose char length <= 16 but UTF-8 byte length > 16.
+        const multiByteOversized = '€€€€€€'; // 6 chars, 18 UTF-8 bytes
+        kv.data[KeyValueStorageBackend.defaultStorageKey] = multiByteOversized;
+        await expectLater(
+          backend.readRaw(),
+          throwsA(isA<StorageCorruptionError>()),
+        );
+        expect(
+          kv.data[KeyValueStorageBackend.defaultStorageKey],
+          multiByteOversized,
+        );
+      },
+    );
   });
 }
