@@ -22,3 +22,11 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Context:** Issue #78 removed the retired high-cost Claude model across factory config, skills, agents, and tests, routed model-based classification (intake) to claude-haiku-5.5, and added a Claude council opinion slot in review_panel while keeping factory/bin/* scripts unmodified.
 - **Options:** 1) Add haiku (claude-haiku-5.5, high) as a 4th mandatory parallel review_panel slot alongside gemini, argon, and sol without touching protected factory/bin/* scripts; 2) Modify protected factory/bin/route and factory/bin/job to support an optional opt-in review_panel flag.
 - **Choice:** Option 1: Add haiku (claude-haiku-5.5, high) as the 4th mandatory review_panel slot and route steps.intake to claude-haiku-5.5 (medium), keeping gemini-4-neon for primary reasoning/security steps and leaving factory/bin/* untouched.
+
+## D-003: Offline-first atomic JSON-envelope LocalStore with thin StorageBackend adapters and InheritedWidget DI
+- **Date:** 2026-12-12T22:04:40+00:00
+- **Job:** issue-19-6e24044dbdb7416cac564bdae19a3fc9
+- **Status:** accepted
+- **Context:** Issue #19 required an offline-first local storage engine, deterministic forward schema migrations, atomic persistence, typed corruption/permission errors, and DI wiring working across all 6 Flutter platforms (Android, iOS, macOS, Linux, Windows, Web) with minimal dependencies and Syncthing-safe future compatibility (#21).
+- **Options:** 1) Pure-Dart atomic JSON-envelope LocalStore behind a 2-method StorageBackend interface (FileStorageBackend + path_provider on native, dart:js_interop KeyValueStorageBackend on Web, InMemoryStorageBackend in tests) with AppStorage/StorageScope InheritedWidget DI; 2) SQLite/Drift with FFI + WASM workers and third-party DI (get_it/riverpod).
+- **Choice:** Option 1: Maximizes shared cross-platform Dart code, avoids native SQLite/WASM/codegen build complexity across 6 targets, guarantees atomic temp-file+flush+rename commits without raw live SQLite WAL files, adds only first-party path_provider, and keeps DI zero-dependency and widget-tree scoped.
