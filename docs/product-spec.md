@@ -9,6 +9,7 @@
 - **Cloud-gated by explicit owner confirmation:** No cloud provider (Supabase or Firebase) is selected or provisioned, no cloud SDK is added to `app/pubspec.yaml`, and no live external API integration is implemented until the owner explicitly confirms setup via [`docs/cloud-setup.html`](cloud-setup.html).
 - **Honest engineering & financial accuracy:** Currency-safe arithmetic, explicit calendar boundaries, transparent conflict handling, reproducible fixtures, and zero speculative claims (no fake "conflict-free" live DB syncing, no false "globally optimal greedy settlement" claims, and no custom cryptography).
 - **Strict product & legal compliance:** Erwin must **never** implement live trading, live buying, or live selling of stocks or cryptocurrencies, and must **never** facilitate illegal activities. Investment features remain strictly informational/read-only tracking and analytics.
+- **Security & zero-knowledge baseline:** Ongoing attack-resilience controls, zero-knowledge/operator-unreadable storage target policy (not yet implemented), secure account-recovery flows, and periodic audit requirements are defined in [`docs/security.md`](security.md) (`Related: #74`).
 
 ## 2. Current Application Baseline
 
