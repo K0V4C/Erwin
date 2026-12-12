@@ -88,7 +88,19 @@ cd app && flutter run -d linux   # or -d chrome / -d macos / -d windows
 ## Engineering Rules
 
 - Keep changes focused on the current task; do not edit unrelated files.
+- Keep code changes simple and straightforward — do not overcomplicate implementations.
+- Keep code easily human-readable; if code is hard to follow, refactor it until it reads clearly.
+- Keep variable names human-readable and simple, not overly verbose.
+- Prioritize early returns (guard clauses) over nested `if` statements.
+- Add comments **only** when the code itself does not already explain what it does thoroughly.
+- Avoid unnecessary code duplication (duplication without a clear reason is an anti-pattern), and share as much Flutter logic as possible across all target platforms (`android`, `ios`, `macos`, `linux`, `windows`, `web`).
+- Keep test cases in separate test files (e.g., under `app/test/` or `factory/tests/`); never place tests in the same files as application logic.
 - Apply Ponytail smallest-complete-change / YAGNI discipline (see `/ponytail`, `/ponytail-review`, `/ponytail-audit`, `/ponytail-debt`, `/ponytail-help`): prefer the smallest complete diff and reuse existing codebase patterns without speculative abstractions, while never cutting `./factory/checks.sh`, behavioral tests, security, accessibility, isolated worktrees, `protected_paths`, or the mandatory 3-model review panel.
+- **No live trading or illegal activity:** Erwin must never implement live trading, live buying, or live selling of crypto or stocks, and must never facilitate illegal activities. Investments remain strictly informational tracking and analytics.
+- **Background tracking persistence:** Store background tracking data using whichever local persistence format is optimal for the task (local database, CSV, or an optimal hybrid).
+- **Azure-ready app abstractions only:** Cloud services Erwin lacks will live on **Microsoft Azure**. Design clean app-side interfaces and communication boundaries so Azure backends can be plugged in later, without provisioning or setting up Azure infrastructure yourself.
+- **Ongoing security, zero-knowledge DB storage & account flows:** Erwin must be resilient to common and uncommon attacks (including SQL injection via strict parameterized queries, input validation, path/CSV/XSS/CSRF/IDOR hardening) with ongoing periodic security audits throughout development. User accounts and synced financial data must follow database & cryptographic best practices (Argon2id salted unretrievable passwords, vetted AEAD client-side encryption) so neither `@K0V4C` nor `@TeodorDjelic` can ever read user data or obtain passwords, while still supporting secure **password reset** and **email change** flows (see `#74`).
+- **App/infrastructure cost tracking & mandatory human review on cost-spike risk:** Track expected app/cloud/API/CI cost impact explicitly in `spec.md`, `build.md`, and PR descriptions (alongside factory AI token/USD spend via `./factory/bin/usage` and `factory/metrics/`). If **any** PR or change could cause the app's operating, cloud (Azure), third-party API, database/storage/egress, polling/fan-out, or CI/CD **price to spike**, the factory **MUST** flag the cost-spike risk on the PR, never auto-merge, and **require explicit human review and approval from `@K0V4C` / `@TeodorDjelic`**.
 - Never weaken, skip, or delete tests to make checks pass.
 - Do not modify `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`) during feature jobs.
 - Follow strict Dart analysis (`flutter analyze --fatal-infos`) and `dart format`.

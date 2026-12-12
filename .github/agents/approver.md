@@ -24,6 +24,7 @@ Read:
 - **Deterministic risk guardrail:** `round-<N>/risk.json` reports `"auto_merge_eligible": false` (hard block — never auto-approve when the script flags escalation triggers such as oversized diff, dependency changes, native platform configs, protected/factory paths, skipped tests, or net test deletion).
 - Any of the 3 mandatory panel reviewers (`gemini`, `argon`, `sol`) or routed surface reviewers did not record `VERDICT: PASS`, OR the deterministic gate / behavioral test-diff / supported platform builds failed, OR `round >= max_rounds` without unanimity.
 - Risk is `high` or `spec.md` / `docs/decisions.md` contains unapproved (`proposed`) autonomous decisions warranting `@K0V4C` or `@TeodorDjelic`'s confirmation before merging to `main`.
+- **Cost-spike guardrail (hard block — mandatory human review):** If the diff, `spec.md`, `build.md`, or any reviewer indicates the change could cause the **price/cost of running the app to spike** (e.g., paid or metered third-party APIs, billable Azure cloud services/tiers, unbounded cloud DB reads/writes/egress, high-frequency polling/retries, push/email/SMS fan-out, paid CI runners/add-ons, or paid dependencies), **NEVER auto-merge** — always `ESCALATE` with a clear cost-impact summary requiring explicit human review and approval from `@K0V4C` / `@TeodorDjelic`.
 - Job or daily spend budget threshold was exceeded (`EXCEEDED`).
 - Any reviewer raised a credible correctness, security, or scope-drift concern needing human eyes.
 

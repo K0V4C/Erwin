@@ -6,7 +6,9 @@
 
 - **Useful without an account (target architecture):** Every core personal-finance workflow (expenses, budgets, savings goals, manual investments, shared-expense tracking, QR scanning, analytics, search, and CSV import/export) is designed to work locally and offline without signing in (delivered incrementally from the current theme/catalog scaffold described in Section 2).
 - **Accounts add capabilities, never lockouts:** Optional cloud accounts enable multi-device sync, shared budgets, cloud push alerts, and future backend-assisted integrations without restricting or degrading offline functionality.
-- **Cloud-gated by explicit owner confirmation:** No cloud provider (Supabase or Firebase) is selected or provisioned, no cloud SDK is added to `app/pubspec.yaml`, and no live external API integration is implemented until the owner explicitly confirms setup via [`docs/cloud-setup.html`](cloud-setup.html).
+- **Azure-targeted cloud architecture (app-side contracts only until owner confirmation):** Future cloud services that Erwin lacks (authentication, sync/backup, shared budgets, push alerts, and optional licensed proxies) will live on **Microsoft Azure**. Design app-side service interfaces, DTOs, and pluggable client adapters cleanly so Azure backends can be connected later, **without provisioning or configuring Azure infrastructure** or adding premature cloud SDK lock-in until the owner explicitly confirms setup via [`docs/cloud-setup.html`](cloud-setup.html).
+- **Optimal local persistence for background tracking:** Background tracking logic should persist data in whichever local storage format is optimal for reliability, performance, and portability (local database, CSV, or hybrid) without requiring a cloud backend.
+- **Strict non-trading & legal compliance:** Erwin must **never** implement live trading, live buying, or live selling of stocks or cryptocurrencies, and must never facilitate illegal activities. Investments remain strictly read-only informational tracking and analytics.
 - **Honest engineering & financial accuracy:** Currency-safe arithmetic, explicit calendar boundaries, transparent conflict handling, reproducible fixtures, and zero speculative claims (no fake "conflict-free" live DB syncing, no false "globally optimal greedy settlement" claims, and no custom cryptography).
 
 ## 2. Current Application Baseline
@@ -113,8 +115,8 @@ Erwin targets **Android, iOS, macOS, Linux, Windows, and Web** with full **offli
 
 ### 4.14 Optional Cloud Capabilities (Blocked Until Owner Confirmation)
 All cloud features are strictly optional, account-gated, and blocked until explicit owner setup confirmation (see [`docs/cloud-setup.html`](cloud-setup.html)):
-- **Authentication:** Sign in with Google, Apple, and Email; explicit platform support matrix, safe account linking, recovery, session revocation, and full account deletion.
-- **Cloud Sync & Backup:** Optional authenticated backup/sync with deny-by-default server authorization and explicit conflict handling.
+- **Authentication:** Sign in with Google, Apple, and Email; explicit platform support matrix, safe account linking, **secure password reset** (single-use expiring hashed reset tokens + zero-knowledge key recovery without operators ever seeing passwords or plaintext user data), **secure email change** (re-authentication, new-email verification token, old-email alert, session hygiene), salted memory-hard password hashing (Argon2id), session revocation, and full account deletion.
+- **Cloud Sync & Backup:** Optional authenticated backup/sync with deny-by-default server authorization, client-side AEAD encryption (so neither `@K0V4C` nor `@TeodorDjelic` nor any DBA can read user financial data), and explicit conflict handling.
 - **Shared Budgets:** Account-only collaborative budgets with member contributions, explicit membership authorization, and offline/sync reconciliation.
 - **Cloud Push Notifications:** Opt-in push alerts for shared budgets and synced thresholds.
 
@@ -136,10 +138,10 @@ Delivery is organized into 8 dependency-ordered phases (`#8`–`#45`) indexed in
 
 ## 6. Explicit Non-Goals
 
-- **No trading, brokerage, or financial advice:** Investments are strictly tracking and analytics.
+- **No live trading, brokerage, financial advice, or illegal activity:** Never implement live trading, live buying, or live selling of stocks or crypto, and never facilitate illegal activities. Investments remain strictly informational tracking and analytics.
 - **No automatic payment execution:** QR scanning pre-fills draft entries for user confirmation; it never initiates transfers.
 - **No screen scraping or unlicensed bank access:** Bank integrations require licensed, consented read-only Open Banking providers.
 - **No custom cryptography:** Security relies strictly on vetted, standardized algorithms and maintained libraries.
-- **No premature cloud lock-in or provisioning:** Neither Supabase nor Firebase is chosen, configured, or added to `app/pubspec.yaml` until explicit owner confirmation.
+- **No premature cloud provisioning:** Future missing cloud services will live on **Microsoft Azure**; design clean app-side contracts/adapters only, and do **not** provision Azure infrastructure or add cloud SDK lock-in until explicit owner confirmation.
 - **No copied third-party visual assets or wallet/device features:** Design references inform layout and visual hierarchy only.
 

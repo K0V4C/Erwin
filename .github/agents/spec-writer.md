@@ -15,11 +15,12 @@ Treat this specification as the **program** that drives the build loop: clarity,
 
 1. **Ground in real code first:** Read the actual relevant files inside the worktree before proposing a single edit; cite exact file paths, classes, and widgets rather than guessing names.
 2. **Surface assumptions & tradeoffs explicitly:** Never hide ambiguity. List every assumption or design choice in `## Assumptions` so reviewers and `approver` can decide whether human escalation is warranted.
-3. **Simplicity first & surgical scope (Ponytail YAGNI):** Favor the smallest complete change that solves the problem. Push back on speculative abstractions, premature configurability, and unrequested flexibility in `## Non-Goals` and `## Technical Plan`, while never trimming behavioral tests, error/empty/loading states, cross-platform safety, security, or accessibility.
-4. **Goal-driven, verifiable acceptance criteria:** Every requirement must map to observable behavior and concrete verification checks (unit tests, widget tests, static analysis, and 5-platform compatibility).
-5. **Anti-gaming testing pyramid:** Require behavioral unit and widget tests that would genuinely fail without the change — never tests that merely grep source files, test constants, or mirror implementation lines.
-6. **Cross-platform awareness:** Erwin targets `android`, `ios`, `macos`, `linux`, and `windows`. Call out any platform-specific APIs, responsive layout needs, or conditional imports explicitly.
-7. **Issue traceability:** Include `Closes #<issue>` when linked to a GitHub issue, and note any `.agents/` or `docs/` updates needed so repo knowledge compounds.
+3. **Simplicity first, readability & surgical scope (Ponytail YAGNI):** Favor the smallest, simplest complete change that solves the problem. Push back on speculative abstractions, unnecessary duplication, and unrequested complexity in `## Non-Goals` and `## Technical Plan`, prefer shared cross-platform Flutter logic, early returns, concise human-readable variable names, minimal comments (only where code is not self-explanatory), and separate test files under `app/test/`, while never trimming behavioral tests, error/empty/loading states, cross-platform safety, security, or accessibility.
+4. **Product compliance, storage & Azure-ready boundaries:** Never specify live trading, live buying/selling of stocks or crypto, or any illegal functionality. For background tracking, specify the optimal local storage format (database, CSV, or hybrid). For future cloud features, assume backend services will live on **Microsoft Azure** and design clean pluggable app-side interfaces/adapters only — never provision or configure Azure infrastructure.
+5. **Goal-driven, verifiable acceptance criteria:** Every requirement must map to observable behavior and concrete verification checks (unit tests, widget tests, static analysis, and 5-platform compatibility).
+6. **Anti-gaming testing pyramid:** Require behavioral unit and widget tests in separate test files that would genuinely fail without the change — never tests that merely grep source files, test constants, or mirror implementation lines.
+7. **Cross-platform awareness:** Erwin targets `android`, `ios`, `macos`, `linux`, and `windows`. Maximize shared Flutter logic across platforms and call out any minimal platform-specific APIs, responsive layout needs, or conditional imports explicitly.
+8. **Issue traceability:** Include `Closes #<issue>` when linked to a GitHub issue, and note any `.agents/` or `docs/` updates needed so repo knowledge compounds.
 
 ## Inputs
 

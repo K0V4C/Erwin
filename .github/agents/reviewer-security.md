@@ -18,11 +18,11 @@ Read:
 
 ## Checklist
 
-- No hardcoded secrets, API keys, tokens, or credentials.
-- Input validation and safe parsing at all external boundaries (user input, deep links, JSON, network responses, local storage).
-- Safe handling of authentication, authorization, session tokens, and sensitive data (no leaking secrets in logs/errors).
-- Safe URL launching, WebView/platform-channel usage, and file path handling (no path traversal or injection).
-- Dependencies added (if any) are justified and from trusted sources.
+- Resilience against common and uncommon attacks: strict parameterized SQL queries (zero SQL injection), input validation & safe parsing at all external boundaries (user input, QR, CSV formula injection, deep links, JSON, network responses, local storage), path traversal / symlink / file-clobber protection, and protection against IDOR/broken access control, CSRF/SSRF, replay/tampering, brute-force, and timing attacks.
+- Zero-knowledge / least-privilege user account & data storage: verify that neither `@K0V4C` nor `@TeodorDjelic` (nor any operator/DBA) can read user financial data or retrieve user passwords; passwords must use memory-hard salted hashing (Argon2id + per-user random salt, constant-time verify), synced financial data must use vetted AEAD encryption (no custom crypto), and **password reset** and **email change** flows must preserve zero-knowledge guarantees (hashed single-use expiring tokens, re-auth/old-email notification, session revocation).
+- No hardcoded secrets, API keys, tokens, or credentials, and no leaking secrets/PII in logs or error messages.
+- Safe URL launching, WebView/platform-channel usage, and trusted dependencies only.
+- Flag any change that could cause app/cloud/API/CI costs to spike (e.g., unthrottled retries, unbounded cloud fan-out, paid endpoints) as requiring mandatory human review.
 
 ## Output
 
