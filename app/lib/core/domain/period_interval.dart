@@ -256,6 +256,16 @@ final class CustomFixedInterval extends PeriodInterval {
   String toString() => 'CustomFixedInterval($start..$end)';
 }
 
+/// Overflow-safe mathematical floor division `floor(dividend / divisor)` for
+/// positive [divisor].
+BigInt _floorDiv(BigInt dividend, BigInt divisor) {
+  assert(divisor > BigInt.zero);
+  if (dividend >= BigInt.zero) {
+    return dividend ~/ divisor;
+  }
+  return -((-dividend + divisor - BigInt.one) ~/ divisor);
+}
+
 /// Recurring fixed-day-length interval (covers N-day and N-week periods)
 /// anchored to [anchorStart].
 final class CustomRecurringDaysInterval extends PeriodInterval {
@@ -274,14 +284,13 @@ final class CustomRecurringDaysInterval extends PeriodInterval {
 
   @override
   PeriodRange periodContaining(LocalDate date) {
-    final minOffset = anchorStart.daysUntil(LocalDate.min);
-    final maxOffset = anchorStart.daysUntil(LocalDate.max);
-    final offsetDays = anchorStart.daysUntil(date);
-    final periodIndex = offsetDays >= 0
-        ? offsetDays ~/ lengthDays
-        : -((-offsetDays + lengthDays - 1) ~/ lengthDays);
-    final rawStartOffset = periodIndex * lengthDays;
-    final rawEndOffset = rawStartOffset + lengthDays - 1;
+    final minOffset = BigInt.from(anchorStart.daysUntil(LocalDate.min));
+    final maxOffset = BigInt.from(anchorStart.daysUntil(LocalDate.max));
+    final offsetDays = BigInt.from(anchorStart.daysUntil(date));
+    final length = BigInt.from(lengthDays);
+    final periodIndex = _floorDiv(offsetDays, length);
+    final rawStartOffset = periodIndex * length;
+    final rawEndOffset = rawStartOffset + length - BigInt.one;
     final clampedStartOffset = rawStartOffset < minOffset
         ? minOffset
         : rawStartOffset;
@@ -289,8 +298,8 @@ final class CustomRecurringDaysInterval extends PeriodInterval {
         ? maxOffset
         : rawEndOffset;
     return PeriodRange(
-      start: anchorStart.addDays(clampedStartOffset),
-      end: anchorStart.addDays(clampedEndOffset),
+      start: anchorStart.addDays(clampedStartOffset.toInt()),
+      end: anchorStart.addDays(clampedEndOffset.toInt()),
     );
   }
 
@@ -333,28 +342,34 @@ final class CustomRecurringMonthsInterval extends PeriodInterval {
     }
   }
 
+  static final BigInt _monthsPerYear = BigInt.from(12);
+  static final BigInt _gregorianCycleYears = BigInt.from(400);
+  static final BigInt _minYear = BigInt.from(LocalDate.minYear);
+  static final BigInt _maxYear = BigInt.from(LocalDate.maxYear);
+
   final LocalDate anchorStart;
   final int lengthMonths;
 
-  ({int year, int month, int day}) _rawStartForIndex(int periodIndex) {
-    final totalMonths =
-        anchorStart.year * 12 +
-        (anchorStart.month - 1) +
-        periodIndex * lengthMonths;
-    final targetYear = totalMonths >= 0
-        ? totalMonths ~/ 12
-        : -((-totalMonths + 11) ~/ 12);
-    final targetMonth = totalMonths - targetYear * 12 + 1;
-    final maxDay = LocalDate.daysInMonth(targetYear, targetMonth);
+  ({BigInt year, int month, int day}) _rawStartForIndex(BigInt periodIndex) {
+    final anchorMonths = BigInt.from(
+      anchorStart.year * 12 + (anchorStart.month - 1),
+    );
+    final totalMonths = anchorMonths + periodIndex * BigInt.from(lengthMonths);
+    final targetYear = _floorDiv(totalMonths, _monthsPerYear);
+    final targetMonth = (totalMonths - targetYear * _monthsPerYear).toInt() + 1;
+    final maxDay = LocalDate.daysInMonth(
+      (targetYear % _gregorianCycleYears).toInt(),
+      targetMonth,
+    );
     final clampedDay = anchorStart.day > maxDay ? maxDay : anchorStart.day;
     return (year: targetYear, month: targetMonth, day: clampedDay);
   }
 
   static int _compareDateToRaw(
     LocalDate date,
-    ({int year, int month, int day}) raw,
+    ({BigInt year, int month, int day}) raw,
   ) {
-    final yearCmp = date.year.compareTo(raw.year);
+    final yearCmp = BigInt.from(date.year).compareTo(raw.year);
     if (yearCmp != 0) {
       return yearCmp;
     }
@@ -367,27 +382,31 @@ final class CustomRecurringMonthsInterval extends PeriodInterval {
 
   @override
   PeriodRange periodContaining(LocalDate date) {
-    final monthDiff =
-        (date.year - anchorStart.year) * 12 + (date.month - anchorStart.month);
-    var index = monthDiff >= 0
-        ? monthDiff ~/ lengthMonths
-        : -((-monthDiff + lengthMonths - 1) ~/ lengthMonths);
+    final monthDiff = BigInt.from(
+      (date.year - anchorStart.year) * 12 + (date.month - anchorStart.month),
+    );
+    var index = _floorDiv(monthDiff, BigInt.from(lengthMonths));
 
     while (_compareDateToRaw(date, _rawStartForIndex(index)) < 0) {
-      index -= 1;
+      index -= BigInt.one;
     }
-    while (_compareDateToRaw(date, _rawStartForIndex(index + 1)) >= 0) {
-      index += 1;
+    while (_compareDateToRaw(date, _rawStartForIndex(index + BigInt.one)) >=
+        0) {
+      index += BigInt.one;
     }
 
     final rawStart = _rawStartForIndex(index);
-    final rawNext = _rawStartForIndex(index + 1);
-    final start = rawStart.year < LocalDate.minYear
+    final rawNext = _rawStartForIndex(index + BigInt.one);
+    final start = rawStart.year < _minYear
         ? LocalDate.min
-        : LocalDate(rawStart.year, rawStart.month, rawStart.day);
-    final end = rawNext.year > LocalDate.maxYear
+        : LocalDate(rawStart.year.toInt(), rawStart.month, rawStart.day);
+    final end = rawNext.year > _maxYear
         ? LocalDate.max
-        : LocalDate(rawNext.year, rawNext.month, rawNext.day).addDays(-1);
+        : LocalDate(
+            rawNext.year.toInt(),
+            rawNext.month,
+            rawNext.day,
+          ).addDays(-1);
     return PeriodRange(start: start, end: end);
   }
 

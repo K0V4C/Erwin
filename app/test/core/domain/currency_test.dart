@@ -53,6 +53,32 @@ void main() {
       expect(cad.code, 'CAD');
       expect(cad.minorUnitDigits, 2);
 
+      // Previously omitted valid ISO-4217 fiat currencies
+      final khr = CurrencyCode.parse('khr');
+      expect(khr.code, 'KHR');
+      expect(khr.minorUnitDigits, 2);
+
+      final kgs = CurrencyCode.parse('KGS');
+      expect(kgs.code, 'KGS');
+      expect(kgs.minorUnitDigits, 2);
+
+      final afn = CurrencyCode('AFN', minorUnitDigits: 2);
+      expect(afn.minorUnitDigits, 2);
+
+      final xcg = CurrencyCode.parse('xcg');
+      expect(xcg.code, 'XCG');
+      expect(xcg.minorUnitDigits, 2);
+
+      final zwg = CurrencyCode.parse('ZWG');
+      expect(zwg.minorUnitDigits, 2);
+
+      final uyw = CurrencyCode.parse('uyw');
+      expect(uyw.code, 'UYW');
+      expect(uyw.minorUnitDigits, 4);
+
+      final uyi = CurrencyCode.parse('UYI');
+      expect(uyi.minorUnitDigits, 0);
+
       // Matching explicit minorUnitDigits is accepted
       expect(CurrencyCode('JPY', minorUnitDigits: 0), CurrencyCode.jpy);
     });
@@ -62,7 +88,12 @@ void main() {
       expect(CurrencyCode.lookup('USD'), CurrencyCode.usd);
       expect(CurrencyCode.lookup('krw')?.minorUnitDigits, 0);
       expect(CurrencyCode.lookup('bhd')?.minorUnitDigits, 3);
+      expect(CurrencyCode.lookup('khr')?.minorUnitDigits, 2);
+      expect(CurrencyCode.lookup('kgs')?.minorUnitDigits, 2);
       expect(CurrencyCode.lookup('XYZ'), isNull);
+      // Non-fiat / N.A. ISO-4217 codes remain excluded
+      expect(CurrencyCode.lookup('XAU'), isNull);
+      expect(CurrencyCode.lookup('XXX'), isNull);
     });
 
     test(
@@ -111,7 +142,22 @@ void main() {
       expect(CurrencyCode('EUR').hashCode, CurrencyCode.eur.hashCode);
       expect(CurrencyCode.eur.compareTo(CurrencyCode.usd), lessThan(0));
 
-      for (final code in ['RSD', 'JPY', 'KRW', 'BHD', 'KWD', 'CLF']) {
+      for (final code in [
+        'RSD',
+        'JPY',
+        'KRW',
+        'BHD',
+        'KWD',
+        'CLF',
+        'KHR',
+        'KGS',
+        'AFN',
+        'DZD',
+        'XCG',
+        'ZWG',
+        'UYW',
+        'UYI',
+      ]) {
         final original = CurrencyCode.parse(code);
         final roundTripped = CurrencyCode.fromJson(original.toJson());
         expect(roundTripped, original);

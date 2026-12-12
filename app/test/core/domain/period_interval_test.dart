@@ -322,6 +322,62 @@ void main() {
         expect(() => quarterly.previousPeriod(lower), throwsRangeError);
       },
     );
+
+    test(
+      'CustomRecurringDaysInterval avoids int64 overflow before clipping',
+      () {
+        const maxInt64 = 9223372036854775807;
+
+        final beforeAnchor = CustomRecurringDaysInterval(
+          LocalDate(1, 1, 3),
+          maxInt64,
+        ).periodContaining(LocalDate.min);
+        expect(beforeAnchor.start, LocalDate.min);
+        expect(beforeAnchor.end, LocalDate(1, 1, 2));
+
+        final fullSpan = CustomRecurringDaysInterval(
+          LocalDate.min,
+          maxInt64,
+        ).periodContaining(LocalDate.min);
+        expect(fullSpan.start, LocalDate.min);
+        expect(fullSpan.end, LocalDate.max);
+
+        final nearMax = CustomRecurringDaysInterval(
+          LocalDate(9999, 12, 29),
+          maxInt64,
+        ).periodContaining(LocalDate.max);
+        expect(nearMax.start, LocalDate(9999, 12, 29));
+        expect(nearMax.end, LocalDate.max);
+      },
+    );
+
+    test(
+      'CustomRecurringMonthsInterval avoids int64 overflow before clipping',
+      () {
+        const maxInt64 = 9223372036854775807;
+
+        final fullSpan = CustomRecurringMonthsInterval(
+          LocalDate.min,
+          maxInt64,
+        ).periodContaining(LocalDate.min);
+        expect(fullSpan.start, LocalDate.min);
+        expect(fullSpan.end, LocalDate.max);
+
+        final beforeAnchorMonth = CustomRecurringMonthsInterval(
+          LocalDate(1, 2, 1),
+          maxInt64,
+        ).periodContaining(LocalDate.min);
+        expect(beforeAnchorMonth.start, LocalDate.min);
+        expect(beforeAnchorMonth.end, LocalDate(1, 1, 31));
+
+        final beforeAnchorDay = CustomRecurringMonthsInterval(
+          LocalDate(1, 1, 15),
+          maxInt64,
+        ).periodContaining(LocalDate.min);
+        expect(beforeAnchorDay.start, LocalDate.min);
+        expect(beforeAnchorDay.end, LocalDate(1, 1, 14));
+      },
+    );
   });
 
   group('CarryOverCalculator', () {
