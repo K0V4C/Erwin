@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import errno
 import json
 import os
 import re
 import subprocess
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -101,3 +104,42 @@ def atomic_write_text(target: Path, content: str) -> None:
 
 def atomic_write_json(target: Path, data: Any) -> None:
     atomic_write_text(target, json.dumps(data, indent=2) + "\n")
+
+
+@contextmanager
+def file_lock(path: Path, *, timeout: float = 60):
+    """Lock a stable file (never unlink it). The OS releases it on process exit."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    with path.open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire():
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        while True:
+            try:
+                acquire()
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise SystemExit(f"Timed out waiting for factory lock {path.name}") from exc
+                time.sleep(0.05)
+        yield
+
+
+def capacity_lock(repo: Path, *, timeout: float = 60):
+    result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        text=True, capture_output=True, check=True,
+    )
+    return file_lock(Path(result.stdout.strip()) / "erwin-worktree.lock", timeout=timeout)
