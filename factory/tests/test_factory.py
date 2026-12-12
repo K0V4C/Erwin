@@ -10,6 +10,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BIN_DIR = REPO_ROOT / "factory" / "bin"
@@ -178,13 +179,18 @@ def issue_service_env(tools: Path, origin: Path) -> dict[str, str]:
     }
 
 
-def init_fixture_issue(repo: Path, job: str, title: str, issue: int) -> subprocess.CompletedProcess[str]:
+def setup_issue_remote(repo: Path, issue: int) -> dict[str, str]:
     origin = repo.parent / "origin.git"
-    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+    env = clean_git_env()
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True, env=env)
     subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
-                    "https://github.com/K0V4C/Erwin.git"], check=True)
+                    "https://github.com/K0V4C/Erwin.git"], check=True, env=env)
+    return mock_issue_service(repo.parent, origin, issue)
+
+
+def init_fixture_issue(repo: Path, job: str, title: str, issue: int) -> subprocess.CompletedProcess[str]:
     return run_script("job", "--repo", str(repo), "init", job, "--title", title, "--issue", str(issue),
-                      env=mock_issue_service(repo.parent, origin, issue))
+                      env=setup_issue_remote(repo, issue))
 
 
 class IssueAdmissionTests(unittest.TestCase):
@@ -206,7 +212,7 @@ class IssueAdmissionTests(unittest.TestCase):
             self.assertIn("test code gate rejected push", publication.stderr)
             refs = subprocess.check_output(
                 ["git", "--git-dir", str(origin), "for-each-ref", "--format=%(refname)", "refs/heads"],
-                text=True).splitlines()
+                text=True, env=clean_git_env()).splitlines()
             self.assertEqual(refs, ["refs/heads/factory-claims/issue-42"])
 
     def test_restart_after_remote_accepts_claim_before_worker_sees_reply(self) -> None:
@@ -214,10 +220,7 @@ class IssueAdmissionTests(unittest.TestCase):
             root = Path(tmp)
             repo = init_temp_repo(root)
             origin = root / "origin.git"
-            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
-                            "https://github.com/K0V4C/Erwin.git"], check=True)
-            env = mock_issue_service(root, origin, 42)
+            env = setup_issue_remote(repo, 42)
             args = ["init", "shared", "--title", "Shared", "--issue", "42"]
             # Exit the worker after a real push, before its caller can inspect the result.
             crash_worker = """
@@ -241,7 +244,7 @@ runpy.run_path('factory/bin/job', run_name='__main__')
             self.assertFalse(record.exists())
             claimed_sha = subprocess.check_output(
                 ["git", "--git-dir", str(origin), "rev-parse", "--verify",
-                 "refs/heads/factory-claims/issue-42"], text=True).strip()
+                 "refs/heads/factory-claims/issue-42"], text=True, env=clean_git_env()).strip()
             recovered = run_script("job", "--repo", str(repo), *args, env=env)
             self.assertEqual(recovered.returncode, 0, recovered.stderr)
             job = json.loads(record.read_text(encoding="utf-8"))
@@ -260,7 +263,7 @@ runpy.run_path('factory/bin/job', run_name='__main__')
             owner = init_temp_repo(root)
             linked = root / "linked"
             subprocess.run(["git", "-C", str(owner), "worktree", "add", "--detach", str(linked)],
-                           check=True, capture_output=True)
+                           check=True, capture_output=True, env=clean_git_env())
             first = init_fixture_issue(owner, "shared", "Shared", 42)
             self.assertEqual(first.returncode, 0, first.stderr)
             env = mock_issue_service(linked, root / "origin.git", 42)
@@ -277,10 +280,7 @@ runpy.run_path('factory/bin/job', run_name='__main__')
             root = Path(tmp)
             repo = init_temp_repo(root)
             origin = root / "origin.git"
-            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
-                            "https://github.com/K0V4C/Erwin.git"], check=True)
-            env = mock_issue_service(root, origin, 42)
+            env = setup_issue_remote(repo, 42)
             response = root / "mock-gh" / "issue.json"
             response.write_text("invalid response", encoding="utf-8")
             args = ("job", "--repo", str(repo), "init", "shared", "--title", "Shared", "--issue", "42")
@@ -291,19 +291,25 @@ runpy.run_path('factory/bin/job', run_name='__main__')
             self.assertFalse(record.exists())
             ref = "refs/heads/factory-claims/issue-42"
             probe = ["git", "--git-dir", str(origin), "show-ref", "--verify", "--quiet", ref]
-            self.assertEqual(subprocess.run(probe).returncode, 0)
+            self.assertEqual(subprocess.run(probe, env=clean_git_env()).returncode, 0)
 
             response.write_text(json.dumps({"number": 42, "state": "closed", "labels": []}), encoding="utf-8")
             stale = run_script(*args, env=env)
             self.assertNotEqual(stale.returncode, 0)
             self.assertIn("no longer eligible", stale.stderr)
             self.assertFalse(record.exists())
-            self.assertEqual(subprocess.run(probe).returncode, 1)
+            self.assertEqual(subprocess.run(probe, env=clean_git_env()).returncode, 1)
 
     def test_only_one_clone_enters_intake_for_a_shared_issue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             seed = init_temp_repo(root)
+            sentinel = (root / "caller-origin.git").as_uri()
+            subprocess.run(["git", "-C", str(seed), "remote", "add", "origin", sentinel],
+                           check=True, env=clean_git_env())
+            hook_env = patch.dict(os.environ, {"GIT_DIR": str(seed / ".git")})
+            hook_env.start()
+            self.addCleanup(hook_env.stop)
             origin = root / "origin.git"
             env = clean_git_env({"GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0"})
 
@@ -319,8 +325,11 @@ runpy.run_path('factory/bin/job', run_name='__main__')
                 worker.parent.mkdir()
                 clone(origin, worker)
                 subprocess.run(["git", "-C", str(worker), "remote", "set-url", "origin",
-                                "https://github.com/K0V4C/Erwin.git"], check=True)
+                                "https://github.com/K0V4C/Erwin.git"], check=True, env=env)
             env.update(mock_issue_service(root, origin, 42))
+            caller_origin = subprocess.check_output(["git", "-C", str(seed), "remote", "get-url", "origin"],
+                                                    text=True, env=clean_git_env()).strip()
+            self.assertEqual(caller_origin, sentinel, "worker setup modified the calling repository")
 
             # Both workers have selected the same eligible issue before either starts.
             issue = {"number": 42, "title": "Shared request"}
@@ -572,7 +581,7 @@ class FactoryLifecycleTests(unittest.TestCase):
             self.assertIn("Run approver", restored["checkpoint"])
 
     def test_worktree_and_gate_pass_and_protected_path_fail(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix="gate with spaces ") as td:
             repo = init_temp_repo(Path(td), with_platforms=True)
             run_script("job", "--repo", str(repo), "init", "002-wt", "--title", "Worktree test")
 
@@ -595,6 +604,15 @@ class FactoryLifecycleTests(unittest.TestCase):
             self.assertTrue(checks_md.startswith("VERDICT: PASS"))
             self.assertTrue((repo / "factory" / "jobs" / "002-wt" / "round-1" / "diff.patch").is_file())
             self.assertTrue((repo / "factory" / "jobs" / "002-wt" / "round-1" / "builds.json").is_file())
+
+            # Use main's script, pass exactly one path, and retain its failure in the report.
+            (repo / "factory" / "checks.sh").write_bytes(
+                b'#!/usr/bin/env bash\n[[ $# == 1 && -d "$1/app" ]] || exit 99\nexit 37\n'
+            )
+            failed_checks = run_script("gate", "--repo", str(repo), "002-wt", "--skip-builds")
+            self.assertNotEqual(failed_checks.returncode, 0)
+            self.assertFalse(json.loads(failed_checks.stdout)["checks_ok"])
+            self.assertIn("exit code `37`", (repo / "factory/jobs/002-wt/round-1/checks.md").read_text())
 
             # Modifying a protected path must fail the gate
             (wt_path / "factory" / "checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n# tampered\n", encoding="utf-8")
