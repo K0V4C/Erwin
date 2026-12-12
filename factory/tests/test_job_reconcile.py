@@ -167,17 +167,33 @@ def _remote_claim_sha(origin: Path, issue_num: int) -> str | None:
     return res.stdout.strip() or None if res.returncode == 0 else None
 
 
-def _write_git_only_dir(bin_dir: Path) -> None:
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    real_git = shutil.which("git")
-    assert real_git, "git must be available on PATH"
-    if os.name == "nt":
-        shim = bin_dir / "git.cmd"
-        shim.write_text(f'@echo off\r\n"{real_git}" %*\r\n', encoding="utf-8")
-    else:
-        shim = bin_dir / "git"
-        shim.write_text(f'#!/bin/sh\nexec "{real_git}" "$@"\n', encoding="utf-8")
-        shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
+def _build_no_gh_env(fallback_dir: Path) -> dict[str, str]:
+    """Return an env with gh removed from PATH while preserving the real git executable."""
+    gh_names = ("gh", "gh.exe", "gh.cmd", "gh.bat")
+    path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    filtered: list[str] = []
+    for entry in path_entries:
+        p = Path(entry)
+        if any((p / name).is_file() for name in gh_names):
+            continue
+        filtered.append(entry)
+
+    filtered_path = os.pathsep.join(filtered)
+    if not shutil.which("git", path=filtered_path):
+        real_git = shutil.which("git")
+        assert real_git, "git must be available on PATH"
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            shim = fallback_dir / "git.cmd"
+            shim.write_text(f'@echo off\r\n"{real_git}" %*\r\n', encoding="utf-8")
+        else:
+            shim = fallback_dir / "git"
+            shim.write_text(f'#!/bin/sh\nexec "{real_git}" "$@"\n', encoding="utf-8")
+            shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
+        filtered.insert(0, str(fallback_dir))
+        filtered_path = os.pathsep.join(filtered)
+
+    return {"PATH": filtered_path, "GH_TOKEN": "", "GITHUB_TOKEN": ""}
 
 
 def _write_job(repo: Path, data: dict) -> Path:
@@ -496,10 +512,8 @@ class TestJobReconcile(unittest.TestCase):
                 },
             )
 
-            # Isolate PATH to a directory containing only `git` so `gh` is absent and tokens are unset.
-            only_git = root / "only-git"
-            _write_git_only_dir(only_git)
-            env_no_gh = {"PATH": str(only_git), "GH_TOKEN": "", "GITHUB_TOKEN": ""}
+            # Remove gh from PATH while preserving real git, and unset GitHub tokens.
+            env_no_gh = _build_no_gh_env(root / "only-git")
             res = run_script("job", "--repo", str(repo), "reconcile", env=env_no_gh)
             self.assertEqual(res.returncode, 0, res.stderr)
             out = json.loads(res.stdout)
@@ -708,6 +722,7 @@ class TestJobReconcile(unittest.TestCase):
             root = Path(tmp)
             repo, _ = _setup_repo_with_origin(root)
             now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            stale_iso = "2026-04-16T09:00:00+00:00"
             claim_sha = "d" * 40
             claim_ident = {
                 "repo": "K0V4C/Erwin",
@@ -718,11 +733,32 @@ class TestJobReconcile(unittest.TestCase):
                 "sha": claim_sha,
                 "ref": "refs/heads/factory-claims/issue-88",
             }
+            # Simulate a managed merge that already wrote merge_sha after >120s (old updated_at)
+            # before `job transition ... merged` runs.
+            _write_job(
+                repo,
+                {
+                    "id": "active-managed-merge",
+                    "title": "Active managed merge after long wait",
+                    "issue": None,
+                    "stage": "merging",
+                    "round": 1,
+                    "branch": "factory/active-managed-merge",
+                    "worktree": str(root / "wt" / "active-managed-merge"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/87",
+                    "pr_number": 87,
+                    "merge_sha": "b" * 40,
+                    "created_at": stale_iso,
+                    "updated_at": stale_iso,
+                    "stage_spans": [{"stage": "merging", "round": 1, "started_at": stale_iso, "ended_at": None}],
+                    "history": [],
+                },
+            )
             _write_job(
                 repo,
                 {
                     "id": "merging-job",
-                    "title": "Managed merge job",
+                    "title": "Stale externally merged job",
                     "issue": 88,
                     "claim": claim_ident,
                     "stage": "merging",
@@ -731,9 +767,9 @@ class TestJobReconcile(unittest.TestCase):
                     "worktree": str(root / "wt" / "merging-job"),
                     "pr_url": "https://github.com/K0V4C/Erwin/pull/88",
                     "pr_number": 88,
-                    "created_at": "2026-04-16T10:00:00+00:00",
-                    "updated_at": now_iso,
-                    "stage_spans": [{"stage": "merging", "round": 1, "started_at": now_iso, "ended_at": None}],
+                    "created_at": stale_iso,
+                    "updated_at": stale_iso,
+                    "stage_spans": [{"stage": "merging", "round": 1, "started_at": stale_iso, "ended_at": None}],
                     "history": [],
                 },
             )
@@ -747,6 +783,16 @@ class TestJobReconcile(unittest.TestCase):
                 fake_bin,
                 [
                     {
+                        "number": 87,
+                        "url": "https://github.com/K0V4C/Erwin/pull/87",
+                        "state": "MERGED",
+                        "mergedAt": now_iso,
+                        "mergeCommit": {"oid": "b" * 40},
+                        "headRefName": "factory/active-managed-merge",
+                        "baseRefName": "main",
+                        "body": "",
+                    },
+                    {
                         "number": 88,
                         "url": "https://github.com/K0V4C/Erwin/pull/88",
                         "state": "MERGED",
@@ -755,29 +801,40 @@ class TestJobReconcile(unittest.TestCase):
                         "headRefName": "factory/merging-job",
                         "baseRefName": "main",
                         "body": "Closes #88",
-                    }
+                    },
                 ],
             )
             env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
 
-            # 1) --automatic defers recent merging job
+            # 1) --automatic ALWAYS defers merging jobs regardless of updated_at age
             res_auto = run_script("job", "--repo", str(repo), "reconcile", "--automatic", "--no-release-claims", env=env)
             self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
             out_auto = json.loads(res_auto.stdout)
             self.assertEqual(out_auto["reconciled"], [])
-            self.assertEqual(out_auto["skipped"][0]["reason"], "managed_merge_in_progress")
+            skipped_auto = {s["id"]: s["reason"] for s in out_auto["skipped"]}
+            self.assertEqual(skipped_auto["active-managed-merge"], "managed_merge_deferred_to_cli")
+            self.assertEqual(skipped_auto["merging-job"], "managed_merge_deferred_to_cli")
 
-            # 2) Manual reconcile with --no-release-claims transitions to merged and records claim_released=False
+            # 1b) Managed merge finalization (`job transition ... merged`) still succeeds cleanly afterward
+            res_tr = run_script("job", "--repo", str(repo), "transition", "active-managed-merge", "merged", env=env)
+            self.assertEqual(res_tr.returncode, 0, res_tr.stderr)
+            active_after = json.loads(
+                (repo / "factory" / "jobs" / "active-managed-merge" / "job.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(active_after["stage"], "merged")
+            self.assertNotIn("reconciled_externally", active_after)
+
+            # 2) Explicit CLI reconcile recovers stale merging job and records claim_released=False with --no-release-claims
             res_man = run_script("job", "--repo", str(repo), "reconcile", "--no-release-claims", env=env)
             self.assertEqual(res_man.returncode, 0, res_man.stderr)
             out_man = json.loads(res_man.stdout)
-            self.assertEqual(len(out_man["reconciled"]), 1)
+            self.assertEqual([r["id"] for r in out_man["reconciled"]], ["merging-job"])
             jdata = json.loads((repo / "factory" / "jobs" / "merging-job" / "job.json").read_text(encoding="utf-8"))
             self.assertEqual(jdata["stage"], "merged")
             self.assertIs(jdata["claim_released"], False)
             self.assertEqual(json.loads(wal_path.read_text(encoding="utf-8"))["phase"], "acquired")
 
-            # 3) Subsequent online reconcile retries claim cleanup on already-merged job
+            # 3) Subsequent online CLI reconcile retries claim cleanup on already-merged job
             res_retry = run_script("job", "--repo", str(repo), "reconcile", env=env)
             self.assertEqual(res_retry.returncode, 0, res_retry.stderr)
             out_retry = json.loads(res_retry.stdout)
@@ -845,6 +902,24 @@ class TestJobReconcile(unittest.TestCase):
                     "history": [],
                 },
             )
+            _write_job(
+                repo,
+                {
+                    "id": "dash-merging-deferred",
+                    "title": "Dashboard defers merging",
+                    "issue": None,
+                    "stage": "merging",
+                    "round": 1,
+                    "branch": "factory/dash-merging-deferred",
+                    "worktree": str(root / "wt" / "dash-merging-deferred"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/92",
+                    "pr_number": 92,
+                    "created_at": "2026-04-16T09:00:00+00:00",
+                    "updated_at": "2026-04-16T09:00:00+00:00",
+                    "stage_spans": [],
+                    "history": [],
+                },
+            )
             fake_bin = root / "fake-bin"
             _write_fake_gh(
                 fake_bin,
@@ -858,7 +933,17 @@ class TestJobReconcile(unittest.TestCase):
                         "headRefName": "factory/dash-merge",
                         "baseRefName": "main",
                         "body": "",
-                    }
+                    },
+                    {
+                        "number": 92,
+                        "url": "https://github.com/K0V4C/Erwin/pull/92",
+                        "state": "MERGED",
+                        "mergedAt": "2026-04-16T12:01:00Z",
+                        "mergeCommit": {"oid": "f" * 40},
+                        "headRefName": "factory/dash-merging-deferred",
+                        "baseRefName": "main",
+                        "body": "",
+                    },
                 ],
             )
             dash_mod = _load_script_module("dashboard")
@@ -869,33 +954,81 @@ class TestJobReconcile(unittest.TestCase):
             old_path = os.environ.get("PATH", "")
             os.environ["PATH"] = f"{fake_bin}{os.pathsep}{old_path}"
             try:
-                # 1) Foreign Origin rejected with 403 without reconciling
+                # 0) Unmarked GET /api/state must stay strictly read-only (no background reconcile spawned)
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                conn.request("POST", "/api/reconcile", headers={"Origin": "https://evil.example", "Content-Length": "0"})
+                conn.request("GET", "/api/state")
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 200)
+                conn.close()
+                state_rec = dash_mod._get_repo_state(repo)
+                self.assertIsNone(state_rec["last_started_at"])
+
+                # 1) Unmarked POST (missing X-Erwin-Dashboard) rejected with 403
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("POST", "/api/reconcile", headers={"Content-Length": "0"})
                 resp = conn.getresponse()
                 resp.read()
                 self.assertEqual(resp.status, 403)
                 conn.close()
 
-                # 2) Cross-site Sec-Fetch-Site rejected with 403
+                # 2) Foreign Origin rejected with 403 even with marker
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                conn.request("POST", "/api/reconcile", headers={"Sec-Fetch-Site": "cross-site", "Content-Length": "0"})
+                conn.request(
+                    "POST",
+                    "/api/reconcile",
+                    headers={"X-Erwin-Dashboard": "1", "Origin": "https://evil.example", "Content-Length": "0"},
+                )
                 resp = conn.getresponse()
                 resp.read()
                 self.assertEqual(resp.status, 403)
                 conn.close()
 
-                # 3) Malformed Content-Length rejected with 400
+                # 3) Cross-site Sec-Fetch-Site rejected with 403
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                conn.request("POST", "/api/reconcile", headers={"Content-Length": "not-a-number"})
+                conn.request(
+                    "POST",
+                    "/api/reconcile",
+                    headers={"X-Erwin-Dashboard": "1", "Sec-Fetch-Site": "cross-site", "Content-Length": "0"},
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                conn.close()
+
+                # 4) Malformed Origin / Host / foreign Referer rejected cleanly with 403 (no 500)
+                for bad_hdrs in (
+                    {"X-Erwin-Dashboard": "1", "Origin": "http://[::1:bad", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Host": "127.0.0.1:badport", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Referer": "https://evil.example/page", "Content-Length": "0"},
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("POST", "/api/reconcile", headers=bad_hdrs)
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 403, f"Expected 403 for {bad_hdrs}")
+                    conn.close()
+
+                # 5) Malformed Content-Length rejected with 400
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/reconcile",
+                    headers={"X-Erwin-Dashboard": "1", "Content-Length": "not-a-number"},
+                )
                 resp = conn.getresponse()
                 resp.read()
                 self.assertEqual(resp.status, 400)
                 conn.close()
 
-                # 4) Non-empty body rejected with 413
+                # 6) Non-empty body rejected with 413
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                conn.request("POST", "/api/reconcile", body=b"hello", headers={"Content-Length": "5"})
+                conn.request(
+                    "POST",
+                    "/api/reconcile",
+                    body=b"hello",
+                    headers={"X-Erwin-Dashboard": "1", "Content-Length": "5"},
+                )
                 resp = conn.getresponse()
                 resp.read()
                 self.assertEqual(resp.status, 413)
@@ -905,35 +1038,69 @@ class TestJobReconcile(unittest.TestCase):
                 j_before = json.loads((repo / "factory" / "jobs" / "dash-merge" / "job.json").read_text(encoding="utf-8"))
                 self.assertEqual(j_before["stage"], "needs-human")
 
-                # 5) Valid same-origin POST reconciles the verifiable job
+                # 7) Valid marked same-origin POST reconciles dash-merge and defers merging job
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
                 conn.request(
                     "POST",
                     "/api/reconcile",
-                    headers={"Origin": f"http://127.0.0.1:{port}", "Content-Length": "0"},
+                    headers={
+                        "X-Erwin-Dashboard": "1",
+                        "Origin": f"http://127.0.0.1:{port}",
+                        "Content-Length": "0",
+                    },
                 )
                 resp = conn.getresponse()
                 body1 = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(resp.status, 200)
-                self.assertEqual(len(body1["reconciled"]), 1)
-                self.assertEqual(body1["reconciled"][0]["id"], "dash-merge")
+                self.assertEqual([r["id"] for r in body1["reconciled"]], ["dash-merge"])
+                skipped_map = {s["id"]: s["reason"] for s in body1["skipped"]}
+                self.assertEqual(skipped_map.get("dash-merging-deferred"), "managed_merge_deferred_to_cli")
                 conn.close()
 
                 j_after = json.loads((repo / "factory" / "jobs" / "dash-merge" / "job.json").read_text(encoding="utf-8"))
                 self.assertEqual(j_after["stage"], "merged")
+                j_merging = json.loads(
+                    (repo / "factory" / "jobs" / "dash-merging-deferred" / "job.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(j_merging["stage"], "merging")
 
-                # 6) Immediate second POST hits server-side cooldown
+                # 8) Immediate second POST hits server-side cooldown
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request(
                     "POST",
                     "/api/reconcile",
-                    headers={"Origin": f"http://127.0.0.1:{port}", "Content-Length": "0"},
+                    headers={
+                        "X-Erwin-Dashboard": "1",
+                        "Origin": f"http://127.0.0.1:{port}",
+                        "Content-Length": "0",
+                    },
                 )
                 resp = conn.getresponse()
                 body2 = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(resp.status, 200)
                 self.assertTrue(body2.get("throttled"))
                 conn.close()
+
+                # 9) Marked GET /api/state returns promptly while spawning background reconcile when TTL expired
+                with dash_mod._reconcile_lock:
+                    dash_mod._get_repo_state(repo)["last_started_at"] = None
+                t0 = time.monotonic()
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "GET",
+                    "/api/state",
+                    headers={"X-Erwin-Dashboard": "1", "Sec-Fetch-Site": "same-origin"},
+                )
+                resp = conn.getresponse()
+                resp.read()
+                elapsed = time.monotonic() - t0
+                self.assertEqual(resp.status, 200)
+                self.assertLess(elapsed, 2.0, f"Marked GET /api/state blocked for {elapsed:.2f}s")
+                conn.close()
+                self.assertIsNotNone(dash_mod._get_repo_state(repo)["last_started_at"])
+                done_ev = dash_mod._get_repo_state(repo)["done_event"]
+                if done_ev is not None:
+                    done_ev.wait(timeout=10)
             finally:
                 os.environ["PATH"] = old_path
                 server.shutdown()
@@ -943,6 +1110,22 @@ class TestJobReconcile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, _ = _setup_repo_with_origin(root)
+            env_git = clean_git_env()
+
+            # Create competing matching local Git merge evidence on main for factory/retargeted-job
+            # to prove authoritative PR identity mismatch blocks local Git fallback!
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "factory/retargeted-job"], check=True, capture_output=True, env=env_git)
+            (repo / "retarget.txt").write_text("merged locally\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "retarget.txt"], check=True, env=env_git)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: retargeted"], check=True, capture_output=True, env=env_git)
+            subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True, env=env_git)
+            subprocess.run(
+                ["git", "-C", str(repo), "merge", "--no-ff", "factory/retargeted-job", "-m", "Merge branch 'factory/retargeted-job'"],
+                check=True,
+                capture_output=True,
+                env=env_git,
+            )
+            subprocess.run(["git", "-C", str(repo), "push", "origin", "main"], check=True, capture_output=True, env=env_git)
 
             _write_job(
                 repo,
@@ -956,9 +1139,9 @@ class TestJobReconcile(unittest.TestCase):
                     "worktree": str(root / "wt" / "retargeted-job"),
                     "pr_url": "https://github.com/K0V4C/Erwin/pull/95",
                     "pr_number": 95,
-                    "created_at": "2026-04-16T10:00:00+00:00",
-                    "updated_at": "2026-04-16T10:10:00+00:00",
-                    "stage_spans": [{"stage": "build", "round": 1, "started_at": "2026-04-16T10:00:00+00:00", "ended_at": None}],
+                    "created_at": "2020-01-01T10:00:00+00:00",
+                    "updated_at": "2020-01-01T10:10:00+00:00",
+                    "stage_spans": [{"stage": "build", "round": 1, "started_at": "2020-01-01T10:00:00+00:00", "ended_at": None}],
                     "history": [],
                 },
             )
@@ -1015,7 +1198,7 @@ class TestJobReconcile(unittest.TestCase):
 
             self.assertEqual([r["id"] for r in out["reconciled"]], ["older-main-pr-job"])
             skipped_by_id = {s["id"]: s for s in out["skipped"]}
-            self.assertEqual(skipped_by_id["retargeted-job"]["reason"], "not_merged")
+            self.assertEqual(skipped_by_id["retargeted-job"]["reason"], "pr_identity_mismatch")
 
             retargeted = json.loads((repo / "factory" / "jobs" / "retargeted-job" / "job.json").read_text(encoding="utf-8"))
             self.assertEqual(retargeted["stage"], "build")
@@ -1202,6 +1385,98 @@ class TestJobReconcile(unittest.TestCase):
             self.assertEqual(out2["claims_released"], ["post-merge-job"])
             self.assertIsNone(_remote_claim_sha(origin, 301))
             self.assertEqual(json.loads(wal_path.read_text(encoding="utf-8"))["phase"], "released")
+
+    def test_post_merge_hook_local_main_and_lock_contention(self) -> None:
+        """Execute the actual .githooks/post-merge script under lock contention and local-main merge."""
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            # Windows without bash in PATH: verify hook script invocation flags & --prefer-local-base directly.
+            hook_text = (REPO_ROOT / ".githooks" / "post-merge").read_text(encoding="utf-8")
+            self.assertIn("--prefer-local-base", hook_text)
+            self.assertIn("--non-blocking", hook_text)
+            self.assertIn("--automatic", hook_text)
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = _setup_repo_with_origin(root)
+            env_git = clean_git_env()
+
+            # Copy actual reconcile scripts and .githooks/post-merge into the temp repo (remove prompt-guard to keep test offline/hermetic).
+            (repo / "factory" / "bin").mkdir(parents=True, exist_ok=True)
+            pg_path = repo / "factory" / "bin" / "prompt-guard"
+            if pg_path.exists():
+                pg_path.unlink()
+            for name in ("job", "factory_lib.py", "issue_claim.py"):
+                shutil.copy2(REPO_ROOT / "factory" / "bin" / name, repo / "factory" / "bin" / name)
+            hook_dst = repo / ".githooks" / "post-merge"
+            hook_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / ".githooks" / "post-merge", hook_dst)
+
+            # Advance local main via local git merge WITHOUT pushing to origin (origin/main stays stale!)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "factory/local-hook-job"], check=True, capture_output=True, env=env_git)
+            (repo / "hook_merge.txt").write_text("local merge\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "hook_merge.txt"], check=True, env=env_git)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: local hook job"], check=True, capture_output=True, env=env_git)
+            subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True, env=env_git)
+            subprocess.run(
+                ["git", "-C", str(repo), "merge", "--no-ff", "factory/local-hook-job", "-m", "Merge pull request #401 from K0V4C/factory/local-hook-job"],
+                check=True,
+                capture_output=True,
+                env=env_git,
+            )
+
+            _write_job(
+                repo,
+                {
+                    "id": "local-hook-job",
+                    "title": "Local hook job",
+                    "issue": None,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/local-hook-job",
+                    "worktree": str(root / "wt" / "local-hook-job"),
+                    "pr_url": None,
+                    "pr_number": 401,
+                    "created_at": "2020-01-01T00:00:00+00:00",
+                    "updated_at": "2020-01-01T01:00:00+00:00",
+                    "stage_spans": [{"stage": "build", "round": 1, "started_at": "2020-01-01T00:00:00+00:00", "ended_at": None}],
+                    "history": [],
+                },
+            )
+
+            import issue_claim
+
+            # (a) Under lock contention, the actual post-merge hook returns promptly without blocking or mutating.
+            t0 = time.monotonic()
+            with issue_claim.admission_lock(repo, "local-hook-job"):
+                res_locked = subprocess.run(
+                    [bash_bin, str(hook_dst)],
+                    cwd=str(repo),
+                    text=True,
+                    capture_output=True,
+                    env=env_git,
+                    check=False,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res_locked.returncode, 0, res_locked.stderr)
+            self.assertLess(elapsed, 4.0, f"post-merge hook stalled for {elapsed:.2f}s under lock contention")
+            j_still = json.loads((repo / "factory" / "jobs" / "local-hook-job" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j_still["stage"], "needs-human")
+
+            # (b) With lock released and stale origin/main, the actual post-merge hook reconciles using local main!
+            res_hook = subprocess.run(
+                [bash_bin, str(hook_dst)],
+                cwd=str(repo),
+                text=True,
+                capture_output=True,
+                env=env_git,
+                check=False,
+            )
+            self.assertEqual(res_hook.returncode, 0, res_hook.stderr)
+            j_merged = json.loads((repo / "factory" / "jobs" / "local-hook-job" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j_merged["stage"], "merged")
+            self.assertTrue(j_merged.get("reconciled_externally"))
 
 
 if __name__ == "__main__":

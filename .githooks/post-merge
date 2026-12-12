@@ -8,5 +8,9 @@ if [[ -x "${REPO_ROOT}/factory/bin/prompt-guard" ]]; then
 fi
 
 if [[ -x "${REPO_ROOT}/factory/bin/job" ]]; then
-  python3 "${REPO_ROOT}/factory/bin/job" --repo "${REPO_ROOT}" reconcile --offline --no-release-claims --automatic --non-blocking --deadline-seconds 3 >/dev/null 2>&1 || true
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 3 python3 "${REPO_ROOT}/factory/bin/job" --repo "${REPO_ROOT}" reconcile --offline --no-release-claims --automatic --non-blocking --prefer-local-base --deadline-seconds 2 >/dev/null 2>&1 || true
+  else
+    python3 "${REPO_ROOT}/factory/bin/job" --repo "${REPO_ROOT}" reconcile --offline --no-release-claims --automatic --non-blocking --prefer-local-base --deadline-seconds 2 >/dev/null 2>&1 || true
+  fi
 fi

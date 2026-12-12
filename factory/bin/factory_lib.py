@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -31,8 +32,9 @@ def utc_now() -> str:
 def resolve_repo(repo_arg: str | None) -> Path:
     if repo_arg:
         return Path(repo_arg).resolve()
+    git_bin = shutil.which("git") or "git"
     res = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
+        [git_bin, "rev-parse", "--show-toplevel"],
         text=True,
         capture_output=True,
         check=True,
@@ -150,11 +152,16 @@ def file_lock(path: Path, *, timeout: float = 60):
         yield
 
 
-def capacity_lock(repo: Path, *, timeout: float = 60):
-    result = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        text=True, capture_output=True, check=True,
-    )
+def capacity_lock(repo: Path, *, timeout: float = 60, git_timeout: float | None = None):
+    git_bin = shutil.which("git") or "git"
+    rev_timeout = git_timeout if git_timeout is not None else (max(0.5, min(timeout, 10.0)) if timeout > 0 else 2.0)
+    try:
+        result = subprocess.run(
+            [git_bin, "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            text=True, capture_output=True, timeout=max(0.1, rev_timeout), check=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(f"Timed out waiting for factory lock {repo.name}") from exc
     return file_lock(Path(result.stdout.strip()) / "erwin-worktree.lock", timeout=timeout)
 
 
@@ -166,7 +173,8 @@ def worktree_limit(cfg: dict) -> int:
 
 
 def registered_worktrees(repo: Path) -> list[dict]:
-    args = ["git", "-C", str(repo), "worktree", "list", "--porcelain"]
+    git_bin = shutil.which("git") or "git"
+    args = [git_bin, "-C", str(repo), "worktree", "list", "--porcelain"]
     result = subprocess.run([*args, "-z"], capture_output=True)
     separator = "\0"
     if result.returncode == 129:  # Older Git (e.g. Ubuntu 22.04) lacks worktree list -z.

@@ -197,7 +197,7 @@ def reconcile_manual(repo: Path) -> dict[str, Any]:
             timeout=RECONCILE_PARENT_TIMEOUT,
             deadline_seconds=RECONCILE_DEADLINE_SECONDS,
             release_claims=False,
-            automatic=False,
+            automatic=True,
             non_blocking=False,
         )
     finally:
@@ -218,38 +218,56 @@ def reconcile_manual(repo: Path) -> dict[str, Any]:
 def _parse_host_header(raw_host: str | None) -> tuple[str | None, int | None]:
     if not raw_host:
         return None, None
-    parsed = urllib.parse.urlsplit(f"http://{raw_host.strip()}")
     try:
+        parsed = urllib.parse.urlsplit(f"http://{raw_host.strip()}")
         port = parsed.port
     except ValueError:
+        return None, None
+    if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return None, None
+    return (parsed.hostname.lower() if parsed.hostname else None), port
+
+
+def _parse_http_origin(raw_url: str) -> tuple[str | None, int | None]:
+    try:
+        parsed = urllib.parse.urlsplit(raw_url.strip())
+        port = parsed.port
+    except ValueError:
+        return None, None
+    if parsed.scheme not in {"http", "https"}:
         return None, None
     return (parsed.hostname.lower() if parsed.hostname else None), port
 
 
 def _is_same_origin_request(headers: Any) -> bool:
-    sec_fetch = (headers.get("Sec-Fetch-Site") or "").strip().lower()
-    if sec_fetch and sec_fetch not in {"same-origin", "none"}:
+    if (headers.get("X-Erwin-Dashboard") or "").strip() != "1":
         return False
 
-    host_name, host_port = _parse_host_header(headers.get("Host"))
-    if headers.get("Host") and host_name not in LOCAL_HOSTS:
+    sec_fetch = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_fetch and sec_fetch != "same-origin":
+        return False
+
+    raw_host = headers.get("Host")
+    host_name, host_port = _parse_host_header(raw_host)
+    if raw_host is not None and host_name not in LOCAL_HOSTS:
         return False
 
     origin = (headers.get("Origin") or "").strip()
     if origin:
         if origin.lower() == "null":
             return False
-        parsed = urllib.parse.urlsplit(origin)
-        if parsed.scheme not in {"http", "https"}:
-            return False
-        try:
-            origin_port = parsed.port
-        except ValueError:
-            return False
-        origin_host = parsed.hostname.lower() if parsed.hostname else None
+        origin_host, origin_port = _parse_http_origin(origin)
         if origin_host not in LOCAL_HOSTS:
             return False
         if host_name and (origin_host != host_name or origin_port != host_port):
+            return False
+
+    referer = (headers.get("Referer") or "").strip()
+    if referer:
+        ref_host, ref_port = _parse_http_origin(referer)
+        if ref_host not in LOCAL_HOSTS:
+            return False
+        if host_name and (ref_host != host_name or ref_port != host_port):
             return False
 
     return True

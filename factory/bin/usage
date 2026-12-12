@@ -381,7 +381,7 @@ def _distribute_usd_units(raw_by_key: dict[str, float], total_raw: float) -> dic
     if not raw_by_key:
         return {}
     scale = 10_000
-    target_units = int(round(total_raw * scale))
+    target_units = int(round(round(total_raw, 4) * scale))
     floors: dict[str, int] = {}
     remainders: dict[str, float] = {}
     for key in sorted(raw_by_key):
@@ -691,7 +691,12 @@ def aggregate_records(
     }
 
 
-def build_export_rows(events: list[dict[str, Any]], contributor: str) -> list[dict[str, Any]]:
+def build_export_rows(
+    events: list[dict[str, Any]],
+    contributor: str,
+    *,
+    finalize: bool = True,
+) -> list[dict[str, Any]]:
     """Aggregate raw local events into privacy-safe per-(session, date, model, effort) records.
 
     No prompts, responses, file paths, or secrets are ever exported.
@@ -713,6 +718,8 @@ def build_export_rows(events: list[dict[str, Any]], contributor: str) -> list[di
                 **empty_bucket(),
             }
         add_to_bucket(grouped[key], ev)
+    if not finalize:
+        return [v for _, v in sorted(grouped.items())]
     return [finalize_bucket(v) for _, v in sorted(grouped.items())]
 
 
@@ -835,7 +842,7 @@ def cmd_combined(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> N
     db_path = resolve_db_path(cfg, args.db)
     contributor = resolve_contributor(repo, cfg, args.handle)
     local_events = query_local_events(cfg, db_path)
-    local_rows = build_export_rows(local_events, contributor)
+    local_rows = build_export_rows(local_events, contributor, finalize=False)
     local_sessions = {r["session_id"] for r in local_rows}
 
     ledger_rows = load_ledger_records(repo, cfg)

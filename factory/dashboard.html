@@ -63,6 +63,7 @@
     button:hover { border-color: var(--accent); }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
     .reconcile-status { font-size: 0.78rem; color: var(--muted); }
+    .reconcile-status.warn { color: var(--warn); }
     .reconcile-status.error { color: var(--fail); }
     .alerts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 16px; }
     .alerts:empty { display: none; margin-bottom: 0; }
@@ -387,6 +388,28 @@
 
       const prevList = typeof el.querySelector === "function" ? el.querySelector(".alerts-list") : null;
       const prevScrollTop = prevList ? prevList.scrollTop : 0;
+
+      let effectiveFocusHint = focusHint;
+      if (!effectiveFocusHint && typeof document !== "undefined" && document.activeElement) {
+        const active = document.activeElement;
+        const inAlerts = (typeof el.contains === "function" && el.contains(active))
+          || (typeof active.closest === "function" && active.closest("#alerts") === el);
+        if (inAlerts && active.dataset && active.dataset.action) {
+          const action = active.dataset.action;
+          if (action === "dismiss") {
+            const prevDismissBtns = typeof el.querySelectorAll === "function"
+              ? [...el.querySelectorAll('button[data-action="dismiss"]')]
+              : [];
+            effectiveFocusHint = {
+              action: "dismiss",
+              key: active.dataset.alertKey || null,
+              index: Math.max(0, prevDismissBtns.indexOf(active)),
+            };
+          } else if (action === "toggle" || action === "restore") {
+            effectiveFocusHint = { action };
+          }
+        }
+      }
       lastAlertsSignature = sig;
 
       if (!visibleAlerts.length && !dismissedCount) {
@@ -428,22 +451,30 @@
       if (nextList && prevScrollTop > 0) {
         nextList.scrollTop = prevScrollTop;
       }
-      if (focusHint && typeof el.querySelector === "function") {
+      if (effectiveFocusHint && typeof el.querySelector === "function") {
         let target = null;
-        if (focusHint.action === "toggle") {
-          target = el.querySelector('button[data-action="toggle"]');
-        } else if (focusHint.action === "dismiss") {
+        if (effectiveFocusHint.action === "toggle") {
+          target = el.querySelector('button[data-action="toggle"]')
+            || el.querySelector('button[data-action="dismiss"]')
+            || el.querySelector('button[data-action="restore"]');
+        } else if (effectiveFocusHint.action === "dismiss") {
           const dismissBtns = typeof el.querySelectorAll === "function"
             ? [...el.querySelectorAll('button[data-action="dismiss"]')]
             : [];
-          if (dismissBtns.length) {
-            const idx = Math.min(focusHint.index ?? 0, dismissBtns.length - 1);
+          if (effectiveFocusHint.key) {
+            target = dismissBtns.find(b => b.dataset && b.dataset.alertKey === effectiveFocusHint.key) || null;
+          }
+          if (!target && dismissBtns.length) {
+            const idx = Math.min(effectiveFocusHint.index ?? 0, dismissBtns.length - 1);
             target = dismissBtns[idx];
-          } else {
+          }
+          if (!target) {
             target = el.querySelector('button[data-action="restore"]') || el.querySelector('button[data-action="toggle"]');
           }
-        } else if (focusHint.action === "restore") {
-          target = el.querySelector('button[data-action="dismiss"]') || el.querySelector('button[data-action="toggle"]');
+        } else if (effectiveFocusHint.action === "restore") {
+          target = el.querySelector('button[data-action="restore"]')
+            || el.querySelector('button[data-action="dismiss"]')
+            || el.querySelector('button[data-action="toggle"]');
         }
         if (target && typeof target.focus === "function") {
           target.focus();
@@ -693,28 +724,43 @@
         reconcileStatusTimer = null;
       }
       btn.disabled = true;
-      if (status.classList) status.classList.remove("error");
+      if (status.classList) {
+        status.classList.remove("error");
+        status.classList.remove("warn");
+      }
       status.textContent = "Reconciling...";
       try {
-        const res = await fetch("/api/reconcile", { method: "POST" });
-        let data = {};
+        const res = await fetch("/api/reconcile", {
+          method: "POST",
+          headers: { "X-Erwin-Dashboard": "1" },
+        });
+        let data = null;
         try {
           data = await res.json();
         } catch (_) {
-          data = {};
+          data = null;
+        }
+        if (!data || typeof data !== "object") {
+          if (status.classList) status.classList.add("error");
+          status.textContent = "Reconcile failed: invalid server response — retry or run ./factory/bin/job reconcile";
+          return;
         }
         const errs = Array.isArray(data.errors) ? data.errors.filter(Boolean) : [];
-        if (!res.ok || errs.length > 0) {
+        const checked = Number(data.checked || 0);
+        const recs = Array.isArray(data.reconciled) ? data.reconciled : [];
+        const count = recs.length;
+        const summaryIds = count > 0
+          ? " (" + recs.map(r => r.pr_number ? `#${r.pr_number}` : r.id).slice(0, 4).join(", ") + (count > 4 ? ", …" : "") + ")"
+          : "";
+        const isPartialOfflineSuccess = res.ok && Boolean(data.offline_fallback) && (count > 0 || checked > 0) && errs.length > 0;
+        if (isPartialOfflineSuccess) {
+          if (status.classList) status.classList.add("warn");
+          status.textContent = `Checked ${checked} jobs · ${count} newly merged${summaryIds} via local git (GitHub lookup warning: ${errs[0]})`;
+        } else if (!res.ok || errs.length > 0) {
           const firstErr = errs[0] || data.error || `HTTP ${res.status}`;
           if (status.classList) status.classList.add("error");
           status.textContent = `Reconcile failed: ${firstErr} — retry or run ./factory/bin/job reconcile`;
         } else {
-          const checked = Number(data.checked || 0);
-          const recs = Array.isArray(data.reconciled) ? data.reconciled : [];
-          const count = recs.length;
-          const summaryIds = count > 0
-            ? " (" + recs.map(r => r.pr_number ? `#${r.pr_number}` : r.id).slice(0, 4).join(", ") + (count > 4 ? ", …" : "") + ")"
-            : "";
           const suffix = data.offline_fallback ? " (via local git)" : (data.throttled ? " (cached)" : "");
           status.textContent = `Checked ${checked} jobs · ${count} newly merged${summaryIds}${suffix}`;
         }
@@ -726,7 +772,10 @@
         btn.disabled = false;
         reconcileStatusTimer = setTimeout(() => {
           status.textContent = "";
-          if (status.classList) status.classList.remove("error");
+          if (status.classList) {
+            status.classList.remove("error");
+            status.classList.remove("warn");
+          }
           reconcileStatusTimer = null;
         }, 12000);
       }
@@ -734,7 +783,10 @@
 
     async function refresh() {
       try {
-        const [stRes, usRes] = await Promise.all([fetch("/api/state"), fetch("/api/usage")]);
+        const [stRes, usRes] = await Promise.all([
+          fetch("/api/state", { headers: { "X-Erwin-Dashboard": "1" } }),
+          fetch("/api/usage"),
+        ]);
         lastState = await stRes.json();
         lastUsage = await usRes.json();
         document.getElementById("repo-pill").textContent = lastState.repo || "K0V4C/Erwin";
