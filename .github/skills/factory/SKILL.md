@@ -50,8 +50,8 @@ git pull / open GitHub issues (K0V4C/Erwin)
         ├─ NEEDS-INFO -> ./factory/bin/github comment <N> --job <job-id> --body-file ...
         │                ./factory/bin/github label <N> --job <job-id> --add factory:needs-info
         │                ./factory/bin/job transition <job-id> needs-info (wait for human)
-        └─ ACCEPT     -> ./factory/bin/worktree create <job-id>
-                         ./factory/bin/job transition <job-id> spec
+        └─ ACCEPT     -> ./factory/bin/job transition <job-id> spec
+                         ./factory/bin/worktree create <job-id>
   └─> spec-writer agent (steps.spec-writer: gemini-4-neon xhigh)
         ──> writes spec.md (+ logs tradeoffs via ./factory/bin/decisions add)
         ├─ If risk in spec_gate.require_approval_for_risk OR surface in require_approval_for_surfaces:
