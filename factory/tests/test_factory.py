@@ -33,6 +33,10 @@ def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def run_script(name: str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    if env is None and "--repo" in args:
+        fixture = Path(args[args.index("--repo") + 1]).parent
+        if (fixture / "mock-gh" / "issue.json").is_file():
+            env = issue_service_env(fixture / "mock-gh", fixture / "origin.git")
     return subprocess.run(
         [sys.executable, str(BIN_DIR / name), *args],
         text=True,
@@ -161,6 +165,10 @@ def mock_issue_service(root: Path, origin: Path, issue: int) -> dict[str, str]:
     gh.write_text('@type "%~dp0issue.json"\n' if os.name == "nt"
                   else '#!/bin/sh\ncat "$(dirname "$0")/issue.json"\n', encoding="utf-8")
     gh.chmod(0o755)
+    return issue_service_env(tools, origin)
+
+
+def issue_service_env(tools: Path, origin: Path) -> dict[str, str]:
     return {
         "PATH": str(tools) + os.pathsep + os.environ["PATH"],
         "GIT_ALLOW_PROTOCOL": "file",
@@ -180,6 +188,27 @@ def init_fixture_issue(repo: Path, job: str, title: str, issue: int) -> subproce
 
 
 class IssueAdmissionTests(unittest.TestCase):
+    def test_metadata_claim_does_not_disable_code_push_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = init_temp_repo(root)
+            hook = repo / ".git" / "hooks" / "pre-push"
+            hook.write_bytes(b"#!/bin/sh\necho 'test code gate rejected push' >&2\nexit 1\n")
+            hook.chmod(0o755)
+            admission = init_fixture_issue(repo, "guarded", "Guarded", 42)
+            self.assertEqual(admission.returncode, 0, admission.stderr)
+            origin = root / "origin.git"
+            publication = subprocess.run(
+                ["git", "-C", str(repo), "push", str(origin), "HEAD:refs/heads/feature"],
+                capture_output=True, text=True, timeout=30, env=clean_git_env({"GIT_ALLOW_PROTOCOL": "file"}),
+            )
+            self.assertNotEqual(publication.returncode, 0)
+            self.assertIn("test code gate rejected push", publication.stderr)
+            refs = subprocess.check_output(
+                ["git", "--git-dir", str(origin), "for-each-ref", "--format=%(refname)", "refs/heads"],
+                text=True).splitlines()
+            self.assertEqual(refs, ["refs/heads/factory-claims/issue-42"])
+
     def test_restart_after_remote_accepts_claim_before_worker_sees_reply(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -218,9 +247,12 @@ runpy.run_path('factory/bin/job', run_name='__main__')
             job = json.loads(record.read_text(encoding="utf-8"))
             self.assertEqual((job["stage"], job["claim"]["sha"]), ("intake", claimed_sha))
             retry = run_script("job", "--repo", str(repo), *args, env=env)
-            self.assertNotEqual(retry.returncode, 0)
-            self.assertIn("already exists", retry.stderr)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
             self.assertEqual(json.loads(record.read_text(encoding="utf-8")), job)
+            authorized = run_script("job", "--repo", str(repo), "resume", "shared", env=env)
+            self.assertEqual(authorized.returncode, 0, authorized.stderr)
+            replay = run_script("job", "--repo", str(repo), "resume", "shared", env=env)
+            self.assertNotEqual(replay.returncode, 0)
 
     def test_linked_worktree_cannot_resume_another_checkouts_claim(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -232,6 +264,8 @@ runpy.run_path('factory/bin/job', run_name='__main__')
             first = init_fixture_issue(owner, "shared", "Shared", 42)
             self.assertEqual(first.returncode, 0, first.stderr)
             env = mock_issue_service(linked, root / "origin.git", 42)
+            (linked / "factory" / "config.local.json").write_text(
+                json.dumps({"worktree_root": str(root / "linked-tasks")}), encoding="utf-8")
             second = run_script("job", "--repo", str(linked), "init", "shared",
                                 "--title", "Shared", "--issue", "42", env=env)
             self.assertNotEqual(second.returncode, 0, "linked checkout admitted a second intake")

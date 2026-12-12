@@ -22,13 +22,19 @@ if str(SCRIPT_DIR) not in sys.path:
 from factory_lib import (
     atomic_write_json,
     atomic_write_text,
+    capacity_lock,
+    capacity_snapshot,
     load_config,
+    require_capacity,
     resolve_repo,
     resolve_step_config,
     utc_now,
     validate_job_id,
 )
-from issue_claim import acquire_issue, admission_lock
+from issue_claim import (
+    LIMIT, AdmissionOutcome, acquire_issue, admission_lock, bridge, cleanup, effect_lock, endpoint, inspect_claim,
+    job_record, manual_release, read_record, record, release_job_claim, verify_job_claim,
+)
 
 TRANSITIONS: dict[str, set[str]] = {
     "intake": {"route", "spec", "needs-info", "rejected"},
@@ -135,15 +141,23 @@ def open_span(data: dict[str, Any], cfg: dict[str, Any], stage: str, now: str) -
 def cmd_init(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
     job_id = validate_job_id(args.job_id)
     if args.issue is not None:
-        with admission_lock(repo, job_id):
+        with admission_lock(repo, job_id), capacity_lock(repo):
+            if not job_file(repo, job_id).exists():
+                require_capacity(repo, cfg, job_id)
             initialize(repo, cfg, args, job_id)
     else:
         initialize(repo, cfg, args, job_id)
 
 
-def initialize(repo: Path, cfg: dict[str, Any], args: argparse.Namespace, job_id: str) -> None:
+def initialize(repo: Path, cfg: dict[str, Any], args: argparse.Namespace, job_id: str,
+               *, requeue=False) -> dict:
     path = job_file(repo, job_id)
     if path.exists():
+        existing = load_job(repo, job_id)
+        if args.issue is not None and existing.get("issue") == args.issue:
+            verify_job_claim(repo, cfg, existing)
+            print(json.dumps(existing, indent=2))
+            return existing
         raise SystemExit(f"Job '{job_id}' already exists at {path}")
 
     wt_root = (repo / cfg.get("worktree_root", "../Erwin-worktrees")).resolve()
@@ -151,6 +165,8 @@ def initialize(repo: Path, cfg: dict[str, Any], args: argparse.Namespace, job_id
     initial_stage = args.stage or "intake"
     if initial_stage not in TRANSITIONS:
         raise SystemExit(f"Unknown initial stage '{initial_stage}'.")
+    if args.issue is not None and initial_stage != ("needs-info" if requeue else "intake"):
+        raise SystemExit("Issue-backed jobs must start at intake.")
 
     panel = default_review_panel(cfg)
     data: dict[str, Any] = {
@@ -175,13 +191,134 @@ def initialize(repo: Path, cfg: dict[str, Any], args: argparse.Namespace, job_id
         "history": [{"at": now, "stage": initial_stage, "round": 1, "note": "initialized"}],
     }
     if args.issue is not None:
-        data["claim"] = acquire_issue(repo, cfg, job_id, args.issue)
+        data["claim"] = acquire_issue(repo, cfg, job_id, args.issue, args.label, requeue)
+        data["queue_label"] = args.label
+        if requeue:
+            data["requeue_intent"] = True
+        record(repo, job_record(repo, cfg, data), job_write_intent=True)
     open_span(data, cfg, initial_stage, now)
     save_job(repo, job_id, data)
-    print(json.dumps(data, indent=2))
+    if not requeue:
+        print(json.dumps(data, indent=2))
+    return data
+
+
+def cmd_resume(repo, cfg, args):
+    with admission_lock(repo, args.job_id), capacity_lock(repo):
+        data = load_job(repo, args.job_id)
+        if data.get("issue") is not None:
+            if data["stage"] not in {"needs-info", "spec-approval", "needs-human", "merged", "rejected"}:
+                require_capacity(repo, cfg, args.job_id)
+            verify_job_claim(repo, cfg, data, retry_unknown=True)
+            if data["stage"] in {"needs-info", "spec-approval", "needs-human", "merged", "rejected"}:
+                raise SystemExit("Paused or terminal job; reconcile or transition explicitly.")
+            if data["stage"] == "intake":
+                if data.get("dispatch_intent"):
+                    raise AdmissionOutcome(23, "Intake dispatch already authorized; inspect worker and artifacts, do not replay.")
+                label = data.get("queue_label")
+                eligible = bridge(repo, "eligible", data["issue"], *(("--label", label) if label else ()))
+                if eligible is not True:
+                    if eligible is False:
+                        with effect_lock(repo, args.job_id):
+                            a = job_record(repo, cfg, data)
+                            record(repo, a, phase="cleanup", reason="stale")
+                            cleanup(repo, endpoint(repo, cfg), a)
+                        raise AdmissionOutcome(21, "Issue no longer eligible; no intake.")
+                    raise SystemExit("Eligibility unknown; no intake.")
+                data["dispatch_intent"] = utc_now()
+                save_job(repo, args.job_id, data)
+        print(json.dumps(data))
+
+
+def finish_cleanup(repo, cfg, data, *, worker_stopped=False):
+    if data["stage"] not in {"merged", "rejected", "needs-info"}:
+        raise SystemExit("Only terminal or parked jobs can clean up.")
+    if data.get("teardown") == "done" and job_record(repo, cfg, data)["phase"] == "released":
+        return
+    if data["stage"] == "needs-info" and not (worker_stopped or data.get("worker_stopped")):
+        raise SystemExit("Parked; stop old worker/children and disable resume, then cleanup --worker-stopped.")
+    if worker_stopped:
+        data["worker_stopped"] = True
+    data["teardown"] = "pending"
+    save_job(repo, data["id"], data)
+    with effect_lock(repo, data["id"]):
+        release_job_claim(repo, cfg, data)
+    result = subprocess.run([sys.executable, str(SCRIPT_DIR / "worktree"), "--repo", str(repo),
+                             "remove", data["id"]], text=True, capture_output=True, timeout=90)
+    if result.returncode:
+        raise SystemExit(f"Teardown pending: {result.stderr.strip()}; fix, then job cleanup.")
+    data["teardown"] = "done"
+    save_job(repo, data["id"], data)
+
+
+def cmd_cleanup(repo, cfg, args):
+    with admission_lock(repo, args.job_id):
+        data = load_job(repo, args.job_id)
+        if data.get("issue") is None:
+            raise SystemExit("No issue claim to clean up.")
+        a = job_record(repo, cfg, data)
+        if a.get("reason") == "stale" and not data.get("dispatch_intent") and data["stage"] == "intake":
+            with effect_lock(repo, args.job_id):
+                if a["phase"] != "released":
+                    cleanup(repo, endpoint(repo, cfg), a)
+        elif data.get("parking_intent") and data["stage"] != "needs-info":
+            raise SystemExit("Repeat the transition to needs-info to reconcile parking first.")
+        else:
+            finish_cleanup(repo, cfg, data, worker_stopped=args.worker_stopped)
+        print(json.dumps({"id": data["id"], "cleanup": "done"}))
+
+
+def cmd_requeue(repo, cfg, args):
+    old = load_job(repo, args.old_job)
+    if old["stage"] != "needs-info" or old.get("teardown") != "done" or not old.get("worker_stopped"):
+        raise SystemExit("Requeue requires a confirmed parked, stopped and cleaned up old run.")
+    if old["id"] == args.job_id or job_record(repo, cfg, old)["phase"] != "released":
+        raise SystemExit("Requeue requires a fresh job ID and released old claim.")
+    args.title, args.issue, args.label, args.stage = old["title"], old["issue"], old.get("queue_label"), "needs-info"
+    with admission_lock(repo, args.job_id), capacity_lock(repo):
+        require_capacity(repo, cfg, args.job_id)
+        if not job_file(repo, args.job_id).exists():
+            data = initialize(repo, cfg, args, args.job_id, requeue=True)
+        else:
+            data = load_job(repo, args.job_id)
+        if not data.get("requeue_intent") or data["issue"] != old["issue"]:
+            raise SystemExit("Not this requeue attempt; use a fresh job ID.")
+        verify_job_claim(repo, cfg, data)
+        if bridge(repo, "parked", data["issue"]) is True:
+            if data.get("unpark_attempts", 0) >= LIMIT:
+                raise SystemExit("Unpark blocked; inspect the remote labels before manual recovery.")
+            data["unpark_attempts"] = data.get("unpark_attempts", 0) + 1
+            save_job(repo, data["id"], data)
+            bridge(repo, "unpark", data["id"])
+        if bridge(repo, "eligible", data["issue"], *(("--label", args.label) if args.label else ())) is not True:
+            raise SystemExit("Requeued issue eligibility not confirmed; claim retained.")
+        now = utc_now()
+        close_open_span(data, now)
+        data.update(stage="intake", requeue_intent=False)
+        open_span(data, cfg, "intake", now)
+        data["history"].append(dict(at=now, stage="intake", round=1, note="explicit requeue"))
+        save_job(repo, args.job_id, data)
+        print(json.dumps(data))
 
 
 def cmd_transition(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    job = load_job(repo, args.job_id)
+    if job.get("issue") is None:
+        transition(repo, cfg, args)
+        return
+    with admission_lock(repo, args.job_id):
+        with capacity_lock(repo):
+            job = load_job(repo, args.job_id)
+            verify_job_claim(repo, cfg, job)
+            if args.stage not in {"spec-approval", "needs-human", "needs-info", "rejected", "merged"}:
+                if job["stage"] in {"spec-approval", "needs-human", "needs-info"}:
+                    require_capacity(repo, cfg, args.job_id)
+            transition(repo, cfg, args)
+        if args.stage in {"rejected", "merged", "needs-info"}:
+            finish_cleanup(repo, cfg, load_job(repo, args.job_id), worker_stopped=args.worker_stopped)
+
+
+def transition(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
     job_id = validate_job_id(args.job_id)
     data = load_job(repo, job_id)
     current = data["stage"]
@@ -194,11 +331,35 @@ def cmd_transition(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) ->
         raise SystemExit(
             f"Illegal transition for '{job_id}': '{current}' -> '{target}'. Allowed: {allowed}"
         )
-
     max_rounds = int(cfg.get("max_rounds", 3))
+    if args.round is not None and not 1 <= args.round <= max_rounds:
+        raise SystemExit(f"Round {args.round} out of bounds (1..{max_rounds}).")
+    if data.get("issue") is not None:
+        if current == "needs-info" or (data.get("parking_intent") and target != "needs-info"):
+            raise SystemExit("Parked/parking job cannot restart. Finish parking and explicitly requeue.")
+        if target == "merged":
+            if current != "merging" or not data.get("merge_sha") or bridge(repo, "merge-status", job_id) != "merged":
+                raise SystemExit("Confirmed merge SHA and merged PR required before completion.")
+            if data.get("completion_checks", 0) >= LIMIT:
+                raise SystemExit("Disposition checks exhausted. Inspect PR and issue; reconcile manually.")
+            data["completion_checks"] = data.get("completion_checks", 0) + 1
+            save_job(repo, job_id, data)
+            if bridge(repo, "disposition", data["issue"]) is not True:
+                raise SystemExit("Merged PR alone is not disposition. Keep claim; finish issue disposition.")
+        if target == "needs-info":
+            data["parking_intent"] = True
+            save_job(repo, job_id, data)
+            if bridge(repo, "parked", data["issue"]) is not True:
+                if data.get("park_attempts", 0) >= LIMIT:
+                    raise SystemExit("Parking blocked; inspect remote issue and reconcile manually.")
+                data["park_attempts"] = data.get("park_attempts", 0) + 1
+                save_job(repo, job_id, data)
+                parked_label = cfg.get("labels", {}).get("parked", "factory:parked")
+                bridge(repo, "label", data["issue"], "--job", job_id, "--add", parked_label)
+                if bridge(repo, "parked", data["issue"]) is not True:
+                    raise SystemExit("Parking not confirmed; retain claim and reconcile.")
+
     if args.round is not None:
-        if args.round < 1 or args.round > max_rounds:
-            raise SystemExit(f"Round {args.round} out of bounds (1..{max_rounds}).")
         data["round"] = args.round
     elif current in {"validate", "gate", "critic", "review"} and target == "build":
         next_round = int(data["round"]) + 1
@@ -409,6 +570,8 @@ def cmd_restore(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> No
     if args.job_id:
         cp_path = job_dir(repo, args.job_id) / "checkpoint.md"
         job_data = load_job(repo, args.job_id)
+        if job_data.get("issue") is not None:
+            verify_job_claim(repo, cfg, job_data)
     else:
         cp_path = repo / cfg.get("checkpoint", {}).get("latest_file", "factory/jobs/LATEST_CHECKPOINT.md")
         job_data = None
@@ -421,7 +584,9 @@ def cmd_restore(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> No
             jf = entry / "job.json"
             if jf.is_file():
                 d = json.loads(jf.read_text(encoding="utf-8"))
-                if d.get("stage") not in {"merged", "rejected"}:
+                claim = read_record(repo, d["id"]) if d.get("issue") is not None else None
+                if (d.get("stage") not in {"merged", "rejected"} and
+                        (d.get("issue") is None or claim and claim["phase"] == "acquired")):
                     active_jobs.append(
                         {
                             "id": d["id"],
@@ -451,38 +616,16 @@ def cmd_status(repo: Path, _cfg: dict[str, Any], args: argparse.Namespace) -> No
     print(json.dumps(load_job(repo, args.job_id), indent=2))
 
 
+def cmd_verify(repo, cfg, args):
+    with admission_lock(repo, args.job_id):
+        data = load_job(repo, args.job_id)
+        verify_job_claim(repo, cfg, data)
+        print(json.dumps({"id": data["id"], "claim": data.get("claim")}))
+
+
 def cmd_active_slots(repo: Path, cfg: dict[str, Any], _args: argparse.Namespace) -> None:
-    paused_or_done = {"merged", "rejected", "needs-human", "needs-info", "spec-approval"}
-    jobs_root = repo / "factory" / "jobs"
-    active: list[dict[str, Any]] = []
-    if jobs_root.is_dir():
-        for entry in sorted(jobs_root.iterdir()):
-            jf = entry / "job.json"
-            if jf.is_file():
-                d = json.loads(jf.read_text(encoding="utf-8"))
-                if d.get("stage") not in paused_or_done:
-                    active.append(
-                        {
-                            "id": d["id"],
-                            "stage": d["stage"],
-                            "round": d["round"],
-                            "branch": d.get("branch"),
-                            "worktree": d.get("worktree"),
-                        }
-                    )
-    pw = cfg.get("parallel_worktrees", {})
-    limit = 1 if pw.get("enabled") is False else max(1, int(pw.get("max_concurrent", cfg.get("concurrency", 1))))
-    print(
-        json.dumps(
-            {
-                "max_concurrent": limit,
-                "active_count": len(active),
-                "available_slots": max(0, limit - len(active)),
-                "active_jobs": active,
-            },
-            indent=2,
-        )
-    )
+    with capacity_lock(repo):
+        print(json.dumps(capacity_snapshot(repo, cfg), indent=2))
 
 
 def cmd_list(repo: Path, _cfg: dict[str, Any], _args: argparse.Namespace) -> None:
@@ -548,6 +691,7 @@ def main() -> None:
     p_init.add_argument("job_id")
     p_init.add_argument("--title", required=True)
     p_init.add_argument("--issue", type=int)
+    p_init.add_argument("--label", help="Queue label selector for post-claim recheck")
     p_init.add_argument("--stage", default="intake")
 
     p_tr = sub.add_parser("transition", help="Transition job to next legal stage")
@@ -555,6 +699,24 @@ def main() -> None:
     p_tr.add_argument("stage")
     p_tr.add_argument("--round", type=int)
     p_tr.add_argument("--note", default="")
+    p_tr.add_argument("--worker-stopped", action="store_true", help="Old worker and children stopped, resume disabled")
+
+    sub.add_parser("resume", help="Verify owner and authorize intake dispatch once").add_argument("job_id")
+    p_cleanup = sub.add_parser("cleanup", help="Reconcile terminal disposition, claim and worktree teardown")
+    p_cleanup.add_argument("job_id")
+    p_cleanup.add_argument("--worker-stopped", action="store_true")
+    p_requeue = sub.add_parser("requeue", help="Unpark a stopped needs-info issue under a fresh claim")
+    p_requeue.add_argument("old_job")
+    p_requeue.add_argument("job_id")
+    p_inspect = sub.add_parser("claim-status", help="Inspect remote owner and local recovery state")
+    p_inspect.add_argument("number", type=int)
+    p_inspect.add_argument("--local", action="store_true", help="Offline journal inspection, NOT proof of ownership")
+    sub.add_parser("claim-verify", help="Verify expected owner without dispatching").add_argument("job_id")
+    recovery = sub.add_parser("claim-release", help="Manual conditional release after stopping and reconciliation")
+    recovery.add_argument("number", type=int)
+    recovery.add_argument("--expected-sha", required=True)
+    recovery.add_argument("--worker-stopped", action="store_true", required=True)
+    recovery.add_argument("--operations-reconciled", action="store_true", required=True)
 
     p_sc = sub.add_parser("step-config", help="Print configured model & reasoning_effort for a step")
     p_sc.add_argument("step", help="Step name, panel slot, or 'all'")
@@ -621,10 +783,30 @@ def main() -> None:
         "status": cmd_status,
         "list": cmd_list,
         "active-slots": cmd_active_slots,
+        "resume": cmd_resume,
+        "cleanup": cmd_cleanup,
+        "requeue": cmd_requeue,
+        "claim-status": lambda repo, cfg, args: print(json.dumps(inspect_claim(
+            repo, cfg, args.number, local_only=args.local), indent=2)),
+        "claim-verify": cmd_verify,
+        "claim-release": manual_release,
         "sync": cmd_sync,
         "pr": cmd_pr,
     }
-    handlers[args.command](repo, cfg, args)
+    try:
+        if args.command in {"checkpoint", "record-span", "record-review", "set-routing"} and args.job_id:
+            with admission_lock(repo, args.job_id):
+                handlers[args.command](repo, cfg, args)
+        else:
+            handlers[args.command](repo, cfg, args)
+    except AdmissionOutcome as outcome:
+        print(str(outcome), file=sys.stderr)
+        raise SystemExit(outcome.exit_code)
+    except SystemExit as exc:
+        if str(exc).startswith("no-slot:"):
+            print(str(exc), file=sys.stderr)
+            raise SystemExit(22)
+        raise
 
 
 if __name__ == "__main__":

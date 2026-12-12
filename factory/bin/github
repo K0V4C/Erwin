@@ -9,14 +9,17 @@ escalation, and merge operations cleanly on K0V4C/Erwin.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +27,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from factory_lib import atomic_write_json, atomic_write_text, load_config, resolve_repo, validate_job_id
+from factory_lib import atomic_write_json, atomic_write_text, file_lock, load_config, resolve_repo, validate_job_id
+from issue_claim import admission_lock, endpoint, verify_job_claim
 
 
 def get_repo_slug(cfg: dict[str, Any]) -> str:
@@ -35,7 +39,7 @@ def get_token() -> str | None:
     return os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
 
 
-def api_request(method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
+def api_request(method: str, path: str, payload: dict[str, Any] | None = None, *, headers=False) -> Any:
     token = get_token()
     if not token:
         raise SystemExit(
@@ -58,43 +62,152 @@ def api_request(method: str, path: str, payload: dict[str, Any] | None = None) -
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
+            if headers and resp.status != 200:
+                raise SystemExit(f"Incomplete GitHub listing ({resp.status}).")
             raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw.strip() else {}
+            data = json.loads(raw) if raw.strip() else {}
+            return (data, resp.headers.get("Link", "")) if headers else data
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise SystemExit(f"GitHub API {method} {path} failed ({exc.code}): {detail}")
 
 
-def run_gh(args: list[str], cwd: Path | None = None) -> str:
+def run_gh(args: list[str], cwd: Path | None = None, *, stdin=None) -> str:
     res = subprocess.run(
         [shutil.which("gh") or "gh", *args],
         cwd=str(cwd) if cwd else None,
         text=True,
         capture_output=True,
         check=False,
+        timeout=60,
+        input=stdin,
+        encoding="utf-8",
     )
     if res.returncode != 0:
         raise SystemExit(res.stderr or res.stdout)
     return res.stdout
 
 
-def excluded_labels(cfg: dict[str, Any]) -> set[str]:
+def request(method, path, payload=None):
+    if not shutil.which("gh"):
+        return api_request(method, path, payload)
+    if method == "GET":
+        raw = run_gh(["api", path])
+    else:
+        args = ["api", "--method", method, path]
+        if payload is not None:
+            args.extend(["--input", "-"])
+        raw = run_gh(args, stdin=json.dumps(payload) if payload is not None else None)
+    return json.loads(raw) if raw.strip() else None
+
+
+def pages(path, params, key):
+    """Keep the original filter and constrain each Link to the next numbered page."""
+    seen = set()
+    last = None
+    for page in range(1, 10001):
+        url = path + "?" + urllib.parse.urlencode({**params, "per_page": 50, "page": page})
+        if shutil.which("gh"):
+            raw = run_gh(["api", "--include", url]).replace("\r\n", "\n")
+            headers, sep, body = raw.partition("\n\n")
+            if not sep or not re.match(r"HTTP/[\d.]+ 200\b", headers):
+                raise SystemExit("Invalid GitHub page response.")
+            link = ",".join(re.findall(r"^link:[ \t]*(.*)$", headers, re.I | re.M)).strip()
+            items = json.loads(body)
+        else:
+            items, link = api_request("GET", url, headers=True)
+        if not isinstance(items, list):
+            raise SystemExit("Invalid GitHub page (expected list).")
+        ids = {key(i) for i in items}
+        if page > 1 and not ids - seen:
+            raise SystemExit("Incomplete GitHub listing: empty or repeated page.")
+        seen.update(ids)
+        yield from items
+        links = {}
+        for part in link.split(",") if link else []:
+            match = re.fullmatch(r'\s*<([^>]+)>;\s*rel="(next|last|prev|first)"\s*', part)
+            if not match or match[2] in links:
+                raise SystemExit("Malformed GitHub pagination Link.")
+            target = urllib.parse.urlsplit(match[1])
+            cursor = urllib.parse.parse_qs(target.query).get("page", [])
+            tail = path.split("/", 4)[-1]
+            if (target.scheme != "https" or target.netloc != "api.github.com" or target.fragment
+                    or not (target.path == path or re.fullmatch(r"/repositories/[1-9]\d*/" + re.escape(tail), target.path))
+                    or len(cursor) != 1 or not re.fullmatch(r"[1-9]\d*", cursor[0])):
+                raise SystemExit("Invalid GitHub pagination cursor.")
+            links[match[2]] = int(cursor[0])
+        if page == 1:
+            last = links.get("last")
+        if "next" not in links:
+            if last is not None and last > page:
+                raise SystemExit("Incomplete GitHub listing (missing next page).")
+            return
+        if not ids or links["next"] != page + 1 or (last is not None and page >= last):
+            raise SystemExit("Inconsistent GitHub pagination.")
+    raise SystemExit("GitHub scan exceeded page budget; no partial queue returned.")
+
+
+def parking_labels(cfg: dict[str, Any]) -> set[str]:
     labels_cfg = cfg.get("labels", {})
     return {
-        labels_cfg.get("in_progress", "factory:in-progress"),
+        labels_cfg.get("parked", "factory:parked"),
         labels_cfg.get("needs_info", "factory:needs-info"),
         labels_cfg.get("needs_human", "factory:needs-human"),
     }
 
 
-def cmd_eligible(_repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
-    path = f"/repos/{get_repo_slug(cfg)}/issues/{args.issue_number}"
-    item = json.loads(run_gh(["api", path])) if shutil.which("gh") else api_request("GET", path)
-    if item["number"] != args.issue_number or item["state"] not in {"open", "closed"}:
+def issue_labels(item):
+    if (type(item["number"]) is not int or item["number"] <= 0 or item["state"] not in {"open", "closed"}
+            or not isinstance(item["labels"], list)):
         raise SystemExit("Unexpected GitHub issue response.")
-    labels = {label["name"] for label in item["labels"]}
-    print(json.dumps(item["state"] == "open" and "pull_request" not in item
-                     and labels.isdisjoint(excluded_labels(cfg))))
+    return {label["name"].casefold() for label in item["labels"]}
+
+
+def issue(cfg, number):
+    item = request("GET", f"/repos/{get_repo_slug(cfg)}/issues/{number}")
+    issue_labels(item)
+    if item["number"] != number or "pull_request" in item:
+        raise SystemExit("GitHub returned a different issue or a pull request.")
+    return item
+
+
+def eligible(cfg, item, label):
+    excluded = parking_labels(cfg) | {cfg.get("labels", {}).get("in_progress", "factory:in-progress")}
+    names = issue_labels(item)
+    return (item["state"] == "open" and "pull_request" not in item
+            and names.isdisjoint(x.casefold() for x in excluded) and (not label or label.casefold() in names))
+
+
+def disposed(cfg, item):
+    return item["state"] == "closed" or cfg.get("labels", {}).get("parked", "factory:parked").casefold() in issue_labels(item)
+
+
+def cmd_eligible(_repo, cfg, args):
+    item = request("GET", f"/repos/{get_repo_slug(cfg)}/issues/{args.issue_number}")
+    if item["number"] != args.issue_number:
+        raise SystemExit("Unexpected issue number.")
+    print(json.dumps(eligible(cfg, item, args.label)))
+
+
+def cmd_disposition(_repo, cfg, args):
+    item = issue(cfg, args.issue_number)
+    if args.command == "parked":
+        print(json.dumps(item["state"] == "open" and cfg.get("labels", {}).get("parked", "factory:parked").casefold()
+                         in issue_labels(item)))
+    else:
+        print(json.dumps(disposed(cfg, item)))
+
+
+def busy_issues(repo, cfg):
+    out = subprocess.run(["git", "-C", str(repo), "ls-remote", "--refs", endpoint(repo, cfg),
+                          "refs/heads/factory-claims/issue-*"], check=True, capture_output=True, text=True, timeout=60)
+    result = set()
+    for line in out.stdout.splitlines():
+        match = re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})\trefs/heads/factory-claims/issue-([1-9]\d*)", line)
+        if not match:
+            raise SystemExit("Unexpected remote claim reference.")
+        result.add(int(match[1]))
+    return result
 
 
 def cmd_queue(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
@@ -102,65 +215,23 @@ def cmd_queue(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None
     queue_label = args.label if args.label is not None else (
         cfg.get("labels", {}).get("queue", "factory") if args.labeled_only else ""
     )
-    excluded = excluded_labels(cfg)
-    if shutil.which("gh"):
-        gh_cmd = [
-            "issue",
-            "list",
-            "--repo",
-            slug,
-            "--state",
-            "open",
-            "--json",
-            "number,title,labels,createdAt,url,author",
-            "--limit",
-            "50",
-        ]
-        if queue_label:
-            gh_cmd.extend(["--label", queue_label])
-        raw = run_gh(gh_cmd)
-        issues = json.loads(raw)
-        normalized = []
-        for item in issues:
-            names = [lbl["name"] for lbl in item.get("labels", [])]
-            if any(lbl in excluded for lbl in names):
-                continue
-            normalized.append(
-                {
-                    "number": item["number"],
-                    "title": item["title"],
-                    "labels": names,
-                    "created_at": item.get("createdAt"),
-                    "url": item.get("url"),
-                    "author": (item.get("author") or {}).get("login"),
-                }
-            )
-    else:
-        params: dict[str, Any] = {"state": "open", "per_page": 50, "sort": "created", "direction": "asc"}
-        if queue_label:
-            params["labels"] = queue_label
-        qs = urllib.parse.urlencode(params)
-        items = api_request("GET", f"/repos/{slug}/issues?{qs}")
-        normalized = []
-        for item in items:
-            if "pull_request" in item:
-                continue
-            names = [lbl["name"] for lbl in item.get("labels", [])]
-            if any(lbl in excluded for lbl in names):
-                continue
-            normalized.append(
-                {
-                    "number": item["number"],
-                    "title": item["title"],
-                    "labels": names,
-                    "created_at": item.get("created_at"),
-                    "url": item.get("html_url"),
-                    "author": (item.get("user") or {}).get("login"),
-                }
-            )
-
-    normalized.sort(key=lambda x: x["number"])
-    print(json.dumps(normalized, indent=2))
+    params = {"state": "open", "sort": "created", "direction": "asc"}
+    if queue_label:
+        params["labels"] = queue_label
+    rows = {}
+    for item in pages(f"/repos/{slug}/issues", params, lambda i: i["number"]):
+        if eligible(cfg, item, queue_label):
+            rows[item["number"]] = dict(number=item["number"], title=item["title"],
+                                        labels=[lbl["name"] for lbl in item["labels"]],
+                                        created_at=item.get("created_at"), url=item.get("html_url"),
+                                        author=(item.get("user") or {}).get("login"))
+        else:
+            rows.pop(item["number"], None)
+    busy = busy_issues(repo, cfg) if rows else set()
+    numbers = sorted(rows.keys() - busy)
+    if args.limit is not None and args.limit < 0:
+        raise SystemExit("--limit must be nonnegative")
+    print(json.dumps([rows[n] for n in numbers[:args.limit]], indent=2))
 
 
 def format_issue_markdown(issue: dict[str, Any], comments: list[dict[str, Any]]) -> str:
@@ -252,47 +323,129 @@ def cmd_fetch(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None
     print(json.dumps({**issue, "comment_count": len(comments), "out": args.out}, indent=2))
 
 
-def post_comment(slug: str, number: int, body: str) -> dict[str, Any]:
-    if shutil.which("gh"):
-        out = run_gh(["issue", "comment", str(number), "--repo", slug, "--body", body])
-        return {"number": number, "comment_url": out.strip()}
-    res = api_request("POST", f"/repos/{slug}/issues/{number}/comments", {"body": body})
-    return {"number": number, "comment_url": res.get("html_url", "")}
+class Effects:
+    """Write intent before sending; after uncertainty only observed effects can finish it."""
 
+    def __init__(self, repo, cfg, job_id, *, read_only=False):
+        if not job_id:
+            raise SystemExit("Issue mutations require the calling run's --job ID.")
+        self.repo, self.cfg = repo, cfg
+        self.directory = repo / "factory" / "jobs" / validate_job_id(job_id)
+        self.job_path = self.directory / "job.json"
+        self.job = json.loads(self.job_path.read_text(encoding="utf-8"))
+        if self.job["id"] != job_id:
+            raise SystemExit("Job ID mismatch.")
+        self.path = self.directory / "github-effects.json"
+        self.log = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
+        self.slug = get_repo_slug(cfg)
+        self.root = f"/repos/{self.slug}"
+        if not read_only:
+            self.owner()
 
-def update_labels(slug: str, number: int, add: list[str], remove: list[str]) -> dict[str, Any]:
-    if shutil.which("gh"):
-        cmd = ["issue", "edit", str(number), "--repo", slug]
-        for lbl in add:
-            cmd.extend(["--add-label", lbl])
-        for lbl in remove:
-            cmd.extend(["--remove-label", lbl])
-        run_gh(cmd)
+    def owner(self):
+        if self.job.get("issue") is not None:
+            verify_job_claim(self.repo, self.cfg, self.job)
+
+    def bind(self, number):
+        if not self.job.get("issue") or self.job["issue"] != number:
+            raise SystemExit("Mutation target does not match the caller's claimed issue.")
+        return number
+
+    def target(self, number):
+        if number == self.job.get("pr_number"):
+            linked_pr(self, number)
+        else:
+            self.bind(number)
+
+    def begin(self, name, details=True):
+        if name in self.log:
+            raise SystemExit(f"Blocked: {name} has a prior intent without confirmed completion. "
+                             "Stop the worker and reconcile GitHub state before manual recovery.")
+        self.log[name] = details
+        atomic_write_json(self.path, self.log)
+        self.owner()
+
+    def finish(self, name):
+        if self.log.pop(name, None) is not None:
+            atomic_write_json(self.path, self.log)
+
+    def labels(self, number, add, remove):
+        self.target(number)
+        path = f"{self.root}/issues/{number}/labels"
+        operations = [("+", n) for n in add] + [("-", n) for n in remove]
+        for op, label in operations:
+            key = f"label {number} {op}{label}"
+            def observed():
+                item = request("GET", f"{self.root}/issues/{number}")
+                if item["number"] != number:
+                    raise SystemExit("Unexpected issue number.")
+                return (label.casefold() in issue_labels(item)) == (op == "+")
+            if not observed():
+                self.begin(key)
+                if op == "+":
+                    request("POST", path, {"labels": [label]})
+                else:
+                    request("DELETE", path + "/" + urllib.parse.quote(label, safe=""))
+                if not observed():
+                    raise SystemExit(f"Blocked: {key} not confirmed on issue #{number}.")
+            self.finish(key)
         return {"number": number, "added": add, "removed": remove}
-    if add:
-        api_request("POST", f"/repos/{slug}/issues/{number}/labels", {"labels": add})
-    for lbl in remove:
-        encoded = urllib.parse.quote(lbl, safe="")
-        try:
-            api_request("DELETE", f"/repos/{slug}/issues/{number}/labels/{encoded}")
-        except SystemExit:
-            pass
-    return {"number": number, "added": add, "removed": remove}
+
+    def comment(self, number, body):
+        self.target(number)
+        path = f"{self.root}/issues/{number}/comments"
+        identity = (self.job.get("claim") or {}).get("sha", self.job["id"])
+        digest = hashlib.sha256(json.dumps([identity, number, body]).encode()).hexdigest()
+        key = f"comment {digest}"
+        nonce = self.log.get(key) or uuid.uuid4().hex
+        message = f"{body}\n\n<!-- erwin:{nonce} -->"
+        if key in self.log:
+            for entry in pages(path, {}, lambda i: i["id"]):
+                if entry["body"] == message:
+                    return {"number": number, "comment_url": entry["html_url"]}
+        self.begin(key, nonce)
+        res = request("POST", path, {"body": message})
+        return {"number": number, "comment_url": res["html_url"]}
+
+    def close(self, number, reason):
+        self.bind(number)
+        item = issue(self.cfg, number)
+        if item["state"] != "closed":
+            self.begin("close")
+            request("PATCH", f"{self.root}/issues/{number}", {"state": "closed", "state_reason": reason})
+            if issue(self.cfg, number)["state"] != "closed":
+                raise SystemExit("Blocked: issue closure not confirmed; claim retained.")
 
 
-def cmd_comment(_repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
-    slug = get_repo_slug(cfg)
+def cmd_comment(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
     body = Path(args.body_file).read_text(encoding="utf-8") if args.body_file else (args.body or "")
     if not body.strip():
         raise SystemExit("Provide non-empty --body or --body-file.")
-    print(json.dumps(post_comment(slug, args.number, body), indent=2))
+    print(json.dumps(Effects(repo, cfg, args.job_id).comment(args.number, body), indent=2))
 
 
-def cmd_label(_repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
-    slug = get_repo_slug(cfg)
+def cmd_label(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
     add = [x.strip() for x in (args.add or "").split(",") if x.strip()]
     remove = [x.strip() for x in (args.remove or "").split(",") if x.strip()]
-    print(json.dumps(update_labels(slug, args.number, add, remove), indent=2))
+    if not {n.casefold() for n in remove}.isdisjoint(x.casefold() for x in parking_labels(cfg)):
+        raise SystemExit("Use explicit requeue to remove parking labels.")
+    print(json.dumps(Effects(repo, cfg, args.job_id).labels(args.number, add, remove), indent=2))
+
+
+def cmd_unpark(repo, cfg, args):
+    fx = Effects(repo, cfg, args.job_id)
+    if not fx.job.get("requeue_intent"):
+        raise SystemExit("Unpark requires the fresh owner's explicit requeue intent.")
+    number = fx.bind(fx.job["issue"])
+    item = issue(cfg, number)
+    labels = cfg.get("labels", {})
+    names = issue_labels(item)
+    if item["state"] != "open" or labels.get("needs_human", "factory:needs-human").casefold() in names:
+        raise SystemExit("Issue is closed or needs human review; cannot unpark.")
+    if labels.get("parked", "factory:parked").casefold() not in names:
+        raise SystemExit("Explicit parking label no longer present; reconcile before removing any other labels.")
+    print(json.dumps(fx.labels(number, [], [labels.get("needs_info", "factory:needs-info"),
+                       labels.get("in_progress", "factory:in-progress"), labels.get("parked", "factory:parked")])))
 
 
 def render_pr_cost_footer(repo: Path, job_id: str) -> str:
@@ -310,12 +463,87 @@ def render_pr_cost_footer(repo: Path, job_id: str) -> str:
     return ""
 
 
+def claim_marker(sha):
+    if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha):
+        raise SystemExit("Expected exact claim SHA.")
+    return f"<!-- erwin-claim:{sha} -->"
+
+
+def bound_body(pr, issue_number, sha):
+    lines = (pr.get("body") or "").splitlines()
+    markers = [line for line in lines if line.startswith("<!-- erwin-claim:")]
+    return markers == [claim_marker(sha)] and f"Closes #{issue_number}" in lines
+
+
+def matching_pr(pr, number, slug, branch, base):
+    return (pr["number"] == number and pr["head"]["ref"] == branch and pr["base"]["ref"] == base
+            and all(pr[side]["repo"]["full_name"].casefold() == slug.casefold() for side in ("head", "base"))
+            and type(pr["merged"]) is bool and pr["state"] in {"open", "closed"})
+
+
+def linked_pr(fx, number=None):
+    branch = fx.job["branch"]
+    base = fx.cfg.get("base_branch", "main")
+    if number is None:
+        params = dict(state="all", head=f"{fx.slug.split('/')[0]}:{branch}", base=base)
+        candidates = {p["number"] for p in pages(f"{fx.root}/pulls", params, lambda p: p["number"])}
+        if not candidates:
+            return None
+        if len(candidates) != 1:
+            raise SystemExit("Blocked: multiple PRs for the expected head/base; reconcile manually.")
+        number = candidates.pop()
+    pr = request("GET", f"{fx.root}/pulls/{number}")
+    if not matching_pr(pr, number, fx.slug, branch, base):
+        raise SystemExit("Blocked: PR does not match job repository, head and base.")
+    if fx.job.get("issue") and not bound_body(pr, fx.job["issue"], fx.job["claim"]["sha"]):
+        raise SystemExit("Blocked: PR body does not bind this claimed issue and run.")
+    return pr
+
+
+def cmd_recovery_status(_repo, cfg, args):
+    """Without the local WAL, only a fully settled, unambiguous linked PR is evidence."""
+    claim_marker(args.claim_sha)
+    if not disposed(cfg, issue(cfg, args.issue_number)):
+        print("false")
+        return
+    slug = get_repo_slug(cfg)
+    path = f"/repos/{slug}/pulls"
+    params = {"state": "all", "head": f"{slug.split('/')[0]}:{args.head}"}
+    numbers = {p["number"] for p in pages(path, params, lambda p: p["number"])}
+    confirmed = False
+    if len(numbers) == 1:
+        number = numbers.pop()
+        pr = request("GET", f"{path}/{number}")
+        confirmed = (matching_pr(pr, number, slug, args.head, args.base) and pr["state"] == "closed"
+                     and (not pr["merged"] or bool(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", pr.get("merge_commit_sha") or "")))
+                     and bound_body(pr, args.issue_number, args.claim_sha))
+    print(json.dumps(confirmed))
+
+
+def save_pr(fx, pr):
+    intent = fx.log.get("create-pr")
+    if intent and (intent["head"], intent["base"], intent["sha"]) != (
+            pr["head"]["ref"], pr["base"]["ref"], pr["head"]["sha"]):
+        raise SystemExit("Blocked: existing PR differs from the original publication intent.")
+    fx.job.update(pr_url=pr["html_url"], pr_number=pr["number"])
+    atomic_write_json(fx.job_path, fx.job)
+    fx.finish("create-pr")
+
+
 def cmd_create_pr(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
-    job_id = validate_job_id(args.job_id)
-    job_path = repo / "factory" / "jobs" / job_id / "job.json"
-    if not job_path.is_file():
-        raise SystemExit(f"Job '{job_id}' not found at {job_path}")
-    data = json.loads(job_path.read_text(encoding="utf-8"))
+    job_id = args.job_id
+    fx = Effects(repo, cfg, job_id)
+    data = fx.job
+    existing = linked_pr(fx, data.get("pr_number"))
+    if existing is not None:
+        if existing["state"] != "open" and not existing["merged"]:
+            raise SystemExit("Blocked: the expected PR was closed without merging.")
+        if existing["merged"] or "create-pr" in fx.log:
+            save_pr(fx, existing)
+            print(json.dumps({"job_id": job_id, "pr_url": data["pr_url"], "pr_number": data["pr_number"]}))
+            return
+    elif "create-pr" in fx.log:
+        raise SystemExit("Blocked: prior PR creation not confirmed; inspect expected head/base before recovery.")
     wt = Path(data["worktree"])
     if not wt.exists():
         raise SystemExit(f"Worktree does not exist: {wt}")
@@ -324,82 +552,109 @@ def cmd_create_pr(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
     base = cfg.get("base_branch", "main")
     slug = get_repo_slug(cfg)
 
-    push = subprocess.run(
-        ["git", "-C", str(wt), "push", "-u", "origin", branch],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if push.returncode != 0:
-        raise SystemExit(push.stderr or push.stdout)
+    # Pin the publication to this head and one ref. Ordinary pre-push quality hooks must run.
+    ref = f"refs/heads/{branch}"
+    git_args = ["git", "-C", str(wt)]
+    remote = endpoint(wt, cfg) if data.get("issue") else "origin"
+    sha = subprocess.check_output(git_args + ["rev-parse", "--verify", ref], text=True).strip()
+    def published():
+        out = subprocess.check_output(git_args + ["ls-remote", "--refs", remote, ref], text=True, timeout=60)
+        return out.strip() == f"{sha}\t{ref}"
+    if not published():
+        fx.begin("publish", sha)
+        subprocess.run(git_args + ["push", "--no-follow-tags", "--recurse-submodules=no", remote, f"{sha}:{ref}"],
+                       check=True, timeout=1800)
+        if not published():
+            raise SystemExit("Blocked: branch publication not confirmed.")
+    if fx.log.get("publish", sha) != sha:
+        raise SystemExit("Blocked: branch changed during publication recovery.")
+    fx.finish("publish")
+    if existing is not None:
+        pr = linked_pr(fx, existing["number"])
+        if pr["head"]["sha"] != sha:
+            raise SystemExit("Blocked: pushed head not yet confirmed on linked PR.")
+        save_pr(fx, pr)
+        print(json.dumps({"job_id": job_id, "pr_url": data["pr_url"], "pr_number": data["pr_number"]}))
+        return
 
     body_parts = [f"Automated Erwin Software Factory PR for job `{job_id}`."]
     if data.get("issue"):
         body_parts.append(f"\nCloses #{data['issue']}")
+        body_parts.append(claim_marker(data["claim"]["sha"]))
     build_md = repo / "factory" / "jobs" / job_id / "build.md"
     if build_md.is_file():
         body_parts.append("\n" + build_md.read_text(encoding="utf-8").strip())
     body_parts.append(render_pr_cost_footer(repo, job_id))
     body = "\n".join(p for p in body_parts if p).strip() + "\n"
 
-    if shutil.which("gh"):
-        cmd = [
-            "pr",
-            "create",
-            "--repo",
-            slug,
-            "--base",
-            base,
-            "--head",
-            branch,
-            "--title",
-            data["title"],
-            "--body",
-            body,
-        ]
-        if args.draft:
-            cmd.append("--draft")
-        pr_url = run_gh(cmd, cwd=wt).strip()
-        pr_num = int(pr_url.rstrip("/").split("/")[-1]) if pr_url.rstrip("/").split("/")[-1].isdigit() else None
-    else:
-        res = api_request(
-            "POST",
-            f"/repos/{slug}/pulls",
-            {"title": data["title"], "head": branch, "base": base, "body": body, "draft": bool(args.draft)},
-        )
-        pr_url = res.get("html_url", "")
-        pr_num = res.get("number")
+    fx.begin("create-pr", {"head": branch, "base": base, "sha": sha})
+    res = request("POST", f"/repos/{slug}/pulls",
+                  {"title": data["title"], "head": branch, "base": base, "body": body, "draft": bool(args.draft)})
+    pr = linked_pr(fx, res["number"])
+    save_pr(fx, pr)
+    print(json.dumps({"job_id": job_id, "pr_url": data["pr_url"], "pr_number": data["pr_number"]}, indent=2))
 
-    data["pr_url"] = pr_url
-    if pr_num is not None:
-        data["pr_number"] = pr_num
-    atomic_write_json(job_path, data)
-    print(json.dumps({"job_id": job_id, "pr_url": pr_url, "pr_number": pr_num}, indent=2))
+
+def cmd_merge_status(repo, cfg, args):
+    fx = Effects(repo, cfg, args.job_id, read_only=True)
+    pr = linked_pr(fx, fx.job.get("pr_number"))
+    if not pr and ("merge" in fx.log or "create-pr" in fx.log):
+        raise SystemExit("Blocked: PR intent without a confirmed remote PR.")
+    if pr and not pr["merged"] and "merge" in fx.log:
+        raise SystemExit("Blocked: merge in flight or unconfirmed; reconcile before takeover.")
+    if pr and pr["merged"]:
+        confirm_merge(fx, pr)
+    print(json.dumps(("merged" if pr["merged"] else pr["state"]) if pr else "none"))
+
+
+def confirm_merge(fx, pr):
+    sha = pr.get("merge_commit_sha") or ""
+    intent = fx.log.get("merge")
+    if (not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha)
+            or fx.job.get("merge_sha", sha) != sha
+            or (intent and (intent["number"], intent["head"]) != (pr["number"], pr["head"]["sha"]))):
+        raise SystemExit("Blocked: PR merge evidence does not match expected merge.")
 
 
 def cmd_merge_pr(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
-    job_id = validate_job_id(args.job_id)
-    job_path = repo / "factory" / "jobs" / job_id / "job.json"
-    if not job_path.is_file():
-        raise SystemExit(f"Job '{job_id}' not found at {job_path}")
-    data = json.loads(job_path.read_text(encoding="utf-8"))
-    pr_num = args.pr_number or data.get("pr_number")
-    if not pr_num and data.get("pr_url"):
-        tail = str(data["pr_url"]).rstrip("/").split("/")[-1]
-        if tail.isdigit():
-            pr_num = int(tail)
-    if not pr_num:
-        raise SystemExit(f"No PR number recorded for job '{job_id}'.")
-
-    slug = get_repo_slug(cfg)
-    method = cfg.get("merge_method", "merge")
-    if shutil.which("gh"):
-        flag = {"merge": "--merge", "squash": "--squash", "rebase": "--rebase"}.get(method, "--merge")
-        run_gh(["pr", "merge", str(pr_num), "--repo", slug, flag, "--delete-branch"])
-    else:
-        api_request("PUT", f"/repos/{slug}/pulls/{pr_num}/merge", {"merge_method": method})
-
-    print(json.dumps({"job_id": job_id, "pr_number": pr_num, "merged": True, "method": method}, indent=2))
+    fx = Effects(repo, cfg, args.job_id)
+    data = fx.job
+    if data["stage"] != "merging":
+        raise SystemExit("Job must transition approve -> merging before merge-pr.")
+    number = data.get("pr_number")
+    if not number or (args.pr_number is not None and number != args.pr_number):
+        raise SystemExit("Expected the PR number recorded for this job.")
+    pr = linked_pr(fx, number)
+    if not pr["merged"]:
+        if data.get("merge_sha"):
+            raise SystemExit("Blocked: remote PR contradicts recorded merge; never replay it.")
+        if pr["state"] != "open":
+            raise SystemExit("Blocked: job PR closed without merging.")
+        sha = pr["head"]["sha"]
+        if "merge" not in fx.log:
+            local = subprocess.check_output(["git", "-C", data["worktree"], "rev-parse", "--verify",
+                                             f"refs/heads/{data['branch']}"], text=True).strip()
+            if local != sha:
+                raise SystemExit("Blocked: PR head differs from the local gated branch; publish it via create-pr.")
+        fx.begin("merge", {"number": number, "head": sha})
+        request("PUT", f"{fx.root}/pulls/{number}/merge",
+                {"merge_method": cfg.get("merge_method", "merge"), "sha": sha})
+        pr = linked_pr(fx, number)
+    if not pr["merged"] or not pr.get("merge_commit_sha"):
+        raise SystemExit("Blocked: merge result not confirmed; do not replay merge.")
+    confirm_merge(fx, pr)
+    data["merge_sha"] = pr["merge_commit_sha"]
+    atomic_write_json(fx.job_path, data)
+    if data.get("issue"):
+        attempts = fx.log.get("merge-disposition-checks", 0)
+        if attempts >= 3:
+            raise SystemExit("Blocked: merge disposition checks exhausted; reconcile issue and claim manually.")
+        fx.log["merge-disposition-checks"] = attempts + 1
+        atomic_write_json(fx.path, fx.log)
+        if not disposed(cfg, issue(cfg, data["issue"])):
+            fx.close(data["issue"], "completed")
+        fx.finish("merge-disposition-checks")
+    print(json.dumps({"job_id": args.job_id, "pr_number": number, "merged": True, "merge_sha": data["merge_sha"]}))
 
 
 def cmd_escalate(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
@@ -441,15 +696,14 @@ def cmd_escalate(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> N
         )
         return
 
-    slug = get_repo_slug(cfg)
-    update_labels(slug, int(issue_num), add=[label], remove=[])
-    comment_res = post_comment(slug, int(issue_num), body)
+    fx = Effects(repo, cfg, job_id)
+    fx.labels(int(issue_num), [label], [])
+    comment_res = fx.comment(int(issue_num), body)
     print(json.dumps({"job_id": job_id, "issue": issue_num, "owners": owners, "label": label, **comment_res}, indent=2))
 
 
-def cmd_close(_repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+def cmd_close(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
     """Post an explanation comment and close an invalid or rejected GitHub issue."""
-    slug = get_repo_slug(cfg)
     comment = Path(args.comment_file).read_text(encoding="utf-8") if args.comment_file else (args.comment or "")
     if not comment.strip():
         raise SystemExit("Closing an issue requires a non-empty --comment or --comment-file.")
@@ -470,25 +724,9 @@ def cmd_close(_repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> Non
         )
         return
 
-    comment_res = post_comment(slug, args.issue_number, comment)
-    if shutil.which("gh"):
-        run_gh(
-            [
-                "issue",
-                "close",
-                str(args.issue_number),
-                "--repo",
-                slug,
-                "--reason",
-                "not planned" if reason == "not_planned" else "completed",
-            ]
-        )
-    else:
-        api_request(
-            "PATCH",
-            f"/repos/{slug}/issues/{args.issue_number}",
-            {"state": "closed", "state_reason": reason},
-        )
+    fx = Effects(repo, cfg, args.job_id)
+    comment_res = fx.comment(args.issue_number, comment)
+    fx.close(args.issue_number, reason)
     print(
         json.dumps(
             {
@@ -586,9 +824,9 @@ def cmd_request_spec_signoff(repo: Path, cfg: dict[str, Any], args: argparse.Nam
         )
         return
 
-    slug = get_repo_slug(cfg)
-    update_labels(slug, int(issue_num), add=[review_label], remove=[])
-    comment_res = post_comment(slug, int(issue_num), body)
+    fx = Effects(repo, cfg, job_id)
+    fx.labels(int(issue_num), [review_label], [])
+    comment_res = fx.comment(int(issue_num), body)
     print(json.dumps({"job_id": job_id, "issue": issue_num, "label": review_label, **comment_res}, indent=2))
 
 
@@ -600,11 +838,22 @@ def main() -> None:
     p_q = sub.add_parser("queue", help="List open untriaged GitHub issues in FIFO order")
     p_q.add_argument("--labeled-only", action="store_true", help="Restrict to issues with the queue label")
     p_q.add_argument("--label", help="Filter by a specific GitHub label")
+    p_q.add_argument("--limit", type=int, help="Limit results after excluding claimed issues")
 
     p_fetch = sub.add_parser("fetch", help="Fetch a GitHub issue to markdown")
     p_fetch.add_argument("issue_number", type=int)
     p_fetch.add_argument("--out", help="Output path for issue.md")
-    sub.add_parser("eligible", help="Check if an issue is eligible for intake").add_argument("issue_number", type=int)
+    p_el = sub.add_parser("eligible", help="Check if an issue is eligible for intake")
+    p_el.add_argument("issue_number", type=int)
+    p_el.add_argument("--label")
+    for name in ("disposition", "parked"):
+        sub.add_parser(name).add_argument("issue_number", type=int)
+    for name in ("merge-status", "unpark"):
+        sub.add_parser(name).add_argument("job_id")
+    p_recovery = sub.add_parser("recovery-status", help="Check definitive remote evidence for a foreign claim")
+    p_recovery.add_argument("issue_number", type=int)
+    for opt in ("--claim-sha", "--head", "--base"):
+        p_recovery.add_argument(opt, required=True)
 
     p_comment = sub.add_parser("comment", help="Post a comment on an issue or PR")
     p_comment.add_argument("number", type=int)
@@ -622,6 +871,9 @@ def main() -> None:
     p_close.add_argument("--comment-file")
     p_close.add_argument("--reason", choices=["not_planned", "completed"], default="not_planned")
     p_close.add_argument("--dry-run", action="store_true")
+    for p in (p_comment, p_label, p_close):
+        p.add_argument("--job", "--job-id", dest="job_id", default=os.environ.get("ERWIN_JOB_ID"),
+                       help="The job whose verified claim authorizes this mutation")
 
     p_pr = sub.add_parser("create-pr", help="Push branch and open PR with Closes #N and cost footer")
     p_pr.add_argument("job_id")
@@ -658,6 +910,11 @@ def main() -> None:
     handlers = {
         "queue": cmd_queue,
         "eligible": cmd_eligible,
+        "disposition": cmd_disposition,
+        "parked": cmd_disposition,
+        "unpark": cmd_unpark,
+        "merge-status": cmd_merge_status,
+        "recovery-status": cmd_recovery_status,
         "fetch": cmd_fetch,
         "comment": cmd_comment,
         "label": cmd_label,
@@ -668,7 +925,21 @@ def main() -> None:
         "merge-pr": cmd_merge_pr,
         "escalate": cmd_escalate,
     }
-    handlers[args.command](repo, cfg, args)
+    if args.command in {"comment", "label", "close", "create-pr", "merge-pr", "request-spec-signoff",
+                        "escalate", "unpark"} and not getattr(args, "dry_run", False):
+        if not args.job_id:
+            parser.error("this issue mutation requires --job ID")
+        directory = repo / "factory" / "jobs" / validate_job_id(args.job_id)
+        if not (directory / "job.json").is_file():
+            raise SystemExit("Job not found.")
+        if args.command in {"create-pr", "merge-pr"}:
+            with admission_lock(repo, args.job_id), file_lock(directory / "github.lock"):
+                handlers[args.command](repo, cfg, args)
+        else:
+            with file_lock(directory / "github.lock"):
+                handlers[args.command](repo, cfg, args)
+    else:
+        handlers[args.command](repo, cfg, args)
 
 
 if __name__ == "__main__":
