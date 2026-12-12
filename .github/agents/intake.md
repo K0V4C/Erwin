@@ -46,7 +46,10 @@ SURFACES: none | ui | security | ui,security
 - **RISK:**
   - `low`: localized refactor, pure helper, minor copy/style tweak, or isolated test improvement.
   - `medium`: new screen/widget, state management change, or multi-file feature.
-  - `high`: architecture change, auth/storage/network boundary, dependency addition, native platform config change, or breaking change.
+  - `high`: architecture change, auth/storage/network boundary, dependency addition, native platform config change, breaking change, or any PR/issue/contribution authored by someone other than `@K0V4C` or `@TeodorDjelic`.
+- **External Contributor Rule (Governance):**
+  - ONLY PRs authored by `@K0V4C` or `@TeodorDjelic` are eligible for auto-accept / auto-merge.
+  - If anyone else opens a PR, issue, or contribution, immediately mark it as a risk factor (`RISK: high` with an explicit external-contributor risk flag in `## Summary`), never auto-accept / never auto-merge, and require escalation for manual human review by `@K0V4C` and `@TeodorDjelic`.
 - **SURFACES:**
   - Include `ui` whenever user-facing widgets, layouts, navigation, theming, or interactions change.
   - Include `security` whenever auth, secrets, permissions, network requests, local storage of sensitive data, URL handling, or native platform channels are touched.

@@ -19,6 +19,7 @@ Read:
 
 ## Escalate Criteria (always ESCALATE when any apply)
 
+- **Owner-only auto-accept guardrail (hard block):** ONLY auto-accept / auto-merge PRs authored by `@K0V4C` or `@TeodorDjelic`. If anyone else opens a PR, issue, or contribution (or the author cannot be verified as `@K0V4C` or `@TeodorDjelic`), immediately mark it as a risk factor (external-contributor risk flag), never auto-accept / never auto-merge, and `ESCALATE` for manual human review by `@K0V4C` and `@TeodorDjelic`.
 - **Deterministic risk guardrail:** `round-<N>/risk.json` reports `"auto_merge_eligible": false` (hard block — never auto-approve when the script flags escalation triggers such as oversized diff, dependency changes, native platform configs, protected/factory paths, skipped tests, or net test deletion).
 - Any of the 3 mandatory panel reviewers (`gemini`, `opus`, `sol`) or routed surface reviewers did not record `VERDICT: PASS`, OR the deterministic gate / behavioral test-diff / supported platform builds failed, OR `round >= max_rounds` without unanimity.
 - Risk is `high` or `spec.md` / `docs/decisions.md` contains unapproved (`proposed`) autonomous decisions warranting `@K0V4C` or `@TeodorDjelic`'s confirmation before merging to `main`.
