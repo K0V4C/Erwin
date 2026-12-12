@@ -241,7 +241,7 @@ We fix **`N_exact = 14`** (applied to $N_{\text{rem}}$ *after* Stage 0 preproces
 **Rationale:**
 - At $N_{\text{exact}} = 14$, the exact bitmask DP fits comfortably inside L2 cache (`176 KiB`) and completes in `< 5 ms` synchronously on all 5 Flutter targets (well below the `16.6 ms` 60fps frame budget).
 - Because Stage 0 removes settled participants and exact opposing pairs first, real-world groups of 16–22+ people often reduce to $N_{\text{rem}} \le 14$ and still receive a provably optimal solution.
-- Using $O(N \cdot 2^N)$ bitmask DP (rather than $O(3^N)$ submask enumeration, where $3^{14} = 4.78 \times 10^6$) achieves a ~42× speedup at $N = 14$.
+- Using $O(N \cdot 2^N)$ bitmask DP ($14 \cdot 2^{14} = 229{,}376$ asymptotic bound; $14 \cdot 2^{13} = 114{,}688$ exact single-bit transitions) rather than $O(3^N)$ submask enumeration ($3^{14} = 4{,}782{,}969$) achieves a ~21× speedup on the asymptotic bound ($4{,}782{,}969 / 229{,}376 \approx 20.9\times$, and ~42× on exact transition count $4{,}782{,}969 / 114{,}688 \approx 41.7\times$) at $N = 14$.
 
 ### 4.3 Tier 1: Exact Bitmask DP Solver (`N_rem <= 14`)
 
