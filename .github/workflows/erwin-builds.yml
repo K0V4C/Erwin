@@ -1,0 +1,148 @@
+name: Erwin Platform Builds
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: android
+            label: Android APK (debug)
+            os: ubuntu-latest
+          - target: linux
+            label: Linux (release)
+            os: ubuntu-latest
+          - target: web
+            label: Web (release)
+            os: ubuntu-latest
+          - target: ios
+            label: iOS (release, no-codesign)
+            os: macos-latest
+          - target: macos
+            label: macOS (release)
+            os: macos-latest
+          - target: windows
+            label: Windows (release)
+            os: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 17 (Temurin)
+        if: matrix.target == 'android'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Linux build dependencies
+        if: matrix.target == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libgtk-3-dev \
+            liblzma-dev
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: '3.50.3'
+          channel: 'stable'
+          cache: true
+
+      - name: Fetch Flutter dependencies
+        working-directory: app
+        shell: bash
+        run: flutter pub get
+
+      - name: Build Android APK (debug)
+        if: matrix.target == 'android'
+        working-directory: app
+        shell: bash
+        run: |
+          flutter build apk --debug
+          test -s build/app/outputs/flutter-apk/app-debug.apk
+
+      - name: Build Linux (release)
+        if: matrix.target == 'linux'
+        working-directory: app
+        shell: bash
+        run: |
+          flutter build linux --release
+          test -x build/linux/x64/release/bundle/erwin
+
+      - name: Build Web (release)
+        if: matrix.target == 'web'
+        working-directory: app
+        shell: bash
+        run: |
+          flutter build web --release
+          test -s build/web/index.html
+          test -s build/web/flutter_bootstrap.js
+
+      - name: Build iOS (release, no-codesign)
+        if: matrix.target == 'ios'
+        working-directory: app
+        shell: bash
+        run: |
+          flutter build ios --release --no-codesign
+          test -d build/ios/iphoneos/Runner.app
+
+      - name: Build macOS (release)
+        if: matrix.target == 'macos'
+        working-directory: app
+        shell: bash
+        run: |
+          flutter build macos --release
+          test -d build/macos/Build/Products/Release/erwin.app
+
+      - name: Build Windows (release)
+        if: matrix.target == 'windows'
+        working-directory: app
+        shell: bash
+        run: |
+          flutter build windows --release
+          test -s build/windows/x64/runner/Release/erwin.exe
+
+  all-platform-builds:
+    name: All platform builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - build
+    if: always()
+    steps:
+      - name: Verify all platform builds succeeded
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          echo "Matrix build job result: ${BUILD_RESULT}"
+          if [ "${BUILD_RESULT}" != "success" ]; then
+            echo "One or more platform builds did not succeed (result: ${BUILD_RESULT})." >&2
+            exit 1
+          fi
