@@ -68,6 +68,40 @@ void main() {
           expect(filledMin?.height, greaterThanOrEqualTo(48.0));
           expect(outlinedMin?.width, greaterThanOrEqualTo(48.0));
           expect(outlinedMin?.height, greaterThanOrEqualTo(48.0));
+
+          expect(theme.navigationBarTheme.elevation, 0);
+          expect(theme.navigationBarTheme.height, 68);
+          expect(
+            theme.navigationBarTheme.backgroundColor,
+            theme.colorScheme.surfaceContainerLow,
+          );
+          expect(
+            theme.navigationBarTheme.indicatorColor,
+            theme.colorScheme.primaryContainer,
+          );
+          expect(
+            theme.navigationBarTheme.iconTheme?.resolve(<WidgetState>{
+              WidgetState.selected,
+            })?.color,
+            theme.colorScheme.onPrimaryContainer,
+          );
+          expect(
+            theme.navigationBarTheme.iconTheme?.resolve(<WidgetState>{})?.color,
+            theme.colorScheme.onSurfaceVariant,
+          );
+
+          expect(
+            theme.floatingActionButtonTheme.backgroundColor,
+            theme.colorScheme.primary,
+          );
+          expect(
+            theme.floatingActionButtonTheme.foregroundColor,
+            theme.colorScheme.onPrimary,
+          );
+          expect(
+            theme.floatingActionButtonTheme.shape,
+            isA<RoundedRectangleBorder>(),
+          );
         }
       },
     );
@@ -84,6 +118,10 @@ void main() {
 
         final Map<String, (Color, Color)> pairs = <String, (Color, Color)>{
           'onPrimary on primary': (colors.onPrimary, colors.primary),
+          'onPrimaryContainer on primaryContainer': (
+            colors.onPrimaryContainer,
+            colors.primaryContainer,
+          ),
           'onSurface on surface': (colors.onSurface, colors.surface),
           'primary on surface': (colors.primary, colors.surface),
           'onPastelTeal on pastelTeal': (
