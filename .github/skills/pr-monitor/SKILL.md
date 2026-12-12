@@ -1,6 +1,6 @@
 ---
 name: pr-monitor
-description: Periodic GitHub PR and issue monitor for K0V4C/Erwin runnable by @K0V4C or @TeodorDjelic. Uses a 5m minimum/default schedule with fail-closed budget & telemetry checks, zero-LLM snapshot pre-filtering, locked persistent state, strict CI/approval/risk/test-diff merge gates, CI-gated SHA-bound 4-model review council, monitor-owned worktrees, and external-contribution escalation.
+description: Periodic GitHub PR and issue monitor for K0V4C/Erwin runnable by @K0V4C or @TeodorDjelic. Uses a 5m minimum/default schedule with fail-closed budget & telemetry checks, zero-subagent snapshot pre-filtering, locked persistent state, strict CI/approval/risk/test-diff merge gates, CI-gated SHA-bound 4-model review council, monitor-owned worktrees, and external-contribution escalation.
 ---
 
 # Erwin PR & Issue Monitor (`/pr-monitor`)
@@ -51,25 +51,25 @@ Periodic PR and issue monitoring skill for `K0V4C/Erwin` (`factory/config.json -
    - If any page fails, returns GraphQL `errors`, lacks `pageInfo`, leaves `hasNextPage == true` without a new `endCursor`, or shows a head SHA mismatch across REST/GraphQL/commit reads, **fail closed** (do not persist a snapshot hash in Step 0, and classify the PR as `HOLD_PR` in Step 1/2).
    - **Reply ID mapping:** Each inline thread's REST reply target is the numeric `databaseId` of its **root comment** (`comments.nodes[0].databaseId`), NOT the GraphQL thread `id` and NOT a nested reply's `databaseId`. Track the root `databaseId` alongside the exact unanswered `latest_peer_comment_id`.
 8. **Canonical verified diff & deterministic gate (trusted `<main_repo>` scripts; pinned `<base_sha>` and `<headRefOid>`):**
-   - Fetch base and head in **two separate commands** (never combined into one `FETCH_HEAD`):
-     1. `git -C <main_repo> fetch origin "refs/heads/<baseRefName>:refs/remotes/origin/<baseRefName>"` and pin `base_sha=$(git -C <main_repo> rev-parse --verify "refs/remotes/origin/<baseRefName>")`.
-     2. `git -C <main_repo> fetch origin "refs/heads/<headRefName>"` and assert `git -C <main_repo> rev-parse FETCH_HEAD == <headRefOid>`.
+   - Fetch base and head into **reservation-scoped local refs** (never sharing mutable `FETCH_HEAD` across parallel workers; delete `refs/erwin-monitor/<token>/*` in `finally` cleanup):
+     1. `git -C <main_repo> fetch origin "+refs/heads/<baseRefName>:refs/erwin-monitor/<token>/base"` and pin `base_sha=$(git -C <main_repo> rev-parse --verify "refs/erwin-monitor/<token>/base")`.
+     2. `git -C <main_repo> fetch origin "+refs/heads/<headRefName>:refs/erwin-monitor/<token>/head"` and assert `git -C <main_repo> rev-parse --verify "refs/erwin-monitor/<token>/head" == <headRefOid>`.
    - Create a detached monitor-owned worktree with a **purpose-scoped path** under `../Erwin-pr-monitor-worktrees/` (`pr-<num>-<short_sha>-merge-gate` for Step 2.2, `pr-<num>-<short_sha>-council` for Step 2.4, `pr-<num>-<short_sha>-reply` for Step 2.3), registered in `state.json -> worktrees` and bound to the reservation's `token`. Remove and deregister `-merge-gate` right after merge-gate checks finish; **in Step 2.4 (`NEEDS_REVIEW`), keep `-council` alive through council completion** so every standalone reviewer inspects files inside `<council-worktree>` against the three-dot `<base_sha>...<headRefOid>` diff, and remove/deregister it only after all tracked reviewer `agent_ids` exit.
    - Run ALL deterministic gate scripts from the **trusted main checkout (`<main_repo>`)** against the verified worktree and pinned `<base_sha>` (never execute the PR branch's own copies):
      1. `<main_repo>/factory/bin/risk-classify --repo <main_repo> --target <worktree> --base <base_sha>`:
         - **Invalid gate output** (non-zero exit, invalid JSON, or `files_changed == 0` when GitHub PR metadata shows `changedFiles > 0`): **fail closed immediately** (`HOLD_PR`, abort merge and do not run/approve a council).
         - **Valid `"auto_merge_eligible": false`:** in Step 2.2 (`MERGEABLE_PR`), classify as `HOLD_PR` (never auto-merge); in Step 2.4 (`NEEDS_REVIEW`), proceed with the read-only council so human owners get full findings, but unconditionally block auto-`APPROVE` and submit formal `REQUEST_CHANGES` noting mandatory human sign-off.
      2. Before **automatic merge**, also run `<main_repo>/factory/checks.sh <worktree>` AND (when `factory/config.json -> risk_policy.block_on_test_diff_noop` is `true`) `<main_repo>/factory/bin/verify-test-diff --repo <main_repo> --target <worktree> --base <base_sha>`. Parse `verify-test-diff` JSON stdout and fail closed (`HOLD_PR`) on non-zero exit, malformed JSON, `verdict != "PASS"` (including `"WARN"` when production files changed without verified tests unless explicitly human-exempted), or zero non-skipped verified regression test files for a production-code PR.
-9. **Canonical `Cost-Spike Risk` rubric (self-contained — enforced by review councils and merge gates):**
+9. **Canonical `Cost-Spike Risk` rubric (single source of truth for `/pr-monitor` councils, standalone reviewers, and merge gates):**
    - Classify a PR as **`spike-risk`** (mandatory human sign-off by `@K0V4C` / `@TeodorDjelic`; never auto-approve or auto-merge) if it introduces or amplifies ANY of the 7 cost-spike triggers:
      1. Paid cloud/Azure infrastructure or managed service provisioning.
-     2. New paid/metered third-party APIs or per-call/per-seat billing.
-     3. Unbounded database/storage growth or high-frequency write amplification.
-     4. Scheduled/recurring background polling, cron loops, or autonomous LLM workflows.
+     2. New paid/metered third-party APIs, push/email/SMS fan-out, or per-call/per-seat billing.
+     3. Unbounded database/storage growth, high-frequency write amplification, or removed rate limits/caching.
+     4. Scheduled/recurring background polling, cron loops, autonomous LLM workflows, or unquantified recurring cost.
      5. High-egress, media, or streaming bandwidth amplification.
      6. CI runner, build-matrix, or workflow-trigger cost amplification.
-     7. Multi-agent, elevated-model, or retry-amplified AI spend without hard caps.
-   - Otherwise classify as **`low`** (bounded minor operational/CI/AI cost impact) or **`none`** (zero cost-spike impact). Require every PR's `## Cost Impact` section to declare `Cost-Spike Risk: none | low | spike-risk`, all six operational dimensions (`Runtime / Compute`, `Azure / Cloud`, `Third-Party APIs`, `Database / Storage`, `Egress / Bandwidth`, `CI / Runners`), and `AI Factory Spend` (`./factory/bin/usage`).
+     7. Multi-agent, elevated-model, or retry/backoff-amplified spend (AI or non-AI) without hard caps.
+   - Otherwise classify as **`low`** (bounded minor operational/CI/AI cost impact) or **`none`** (zero cost-spike impact). Require every PR's `## Cost Impact` section to declare a single unambiguous `Cost-Spike Risk: none | low | spike-risk` line, all six operational dimensions (`Runtime / Compute`, `Azure / Cloud`, `Third-Party APIs`, `Database / Storage`, `Egress / Bandwidth`, `CI / Runners`), and `AI Factory Spend` (`./factory/bin/usage`).
 
 ## Persistent State, Locking, Concurrency, Retries & Spend Bounds
 
@@ -91,26 +91,27 @@ Schema:
 - `worktrees`: map of monitor-owned worktree paths `{path: {pr, head_ref, head_sha, purpose, token, created_at}}`.
 
 Enforce these bounds across every tick:
-- **Tokenized reservations & crash reconciliation:** Under `state.lock`, generate a unique `token` and record `{status: "in_flight", token, agent_ids: [], worktree?, started_at}` BEFORE releasing the lock to launch subagent(s), then record every launched subagent ID in `agent_ids` (for a review council, ALL panel + routed specialist IDs); count all active `in_flight` reservations toward concurrency caps. Require matching `token` on mutation/completion writes. On tick start, allow a `2m` launch grace period before treating an `in_flight` record with empty `agent_ids` as orphaned; **never** reclaim a reservation or remove its `worktree` while ANY ID in `agent_ids` is still active in `list_agents(include_completed=false)` (if stuck past `30m`, stop/reconcile every live worker first). Reconcile abandoned entries against GitHub state before incrementing `attempts`.
+- **Tokenized reservations & crash reconciliation:** Under `state.lock`, generate a unique `token` and record `{status: "in_flight", token, agent_ids: [], worktree?, started_at}` BEFORE releasing the lock to launch subagent(s) (embedding `token` in each subagent's task `name` so a crash before `agent_ids` is persisted can still discover live workers via `list_agents(include_completed=false)`), then record every launched subagent ID in `agent_ids` (for a review council, ALL panel + routed specialist IDs); count all active `in_flight` reservations toward concurrency caps. Require matching `token` on mutation/completion writes. On tick start, allow a `2m` launch grace period before treating an `in_flight` record with no live matching `agent_id` or `token`-named worker as orphaned; **never** reclaim a reservation or remove its `worktree` while ANY matching worker is active or launch status is uncertain (if stuck past `30m`, stop/reconcile every live worker first). Reconcile abandoned entries against GitHub state before incrementing `attempts`.
 - **No duplicate work across ticks:** Skip any `(pr, head_sha, action)` whose persisted state is `done` or `escalated` for the same `(head_sha, fingerprint)`, or actively `in_flight`.
   - Unchanged `HOLD_PR` holds and `EXTERNAL_PR` alerts fire **once** per `(pr, head_sha, fingerprint)`. External issues track `labeled` and `owner_notified` independently so a crash after labeling still completes the owner alert once without duplicating labels.
   - **Replies without a changed diff:** If `ME` already reviewed `head_sha` on a `PEER` PR and `PEER` replies without pushing a new commit (`head_sha` unchanged), do **not** re-launch the 4-model review council; wait for a new `head_sha`.
-  - **Durable push-then-reply recovery:** Always inspect and resume any unfinished `comment_reply` journal for a PR **before** deriving a fresh fingerprint from triage (so partial progress on `A,B` never loses its saved `pushed_sha`, `target_reply_ids`, or retry counter when only `B` remains unanswered). Initialize `target_reply_ids` and `replied_ids: []` under `state.lock` before posting replies even when no code edit or push is needed; when code changes are committed, also journal `pending_push_sha` before `git push`. On recovery or retry, first check whether `pending_push_sha` landed on `origin/<headRefName>` (promoting to `pushed_sha`) AND reconcile live GitHub replies by exact target ID (inline thread reply by `ME` after the target comment, or top-level comment containing `Re: <target_id>`) into `replied_ids` BEFORE posting any remaining `target_reply_ids - replied_ids` — preventing both duplicate pushes and duplicate replies after a crash between POST and state write.
-- **Bounded retries with exponential backoff & jitter:** At most `2` attempts per `(pr, action, fingerprint)` (preserved across a checkpointed `pending_push_sha`/`pushed_sha`), with exponential backoff + ±20% jitter (`~5m` after attempt 1, `~10m` cap before escalation, stored in `next_retry_at`). After `2` failures, set `status: "escalated"`, alert `@K0V4C` / `@TeodorDjelic` once, and stop retrying until `head_sha` or `fingerprint` changes.
+  - **Durable push-then-reply recovery:** Before `NO_ACTION` or deriving a fresh fingerprint from triage, inspect any active unfinished `comment_reply` journal (`status in {"in_flight", "failed"}` with `target_reply_ids` / `pending_push_sha` / `pushed_sha`) for a PR so partial progress on `A,B` preserves its saved `pushed_sha`, `target_reply_ids`, and retry counter when only `B` remains unanswered. Close journals once every `target_reply_id` is reconciled on GitHub, and **archive** exhausted `status == "escalated"` journals so genuinely NEW peer feedback (`unanswered_peer_comment_ids` containing any ID not in the escalated fingerprint) starts a fresh journal without being blocked by an old escalated attempt. Initialize `target_reply_ids` and `replied_ids: []` under `state.lock` before posting replies even when no code edit or push is required; when code changes are committed, also journal `pending_push_sha` before `git push`. On recovery or retry, check whether `pending_push_sha` landed on `origin/<headRefName>` (promoting to `pushed_sha`) AND reconcile live GitHub replies by exact target ID into `replied_ids` BEFORE posting remaining `target_reply_ids - replied_ids`.
+- **Bounded retries with exponential backoff & jitter:** At most `2` attempts per `(pr, action, fingerprint)` (preserved across a checkpointed `pending_push_sha`/`pushed_sha`), with exponential backoff + ±20% jitter (`~5m` after attempt 1 before attempt 2, stored in `next_retry_at`). After `2` failures, set `status: "escalated"`, alert `@K0V4C` / `@TeodorDjelic` once, and stop retrying that fingerprint until `head_sha` or new peer feedback changes it.
 - **Bounded concurrency & deferred wakeup:** At most `2` concurrent comment-fixer subagents and at most `1` active review council at a time across the monitor (counting active `in_flight` reservations). Never count or disturb factory worker slots in `../Erwin-worktrees/`. Record excess actionable items in `state.json -> deferred`; revalidate and drain `deferred` entries on subsequent ticks as soon as capacity or budget opens.
 - **Fail-closed budget & telemetry guard (runs BEFORE Step 1 triage AND re-checked BEFORE Step 2 dispatches):**
-  1. Resolve `usage.session_db_path` from `<main_repo>/factory/config.json` merged with optional `<main_repo>/factory/config.local.json` (default `~/.copilot/session-store.db`), open it read-only via SQLite, and verify BOTH `sessions` and `assistant_usage_events` tables exist (missing/unreadable DB or missing tables fails closed immediately — never mistake empty fallback output for verified telemetry).
-  2. Run `<main_repo>/factory/bin/usage summary --format json` and verify exit code `0`, valid JSON, numeric `budgets.daily_usd`, list `by_day`, and list `alerts`.
+  1. Resolve `verified_db` from `usage.session_db_path` in `<main_repo>/factory/config.json` merged with optional `<main_repo>/factory/config.local.json` (default `~/.copilot/session-store.db`), open `verified_db` read-only via SQLite, and verify BOTH `sessions` and `assistant_usage_events` tables exist (missing/unreadable DB or missing tables fails closed immediately — never mistake empty fallback output for verified telemetry).
+  2. Run `<main_repo>/factory/bin/usage summary --repo <main_repo> --db <verified_db> --format json` (explicitly pinning both `--repo` and `--db` so the table check and spend report read the exact same config and database) and verify exit code `0`, valid JSON, numeric `budgets.daily_usd`, list `by_day`, and list `alerts`.
   3. Compute today's UTC spend from `by_day` (`next((row["estimated_usd"] for row in by_day if row.get("date") == utc_today), 0.0)`) and check `alerts`: fail closed if `today_usd >= budgets.daily_usd` OR any alert entry has `scope == "daily"` and `level == "EXCEEDED"`.
-  4. Whenever the guard fails, telemetry is unavailable, or daily spend is at/above `budgets.daily_usd`: launch zero LLM agents (skip Haiku triage, councils, fixers, and any automatic post-merge `git pull` that could trigger the paid `prompt-guard` hook), alert `@K0V4C` / `@TeodorDjelic` once per UTC day (`budget_alert_date`), and exit.
+  4. Whenever the guard fails, telemetry is unavailable, or daily spend is at/above `budgets.daily_usd`: launch zero LLM subagents (skip Haiku triage, councils, fixers, and any automatic post-merge `git pull` that could trigger the paid `prompt-guard` hook), alert `@K0V4C` / `@TeodorDjelic` once per UTC day (`budget_alert_date`), and exit.
 
-## Step 0: Zero-LLM Snapshot Pre-Filter & Budget Gate
+## Step 0: Zero-Subagent Snapshot Pre-Filter & Budget Gate
 
-1. Run the fail-closed budget & telemetry guard above. If tripped or unavailable, stop with zero LLM calls.
-2. Compute a complete, **all-pages** snapshot hash (NEVER cap open PRs, open issues, or nested discussion/thread connections at `100`). If ANY page or API call fails, returns GraphQL `errors`, returns invalid JSON, or leaves `hasNextPage == true`, **fail closed**: abort the snapshot, **do NOT persist `last_snapshot_hash`**, and do NOT exit silently on partial data.
+1. Run the fail-closed budget & telemetry guard above. If tripped or unavailable, stop with zero LLM subagents launched.
+2. Compute a complete, **all-pages** snapshot hash (NEVER cap open PRs, open issues, or nested discussion/thread connections at `100`). If ANY page or API call fails, returns GraphQL `errors`, returns invalid JSON, leaves `hasNextPage == true`, or observes a PR head SHA change during pagination, **fail closed**: abort the snapshot, **do NOT persist `last_snapshot_hash`**, and do NOT exit silently on partial data.
    ```python
-   # pr-monitor-snapshot: python3 - <main_repo>
+   # pr-monitor-snapshot: python3 - <main_repo> [--state-file <path>]
    import hashlib, json, os, subprocess, sys
+   from pathlib import Path
 
    OWNER, REPO = "K0V4C", "Erwin"
 
@@ -125,10 +126,13 @@ Enforce these bounds across every tick:
 
    def _default_run(cmd):
        full_cmd = [*_cmd_prefix(cmd[0]), *cmd[1:]]
-       return subprocess.run(full_cmd, check=True, capture_output=True, text=True).stdout
+       return subprocess.run(
+           full_cmd, check=True, capture_output=True, text=True, encoding="utf-8"
+       ).stdout
 
    Q_PR_META = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
-     mergeable mergeStateStatus reviewDecision isDraft baseRefName headRefOid
+     mergeable mergeStateStatus reviewDecision isDraft baseRefName baseRefOid headRefName headRefOid
+     isCrossRepository headRepositoryOwner{login}
      commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}
    }}}"""
    Q_PR_REVIEWS = """query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){
@@ -257,12 +261,19 @@ Enforce these bounds across every tick:
                if rollup is not None
                else []
            )
+           meta_after = gql(Q_PR_META, pv)["repository"]["pullRequest"]
+           if not isinstance(meta_after, dict) or meta_after.get("headRefOid") != rest_head or meta_after.get("baseRefOid") != meta.get("baseRefOid"):
+               raise RuntimeError(f"PR #{num} changed mid-snapshot")
            pr_entries.append({
                "number": num,
                "updated_at": pr.get("updated_at"),
                "author": (pr.get("user") or {}).get("login"),
-               "base": pr["base"]["ref"],
+               "base": meta.get("baseRefName") or pr["base"]["ref"],
+               "base_sha": meta.get("baseRefOid"),
+               "head_ref": meta.get("headRefName") or pr["head"]["ref"],
                "head_sha": rest_head,
+               "is_cross_repo": meta.get("isCrossRepository"),
+               "head_owner": (meta.get("headRepositoryOwner") or {}).get("login"),
                "draft": pr.get("draft"),
                "labels": sorted(lbl["name"] for lbl in pr.get("labels", [])),
                "mergeable": meta.get("mergeable"),
@@ -285,13 +296,29 @@ Enforce these bounds across every tick:
        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
        return hashlib.sha256(canonical).hexdigest()
 
+   def persist_snapshot_hash(state_file, digest):
+       path = Path(state_file)
+       state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+       state["last_snapshot_hash"] = digest
+       tmp = path.with_suffix(path.suffix + ".tmp")
+       tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+       tmp.replace(path)
+
    if __name__ == "__main__":
-       print(compute_snapshot(sys.argv[1]))
+       state_file = None
+       if len(sys.argv) == 4 and sys.argv[2] == "--state-file":
+           state_file = sys.argv[3]
+       elif len(sys.argv) != 2:
+           raise SystemExit("usage: python3 - <main_repo> [--state-file <path>]")
+       digest = compute_snapshot(sys.argv[1])
+       if state_file:
+           persist_snapshot_hash(state_file, digest)
+       print(digest)
    ```
-3. Reconcile any stale `in_flight` entries under `state.lock`, then compare against `state.json -> last_snapshot_hash`:
+3. Run the Step 0 pre-check **without** `--state-file` (so `last_snapshot_hash` is never advanced before Step 1/2 finish), reconcile any stale `in_flight` entries under `state.lock`, then compare against `state.json -> last_snapshot_hash`:
    - If Step 0 snapshot failed on any page/API call: **do NOT persist `last_snapshot_hash`** and do NOT silently exit as up-to-date — log the error and retry on the next tick (never masking changes behind a partial snapshot).
-   - If the hash is unchanged **AND** `state.json -> deferred` is empty **AND** no retry-eligible failed action (`status == "failed"`, `attempts < 2`, and `now >= next_retry_at`) is due, **exit silently immediately with zero LLM subagents launched**.
-   - Otherwise proceed to Step 1 (and explicitly revalidate/drain `state.json -> deferred` when capacity/budget is available). Update `last_snapshot_hash` after Step 2 completes only when the snapshot succeeded completely and no actionable items remain unscheduled.
+   - If the hash is unchanged **AND** `state.json -> deferred` is empty **AND** no active unfinished `comment_reply` journal (`status in {"in_flight", "failed"}`) or retry-eligible failed action (`status == "failed"`, `attempts < 2`, and `now >= next_retry_at`) is due, **exit silently immediately with zero LLM subagents launched**.
+   - Otherwise proceed to Step 1 (and explicitly revalidate/drain `state.json -> deferred` when capacity/budget is available). Persist `last_snapshot_hash` (via `--state-file` or `persist_snapshot_hash` under `state.lock`) ONLY after Step 2 completes with a complete snapshot and no actionable items remaining unscheduled.
 
 ## Step 1: Read-Only Triage (`claude-haiku-5.5`)
 
@@ -306,7 +333,7 @@ Delegate a fast, strictly read-only triage check via `task`:
 Pass `ME`, `PEER`, `K0V4C/Erwin`, and the already-processed/deferred keys from `state.json` so Haiku ignores unchanged items and inspects four areas:
 
 ### (A) Open Non-Draft PRs, Holds & Merge Eligibility
-- List **all** open non-draft PRs across **all pages** (`gh api --paginate --slurp "repos/K0V4C/Erwin/pulls?state=open&per_page=100"`, never capped at `100`) and paginate each PR's `reviews`, `comments`, `reviewThreads` (including nested thread `comments`), and `statusCheckRollup.contexts` via the canonical paginated GraphQL queries (failing closed on any page error).
+- List **all** open non-draft PRs across **all pages** (`gh api --paginate --slurp "repos/K0V4C/Erwin/pulls?state=open&per_page=100"`, never capped at `100`) and fetch each PR's `Q_PR_META` (`headRefName`, `baseRefName`, `baseRefOid`, `headRefOid`, `isCrossRepository`, `headRepositoryOwner.login`, `mergeable`, `mergeStateStatus`, `reviewDecision`) plus paginated `reviews`, `comments`, `reviewThreads` (including nested thread `comments`), and pinned-commit `statusCheckRollup.contexts` via the canonical paginated GraphQL queries (failing closed on any page error).
 - Flag any PR whose `author.login` is NOT in `{K0V4C, TeodorDjelic}` as `EXTERNAL_PR`.
 - For PRs authored by `K0V4C` or `TeodorDjelic`:
   - Apply the canonical **External-contribution boundary** and hold labels (`factory:needs-human`, `suspicious`, unapproved cost-spike / high-risk hold) -> classify as `HOLD_PR` with explicit `hold_reason`.
@@ -365,7 +392,7 @@ Execute actionable items in priority order:
 
 ### 2. Merge Eligible Non-Factory Owner PRs (`MERGEABLE_PR`)
 - Run the canonical **Verified Diff & Deterministic Gate** from trusted `<main_repo>` in a dedicated `-merge-gate` worktree (`../Erwin-pr-monitor-worktrees/pr-<num>-<short_sha>-merge-gate`): run `risk-classify` + `<main_repo>/factory/checks.sh <merge-gate-worktree>` + `verify-test-diff` (with JSON verdict validation) on pinned `<base_sha>...<headRefOid>`, and remove/deregister ONLY that `-merge-gate` worktree in a `finally` cleanup.
-- Immediately after the gate passes and before calling `gh pr merge`, **revalidate live on GitHub**: owner authorship, zero external-contribution signals, **Cost-Spike Risk clearance** (read the live PR body via `gh pr view <num> --repo K0V4C/Erwin --json body` plus any review/artifact risk flags; require an explicit `Cost-Spike Risk: none` or `Cost-Spike Risk: low` line — missing, unparseable, or `spike-risk` fails closed to `HOLD_PR`), canonical factory-owned/claimed & fork PR exclusion (including remote `factory-claims/issue-*` refs), unchanged `<baseRefName>` + `<base_sha>` (via `git -C <main_repo> ls-remote origin "refs/heads/<baseRefName>"`) and `<headRefOid>`, canonical CI-pass rule, exact-head peer `APPROVED` review (`commit_id == headRefOid`), zero active `CHANGES_REQUESTED` reviews, zero unresolved `reviewThreads` (paginated GraphQL), zero unanswered blocking peer comments, `mergeable == "MERGEABLE"`, and `mergeStateStatus == "CLEAN"`. If any check fails, base moved, or GitHub cannot enforce a required condition cleanly, classify as `HOLD_PR` for manual human merge instead of auto-merging.
+- Immediately after the gate passes and before calling `gh pr merge`, **revalidate live on GitHub**: owner authorship, zero external-contribution signals, **Cost-Spike Risk clearance** (read the live PR body via `gh pr view <num> --repo K0V4C/Erwin --json body` plus any review/artifact risk flags; require exactly ONE unambiguous `Cost-Spike Risk: none` or `Cost-Spike Risk: low` line — missing, unparseable, multiple/conflicting lines, or `spike-risk` fails closed to `HOLD_PR`), canonical factory-owned/claimed & fork PR exclusion (including remote `factory-claims/issue-*` refs), unchanged `<baseRefName>` + `<base_sha>` (via `git -C <main_repo> ls-remote origin "refs/heads/<baseRefName>"`) and `<headRefOid>`, canonical CI-pass rule, exact-head peer `APPROVED` review (`commit_id == headRefOid`), zero active `CHANGES_REQUESTED` reviews, zero unresolved `reviewThreads` (paginated GraphQL), zero unanswered blocking peer comments, `mergeable == "MERGEABLE"`, and `mergeStateStatus == "CLEAN"`. If any check fails, base moved, or GitHub cannot enforce a required condition cleanly, classify as `HOLD_PR` for manual human merge instead of auto-merging.
 - Serialize authorized merges **bottom-up** (PRs targeting `main` first, then stacked PRs once their base and checks settle), always pinned to the verified head SHA:
   ```bash
   gh pr merge <num> --repo K0V4C/Erwin --merge --delete-branch --match-head-commit <headRefOid>
@@ -376,23 +403,23 @@ Execute actionable items in priority order:
 ### 3. Address & Reply to `PEER` Comments on `ME`'s PRs (`COMMENT_REPLY_NEEDED`) — Bounded Parallel
 - Respect the concurrency cap (max `2` active comment-fixers) and retry ceiling (max `2` attempts per `(pr, comment_reply, fingerprint)`).
 - Re-verify live before dispatching (and before EVERY mutation, including push and reply-only resume): PR is non-fork (`isCrossRepository == false` and `headRepositoryOwner.login == "K0V4C"`), owned by `ME`, and excluded from factory ownership/remote claims (`factory-claims/issue-*`; fail closed on lookup error).
-- **Resume unfinished journal BEFORE deriving a new fingerprint:** If `state.json` already has an unfinished `comment_reply` journal (`status != "done"` with `target_reply_ids` / `pending_push_sha` / `pushed_sha`) for this PR, resume under that original journal key and retry counter rather than creating a fresh fingerprint from the remaining subset:
+- **Resume unfinished journal BEFORE deriving a new fingerprint:** If `state.json` has an active unfinished `comment_reply` journal (`status in {"in_flight", "failed"}` with `target_reply_ids` / `pending_push_sha` / `pushed_sha`) for this PR, resume under that original journal key and retry counter rather than creating a fresh fingerprint from the remaining subset (archive exhausted `status == "escalated"` journals so genuinely new peer feedback starts a fresh fingerprint cleanly):
   - Check whether `pending_push_sha` is already present on `origin/<headRefName>` (promoting to `pushed_sha` if landed).
-  - Reconcile live GitHub comments/threads by exact target ID (any inline thread reply posted by `ME` after the target comment, or top-level comment containing `Re: <target_id>`) into `replied_ids` BEFORE posting so a prior crash after POST never duplicates a reply.
+  - Reconcile live GitHub comments/threads by exact target ID (any inline thread reply posted by `ME` after the target comment, or top-level comment containing `Re: <target_id>`) into `replied_ids` BEFORE posting so a prior crash after POST never duplicates a reply; close the journal as `done` if all targets are already answered.
   - If `pushed_sha` is confirmed on remote (or no code edit was needed), skip editing/pushing and resume strictly at step 6 posting ONLY `target_reply_ids - replied_ids`.
-- Dispatch eligible fixers in parallel via `task` (`agent_type: "general-purpose"`, `model: "gemini-4-neon"`, `reasoning_effort: "high"`), instructing each subagent to:
+- Dispatch eligible fixers in parallel via `task` (`agent_type: "general-purpose"`, `model: "gemini-4-neon"`, `reasoning_effort: "high"`, embedding the reservation `token` in the task `name`), instructing each subagent to:
   1. Verify every target comment/review author is `PEER` (never reply to non-owners) and re-check live fork + remote factory claim exclusions before editing.
   2. **Never modify `factory/config.json -> protected_paths`** (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`). If addressing `PEER`'s comment requires editing any protected path, abort edits and escalate to `ME`.
   3. **Create ONLY a monitor-owned `-reply` worktree** under `../Erwin-pr-monitor-worktrees/pr-<num>-<short_sha>-reply` (NEVER inside `../Erwin-worktrees/`) and register it in `state.json -> worktrees` bound to the reservation `token`:
-     - Fetch exact head: `git -C <main_repo> fetch origin "refs/heads/<headRefName>"`.
-     - **Verify fetched head before editing:** Assert `git -C <main_repo> rev-parse FETCH_HEAD == <headRefOid>`. Abort without editing on mismatch.
+     - Fetch exact head into a reservation-scoped ref: `git -C <main_repo> fetch origin "+refs/heads/<headRefName>:refs/erwin-monitor/<token>/head"`.
+     - **Verify fetched head before editing:** Assert `git -C <main_repo> rev-parse --verify "refs/erwin-monitor/<token>/head" == <headRefOid>`. Abort without editing on mismatch.
      - Create detached worktree: `git -C <main_repo> worktree add --detach ../Erwin-pr-monitor-worktrees/pr-<num>-<short_sha>-reply <headRefOid>` and verify `git -C <worktree> rev-parse HEAD == <headRefOid>`.
   4. Inspect the PR diff, `PEER`'s unanswered comment(s)/review, and surrounding code. Always initialize `target_reply_ids` and `replied_ids: []` under `state.lock` (even when no code edit or push is required). If changes are needed: make minimal edits following `AGENTS.md`, run the **trusted main checkout's** `<main_repo>/factory/checks.sh <worktree>` (never the worktree's own copy), refresh UI PR screenshots / `## Cost Impact` in the PR description if visuals or cost posture changed (never committing `/.local/design-references/`), and commit with a conventional commit.
-  5. **Re-check exclusions, journal intent, and verify fetched head before pushing (when a commit was created):** Re-verify live fork + remote factory claim exclusions, journal `pending_push_sha = <new_commit_sha>` alongside `target_reply_ids` and `replied_ids` under `state.lock`, re-run `git -C <main_repo> fetch origin "refs/heads/<headRefName>"`, assert `git -C <main_repo> rev-parse FETCH_HEAD == <headRefOid>` (the exact SHA verified in step 3 — confirming no concurrent push landed), and push strictly non-force:
+  5. **Re-check exclusions, journal intent, and verify fetched head before pushing (when a commit was created):** Re-verify live fork + remote factory claim exclusions, journal `pending_push_sha = <new_commit_sha>` alongside `target_reply_ids` and `replied_ids` under `state.lock`, re-run `git -C <main_repo> fetch origin "+refs/heads/<headRefName>:refs/erwin-monitor/<token>/head"`, assert `git -C <main_repo> rev-parse --verify "refs/erwin-monitor/<token>/head" == <headRefOid>` (confirming no concurrent push landed), and push strictly non-force:
      ```bash
      git -C <worktree> push origin HEAD:refs/heads/<headRefName>
      ```
-     If remote head moved, abort the push (never force-push), clean up the `-reply` worktree, and exit. On push success, promote `pending_push_sha` -> `pushed_sha` under `state.lock` before posting replies.
+     If remote head moved, abort the push (never force-push), clean up the `-reply` worktree and `refs/erwin-monitor/<token>/*`, and exit. On push success, promote `pending_push_sha` -> `pushed_sha` under `state.lock` before posting replies.
   6. **Post explicit comment replies** (a git push alone never answers `PEER`'s comment), reconciling live GitHub replies first and persisting each newly answered ID into `replied_ids` immediately after each call:
      - For each remaining unanswered inline review thread (using the thread's **root comment numeric `databaseId`**):
        ```bash
@@ -405,7 +432,7 @@ Execute actionable items in priority order:
          --body "Re: <peer_comment_or_review_id> — <concise reply citing new SHA if code changed>"
        ```
      - Mark `comment_reply: done` in `state.json` ONLY after `replied_ids` covers all `target_reply_ids`.
-  7. Remove ONLY its own `-reply` worktree under `../Erwin-pr-monitor-worktrees/` and deregister it from `state.json -> worktrees`.
+  7. Remove ONLY its own `-reply` worktree under `../Erwin-pr-monitor-worktrees/`, delete `refs/erwin-monitor/<token>/*`, and deregister it from `state.json -> worktrees`.
 
 ### 4. Review `PEER`'s Open Non-Draft PRs (`NEEDS_REVIEW`) — CI-Gated Erwin Review Council
 - Never run auto-review/approval on `ME`'s own PRs, external PRs, fork PRs, factory-owned/claimed PRs (re-check canonical factory-owned/claimed & fork exclusions including remote `factory-claims/issue-*`, failing closed on lookup error, BEFORE review checkout and BEFORE dispatching the council), or owner-authored PRs carrying an external-contribution risk flag.
@@ -419,7 +446,7 @@ Execute actionable items in priority order:
      - the exact `<council-worktree>` path (instructing them to read files ONLY inside `<council-worktree>`, never `<main_repo>`),
      - the pinned `<baseRefName>`, `<base_sha>`, and `<headRefOid>`, and
      - the exact `<base_sha>...<headRefOid>` diff (and PR metadata/body).
-  4. Record ALL launched panel + specialist reviewer task IDs in the reservation's `agent_ids` array under `state.lock`, and remove/deregister `<council-worktree>` ONLY in a post-council `finally` cleanup after EVERY tracked `agent_id` has exited (never before dispatching the council).
+  4. Record ALL launched panel + specialist reviewer task IDs (embedding the reservation `token` in each task `name`) in the reservation's `agent_ids` array under `state.lock`, and remove/deregister `<council-worktree>` + delete `refs/erwin-monitor/<token>/*` ONLY in a post-council `finally` cleanup after EVERY tracked `agent_id` has exited (never before dispatching the council).
 - Launch Erwin's **4-model parallel review council** (`factory/config.json -> review_panel`) in parallel in **Standalone PR Mode** (defined in `.github/agents/reviewer-{code,security,ui,ux}.md` — strictly read-only, no `factory/jobs/` file writes, returning `VERDICT: PASS | CHANGES`, `Cost-Spike Risk: none | low | spike-risk`, and findings directly in the response):
   - `gemini`: `agent_type: "reviewer-code"`, `model: "gemini-4-neon"`, `reasoning_effort: "high"` — spec compliance, architecture, cross-platform compatibility, and test integrity
   - `argon`: `agent_type: "reviewer-code"`, `model: "gemini-4-argon"`, `reasoning_effort: "high"` — correctness, edge cases, security, and maintainability

@@ -54,7 +54,7 @@ REVIEWER: <slot> (<model>)
 When invoked for a standalone PR review outside a `factory/jobs/<job-id>` run (for example by `/pr-monitor`):
 - Inspect the provided PR metadata, diff, CI checks, and changed files in the target worktree directly instead of reading `factory/jobs/<job-id>` artifacts.
 - Operate strictly read-only: do not create or modify any repository or `factory/jobs/` files.
-- Return the full review (`VERDICT: PASS | CHANGES`, `Cost-Spike Risk: none | low | spike-risk` — where `spike-risk` marks paid cloud/API provisioning, unbounded storage/egress, scheduled/recurring polling or LLM automation, CI amplification, or uncapped multi-agent spend requiring human sign-off, summary, blocking issues with `file:line`, and non-blocking notes) directly in your response.
+- Return the full review (`VERDICT: PASS | CHANGES`, `Cost-Spike Risk: none | low | spike-risk` evaluated per `.github/skills/pr-monitor/SKILL.md` item 9, summary, blocking issues with `file:line`, and non-blocking notes) directly in your response.
 
 ## Constraints
 
