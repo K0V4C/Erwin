@@ -89,7 +89,7 @@ Cloud account and sync architectures (`#40`, `#41`, `#42`, `#72`) must ensure th
 ## 4. Periodic Security Audits, Reviewer Alignment & Regression Testing
 
 ### 4.1 Audit Cadence
-1. **Per-PR (`surface:security`):** Every PR touching security boundaries runs `reviewer-security` alongside the mandatory 3-model parallel review panel.
+1. **Per-PR (`surface:security`):** Every PR touching security boundaries runs `reviewer-security` in addition to the full mandatory parallel review panel configured in [`factory/config.json`](../factory/config.json) (`review_panel`).
 2. **Phase-boundary & pre-release:** Conduct a targeted security audit at the end of Phases 2, 4, 5, and 7, plus a mandatory pre-release audit before shipping.
 3. **Monthly / dependency-change hygiene:** Run `./factory/checks.sh`, dependency advisory/outdated checks, and `./factory/bin/prompt-guard --full`.
 
