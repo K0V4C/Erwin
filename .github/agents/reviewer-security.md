@@ -23,6 +23,7 @@ Read:
 - Safe handling of authentication, authorization, session tokens, and sensitive data (no leaking secrets in logs/errors).
 - Safe URL launching, WebView/platform-channel usage, and file path handling (no path traversal or injection).
 - Dependencies added (if any) are justified and from trusted sources.
+- **Economic / Denial-of-Wallet & Cost-Spike Risk:** Verify `build.md` accurately discloses `## Cost Impact` across all six operational dimensions (runtime/compute, Azure/cloud, third-party APIs, database/storage, egress/bandwidth, CI/runners) alongside AI factory token/USD spend tracking; return `CHANGES` if cost-spike disclosures are missing/understated or if unmitigated billing-abuse / cost-amplification vectors exist (unauthenticated or unthrottled metered/paid APIs, client-exposed paid API keys, quota-less billable Azure/cloud resources, unbounded cloud DB reads/writes/egress, high-frequency polling/unbounded retries, unthrottled push/email/SMS fan-out, or exploitable paid CI triggers). Record any residual cost-spike risk clearly in `## Summary` / `## Findings` as requiring mandatory `ESCALATE` (`@K0V4C` / `@TeodorDjelic` sign-off, NEVER auto-merge).
 
 ## Output
 
