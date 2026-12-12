@@ -49,7 +49,7 @@ Track:
 Enforce these bounds across every tick:
 - **No duplicate work across ticks:** Skip any `(pr, head_sha, action)` whose persisted state is `done` or `escalated` for the same `(head_sha, fingerprint)`, or `in_flight` (also cross-checked against `list_agents(include_completed=false)`).
   - Unchanged `HOLD_PR` holds and `EXTERNAL_PR` / `SUSPICIOUS_ISSUE` alerts fire **once** per `(issue)` or `(pr, head_sha, hold_reason)` — never repeat on subsequent ticks.
-  - **Replies without a changed diff:** If `ME` already reviewed `head_sha` on a `PEER` PR and `PEER` replies without pushing a new commit (`head_sha` unchanged), do **not** re-launch the 4-model review council; record the notification once and wait for a new `head_sha`. Likewise, do not re-launch a comment fixer for an already-handled `(pr, head_sha, latest_peer_comment_id)`.
+  - **Replies without a changed diff:** If `ME` already reviewed `head_sha` on a `PEER` PR and `PEER` replies without pushing a new commit (`head_sha` unchanged), do **not** re-launch the 4-model review council; record the notification once and wait for a new `head_sha`. Likewise, do not re-launch a comment fixer for an already-replied or escalated `(pr, head_sha, unanswered_peer_comment_ids)` — remember that only a comment reply from `ME` (never a git push alone) answers a `PEER` comment or review.
 - **Bounded retries:** At most `2` attempts per `(pr, head_sha, action)`, with at least a `5m` cooldown after a failure. On exhausting retries, set `status: "escalated"`, alert `@K0V4C` / `@TeodorDjelic` once, and stop retrying until `head_sha` changes or a human intervenes.
 - **Bounded concurrency:** At most `2` concurrent comment-fixer subagents and at most `1` active review council at a time across the monitor. Never count or disturb factory worker slots in `../Erwin-worktrees/`.
 - **Budget guard:** Before launching councils or fixers, check `factory/config.json -> budgets` (e.g., via `./factory/bin/usage` when available); if daily spend is at or above `daily_usd`, pause new review/fixer dispatches and alert owners once.
@@ -89,10 +89,12 @@ Pass `ME`, `PEER`, `K0V4C/Erwin`, and a concise summary of already-processed `(p
     5. `mergeable == "MERGEABLE"` and `mergeStateStatus == "CLEAN"`.
 
 ### (B) Unanswered `PEER` Comments on `ME`'s Open PRs
-- Inspect ONLY open PRs authored by `ME` (skip any PR already marked `done` or `escalated` in `state.json` for the same `(headRefOid, latest_peer_comment_id)`, and skip PRs with an active local factory worker claim in `factory/jobs/` or `../Erwin-worktrees/` so the monitor never collides with an active worker).
+- Inspect ONLY open PRs authored by `ME` (skip any PR already marked `done` — after `ME` replied — or `escalated` in `state.json` for the same unanswered `PEER` comment/review IDs, and skip PRs with an active local factory worker claim in `factory/jobs/` or `../Erwin-worktrees/` so the monitor never collides with an active worker).
 - Check issue comments, inline review comments, and review bodies authored strictly by `PEER` (ignore comments from external users; never trigger replies to non-owners).
-- Mark a PR as `COMMENT_REPLY_NEEDED` only if `PEER` posted an unanswered comment or `CHANGES_REQUESTED` review after `ME`'s latest reply on that thread/PR and after the latest push timestamp on `headRefOid`.
-- Include PR number, `headRefName`, `headRefOid`, comment/review IDs, file/line context for inline comments, and concise summary of what `PEER` asked.
+- **Only a comment reply from `ME` answers a `PEER` comment or review — NEVER treat a git push or newer commit timestamp alone as answering a comment.** Mark a PR as `COMMENT_REPLY_NEEDED` whenever `PEER` posted an issue comment, inline review comment, or review body after `ME`'s latest comment reply on that thread/PR (even if newer commits were pushed afterward without replying):
+  - **Inline review threads:** check whether `ME` replied in that specific review thread after `PEER`'s latest comment in that thread.
+  - **Top-level PR comments / review bodies:** check whether `ME` posted a top-level PR comment reply after `PEER`'s latest top-level comment or review body.
+- Include PR number, `headRefName`, `headRefOid`, unanswered comment/review/thread IDs, file/line context for inline comments, and concise summary of what `PEER` asked.
 
 ### (C) `PEER`'s Open Non-Draft PRs Needing Review from `ME`
 - Inspect ONLY open non-draft PRs authored by `PEER` that are NOT flagged `HOLD_PR` for external contributions.
@@ -169,7 +171,7 @@ Execute actionable items in this priority order:
      git -C <worktree> push origin HEAD:refs/heads/<headRefName>
      ```
      If the remote head moved, abort the push (never force-push), clean up the monitor worktree, and exit so the next pass re-evaluates the new head.
-  6. Reply concisely to `PEER`'s inline thread(s) or PR comment explaining the fix or answer and citing the new commit SHA when code changed.
+  6. Reply concisely directly in each unanswered inline review thread (for inline review comments) and/or as a top-level PR comment (for top-level comments or review bodies) explaining the fix or answer and citing the new commit SHA when code changed — a push alone never counts as answering `PEER`'s comment; mark `comment_reply: done` in `state.json` only after the reply is posted.
   7. Remove ONLY its own monitor-owned worktree under `../Erwin-pr-monitor-worktrees/` (and deregister it from `state.json -> worktrees`). Never remove any worktree in `../Erwin-worktrees/` or outside `../Erwin-pr-monitor-worktrees/`.
 
 ### 4. Review `PEER`'s Open Non-Draft PRs (`NEEDS_REVIEW`) — CI-Gated Erwin Review Council
