@@ -25,3 +25,9 @@
 - Factory jobs run in isolated worktrees under `../Erwin-worktrees/<job-id>` on `factory/<job-id>` branches.
 - Conventional commit messages: `type(scope): concise summary`.
 - All commits and pushes must pass `./factory/checks.sh`.
+
+## Compliance
+
+- Erwin must **never** implement live trading, live buying, or live selling of stocks or cryptocurrencies.
+- Erwin must **never** facilitate illegal activities.
+- Investment features remain strictly informational/read-only tracking and analytics (no brokerage/exchange order-execution or trade-placement APIs).

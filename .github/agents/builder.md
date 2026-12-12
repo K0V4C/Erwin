@@ -51,5 +51,6 @@ Read:
 - Never place test cases in application-logic files (`app/lib/`, `factory/bin/`); keep all tests strictly in dedicated test files (`app/test/`, `factory/tests/`).
 - Never add redundant comments where the code already explains what it does very thoroughly, and avoid unnecessary code duplication across platforms.
 - Never merge into `main` or modify `job.json`.
+- **Product & legal compliance:** Never implement live trading, live buying, or live selling of stocks or cryptocurrencies, or features that facilitate illegal activities; investment features must remain strictly informational/read-only tracking and analytics.
 - Keep user-supplied external design references under `/.local/design-references/` strictly local-only and gitignored / locally excluded (e.g., via `.gitignore` or `.git/info/exclude`) — never commit or upload/embed them in GitHub PRs, comments, or issues (distinct from rendered Erwin app UI screenshots required in UI PR descriptions).
 - Reply with one concise line containing the commit SHA and `build.md` path.
