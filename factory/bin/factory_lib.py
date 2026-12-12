@@ -179,11 +179,20 @@ def registered_worktrees(repo: Path) -> list[dict]:
     ]
 
 
-INACTIVE_STAGES = {"merged", "rejected", "needs-human", "needs-info", "spec-approval"}
+TERMINAL_STAGES: frozenset[str] = frozenset(
+    {"merged", "rejected", "cancelled", "abandoned", "closed", "archived"}
+)
+PAUSED_STAGES: frozenset[str] = frozenset({"needs-human", "needs-info", "spec-approval"})
+NON_EXECUTION_STAGES: frozenset[str] = TERMINAL_STAGES | PAUSED_STAGES
+INACTIVE_STAGES: frozenset[str] = NON_EXECUTION_STAGES
 INACTIVE_CLAIM_PHASES = {
     "quarantined", "released", "cleanup", "blocked-cleanup", "blocked-disposition",
     "dispatch-uncertain", "verify-unknown",
 }
+
+
+def normalize_stage(stage: Any) -> str:
+    return str(stage or "").strip().lower()
 
 
 def local_claim_phase(checkout: Path, job_id: str) -> str | None:
@@ -205,14 +214,15 @@ def capacity_snapshot(repo: Path, cfg: dict) -> dict:
     for checkout in sorted(paths):
         for jf in sorted((checkout / "factory" / "jobs").glob("*/job.json")):
             data = json.loads(jf.read_text(encoding="utf-8"))
-            inactive = data["stage"] in INACTIVE_STAGES or (
+            stage = normalize_stage(data.get("stage"))
+            inactive = stage in INACTIVE_STAGES or (
                 data.get("issue") is not None
                 and local_claim_phase(checkout, data["id"]) in INACTIVE_CLAIM_PHASES
             )
             path = Path(data["worktree"]).resolve()
             issue = data.get("issue") is not None
             retiring = issue and data.get("teardown") != "done" and (
-                data["stage"] in {"merged", "rejected", "needs-info"} or data.get("teardown") == "pending"
+                stage in {"merged", "rejected", "needs-info"} or data.get("teardown") == "pending"
             )
             if path.parent == root:
                 # Until teardown is acknowledged, retrying remove must never target a replacement.

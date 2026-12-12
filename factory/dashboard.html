@@ -61,15 +61,40 @@
       font-size: 0.85rem;
     }
     button:hover { border-color: var(--accent); }
-    .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .reconcile-status { font-size: 0.78rem; color: var(--muted); }
+    .alerts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 16px; }
+    .alerts:empty { display: none; margin-bottom: 0; }
+    .alerts-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    .alerts-list { display: flex; flex-direction: column; gap: 6px; }
+    .alerts-list.expanded { max-height: 220px; overflow-y: auto; padding-right: 4px; }
     .alert {
-      padding: 10px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 12px;
       border-radius: 8px;
-      font-size: 0.88rem;
+      font-size: 0.86rem;
       border: 1px solid var(--border);
     }
     .alert.WARN { background: rgba(210,153,34,.12); border-color: var(--warn); color: #f0c66c; }
     .alert.EXCEEDED { background: rgba(248,81,73,.15); border-color: var(--fail); color: #ff9492; }
+    .alert-btn {
+      padding: 2px 8px;
+      font-size: 0.76rem;
+      background: transparent;
+      border-color: rgba(255,255,255,.2);
+      color: inherit;
+    }
     .kpis {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
@@ -190,9 +215,11 @@
       <h1>Erwin Software Factory <span id="repo-pill" class="pill info">K0V4C/Erwin</span></h1>
       <div id="sub-status" style="font-size:0.8rem;color:var(--muted);margin-top:3px;">Loading live telemetry...</div>
     </div>
-    <div style="display:flex;gap:8px;align-items:center;">
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
       <span id="owners-pill" class="pill">Escalation: @K0V4C @TeodorDjelic</span>
-      <button id="refresh-btn">Refresh Now</button>
+      <span id="reconcile-status" class="reconcile-status" aria-live="polite"></span>
+      <button id="reconcile-btn" type="button">Reconcile Merged</button>
+      <button id="refresh-btn" type="button">Refresh Now</button>
     </div>
   </header>
 
@@ -241,12 +268,73 @@
 
   <script>
     const STAGES = ["intake", "route", "spec", "build", "validate", "review", "approve", "needs-human", "merged"];
+    const INACTIVE_STAGES = new Set([
+      "merged", "rejected", "cancelled", "abandoned", "closed", "archived",
+      "needs-human", "needs-info", "spec-approval",
+    ]);
+    const MAX_VISIBLE_ALERTS = 2;
+    const DISMISSED_STORAGE_KEY = "erwin_dismissed_alerts_v1";
+
     let lastState = null;
     let lastUsage = null;
+    let alertsExpanded = false;
+    let dismissedKeysFallback = new Set();
 
     const fmtNum = (n) => Number(n || 0).toLocaleString();
     const fmtUsd = (n) => "$" + Number(n || 0).toFixed(4);
     const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+    function alertKey(alert) {
+      return `${alert.scope || ""}|${alert.level || ""}`;
+    }
+
+    function loadDismissedKeys() {
+      try {
+        const raw = window.localStorage.getItem(DISMISSED_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(parsed)) {
+          dismissedKeysFallback = new Set(parsed.map(String));
+          return dismissedKeysFallback;
+        }
+      } catch (_) {}
+      return dismissedKeysFallback;
+    }
+
+    function saveDismissedKeys(keys) {
+      dismissedKeysFallback = new Set(keys);
+      try {
+        window.localStorage.setItem(DISMISSED_STORAGE_KEY, JSON.stringify([...dismissedKeysFallback]));
+      } catch (_) {}
+    }
+
+    function filterActiveAlerts(alerts, jobs) {
+      const stageById = new Map((jobs || []).map(j => [j.id, String(j.stage || "").trim().toLowerCase()]));
+      return (alerts || []).filter(a => {
+        if (!a) return false;
+        const jobId = a.job_id || (String(a.scope || "").startsWith("job:") ? String(a.scope).slice(4) : null);
+        if (!jobId) return true;
+        const stage = stageById.has(jobId) ? stageById.get(jobId) : String(a.stage || "").trim().toLowerCase();
+        return !INACTIVE_STAGES.has(stage);
+      });
+    }
+
+    function sortAlerts(alerts) {
+      const levelRank = (lvl) => String(lvl || "").toUpperCase() === "EXCEEDED" ? 0 : 1;
+      const scopeRank = (scope) => (scope === "project" || scope === "daily") ? 0 : 1;
+      return [...alerts].sort((a, b) => {
+        const ld = levelRank(a.level) - levelRank(b.level);
+        if (ld !== 0) return ld;
+        const sd = scopeRank(a.scope) - scopeRank(b.scope);
+        if (sd !== 0) return sd;
+        return Number(b.ratio || 0) - Number(a.ratio || 0);
+      });
+    }
+
+    function pruneDismissedKeys(dismissed, liveAlerts) {
+      const liveKeys = new Set(liveAlerts.map(alertKey));
+      const pruned = new Set([...dismissed].filter(k => liveKeys.has(k)));
+      return pruned;
+    }
 
     function statusClass(val) {
       const v = String(val || "").toUpperCase();
@@ -256,26 +344,70 @@
       return "info";
     }
 
-    function renderAlerts(usage) {
+    function renderAlerts(usage, state) {
       const el = document.getElementById("alerts");
-      const alerts = usage?.alerts || [];
-      if (!alerts.length) { el.innerHTML = ""; return; }
-      el.innerHTML = alerts.map(a =>
-        `<div class="alert ${esc(a.level)}"><strong>${esc(a.level)}:</strong> ${esc(a.label)} is at ${fmtUsd(a.current_usd)} / ${fmtUsd(a.limit_usd)} (${Math.round((a.ratio || 0) * 100)}%)</div>`
-      ).join("");
+      const activeAlerts = sortAlerts(filterActiveAlerts(usage?.alerts || [], state?.jobs || []));
+      const storedDismissed = loadDismissedKeys();
+      const prunedDismissed = pruneDismissedKeys(storedDismissed, activeAlerts);
+      if (prunedDismissed.size !== storedDismissed.size) {
+        saveDismissedKeys(prunedDismissed);
+      }
+
+      const visibleAlerts = activeAlerts.filter(a => !prunedDismissed.has(alertKey(a)));
+      const dismissedCount = activeAlerts.length - visibleAlerts.length;
+      if (!visibleAlerts.length && !dismissedCount) {
+        el.innerHTML = "";
+        return;
+      }
+
+      const hasOverflow = visibleAlerts.length > MAX_VISIBLE_ALERTS;
+      const shown = (hasOverflow && !alertsExpanded) ? visibleAlerts.slice(0, MAX_VISIBLE_ALERTS) : visibleAlerts;
+      const toolbarBits = [];
+      if (hasOverflow) {
+        toolbarBits.push(
+          `<span>${visibleAlerts.length} active budget alerts (Est. API-Equiv. USD)</span>` +
+          `<button type="button" class="alert-btn" data-action="toggle" aria-expanded="${alertsExpanded ? "true" : "false"}">` +
+          `${alertsExpanded ? "Collapse" : `Show all ${visibleAlerts.length}`}</button>`
+        );
+      }
+      if (dismissedCount > 0) {
+        toolbarBits.push(
+          `<button type="button" class="alert-btn" data-action="restore">Restore ${dismissedCount} dismissed</button>`
+        );
+      }
+
+      const toolbarHtml = toolbarBits.length ? `<div class="alerts-toolbar">${toolbarBits.join("")}</div>` : "";
+      const listHtml = shown.length ? `
+        <div class="alerts-list ${alertsExpanded && hasOverflow ? "expanded" : ""}">
+          ${shown.map(a => {
+            const key = alertKey(a);
+            return `
+              <div class="alert ${esc(a.level)}">
+                <span><strong>${esc(a.level)}:</strong> ${esc(a.label)} is at ${fmtUsd(a.current_usd)} / ${fmtUsd(a.limit_usd)} est. API-equiv. (${Math.round((a.ratio || 0) * 100)}%)</span>
+                <button type="button" class="alert-btn" data-action="dismiss" data-alert-key="${esc(key)}" aria-label="Dismiss alert">×</button>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      ` : "";
+      el.innerHTML = toolbarHtml + listHtml;
     }
 
     function renderKpis(state, usage) {
       const t = usage?.totals || {};
+      const unattr = usage?.unattributed || {};
       const jobs = state?.jobs || [];
-      const active = jobs.filter(j => !["merged", "rejected"].includes(j.stage)).length;
+      const active = jobs.filter(j => !INACTIVE_STAGES.has(String(j.stage || "").trim().toLowerCase())).length;
       const contribs = Object.keys(usage?.by_contributor || {}).length;
       const budgets = usage?.budgets || {};
+      const unattrNote = Number(unattr.estimated_usd || 0) > 0
+        ? ` · Unattributed: ${fmtUsd(unattr.estimated_usd)}`
+        : "";
       document.getElementById("kpis").innerHTML = `
         <div class="kpi">
-          <div class="kpi-label">Project Est. Spend</div>
+          <div class="kpi-label">Project Est. API-Equiv. Spend</div>
           <div class="kpi-value">${fmtUsd(t.estimated_usd)}</div>
-          <div class="kpi-sub">Budget cap: ${budgets.project_usd ? fmtUsd(budgets.project_usd) : "none"}</div>
+          <div class="kpi-sub">Cap: ${budgets.project_usd ? fmtUsd(budgets.project_usd) : "none"}${unattrNote}</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Total Tokens</div>
@@ -290,7 +422,7 @@
         <div class="kpi">
           <div class="kpi-label">Premium Requests</div>
           <div class="kpi-value">${Number(t.premium_requests || 0).toFixed(2)}</div>
-          <div class="kpi-sub">${fmtNum(t.api_calls)} API calls</div>
+          <div class="kpi-sub">Copilot billing metric · ${fmtNum(t.api_calls)} calls</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Jobs</div>
@@ -425,8 +557,12 @@
         const stages = Object.entries(jobUsage.by_stage || {})
           .map(([s, v]) => `${s}: ${fmtUsd(v.estimated_usd)} (${fmtNum(v.total_tokens)} tok)`)
           .join(" · ");
+        const attr = jobUsage.attribution;
+        const splitText = attr
+          ? ` [direct: ${fmtUsd(attr.direct_usd)}, shared: ${fmtUsd(attr.shared_usd)}]`
+          : "";
         document.getElementById("modal-cost").textContent =
-          `Attributed Cost: ${fmtUsd(jobUsage.totals.estimated_usd)} (${fmtNum(jobUsage.totals.total_tokens)} tokens)` + (stages ? ` — ${stages}` : "");
+          `Attributed Est. API-Equiv. Cost: ${fmtUsd(jobUsage.totals.estimated_usd)}${splitText} (${fmtNum(jobUsage.totals.total_tokens)} tokens)` + (stages ? ` — ${stages}` : "");
       } else {
         document.getElementById("modal-cost").textContent = "";
       }
@@ -461,6 +597,49 @@
       document.getElementById("modal-backdrop").classList.remove("open");
     });
 
+    document.getElementById("alerts").addEventListener("click", (evt) => {
+      const btn = evt.target.closest("button[data-action]");
+      if (!btn) return;
+      const action = btn.dataset.action;
+      if (action === "toggle") {
+        alertsExpanded = !alertsExpanded;
+        renderAlerts(lastUsage, lastState);
+        return;
+      }
+      if (action === "dismiss") {
+        const key = btn.dataset.alertKey;
+        if (!key) return;
+        const keys = loadDismissedKeys();
+        keys.add(key);
+        saveDismissedKeys(keys);
+        renderAlerts(lastUsage, lastState);
+        return;
+      }
+      if (action === "restore") {
+        saveDismissedKeys(new Set());
+        renderAlerts(lastUsage, lastState);
+      }
+    });
+
+    async function reconcileNow() {
+      const btn = document.getElementById("reconcile-btn");
+      const status = document.getElementById("reconcile-status");
+      btn.disabled = true;
+      status.textContent = "Reconciling...";
+      try {
+        const res = await fetch("/api/reconcile", { method: "POST" });
+        const data = await res.json();
+        const count = (data.reconciled || []).length;
+        const suffix = data.offline_fallback ? " (offline fallback)" : "";
+        status.textContent = `Reconciled ${count} merged job(s)${suffix}`;
+        await refresh();
+      } catch (err) {
+        status.textContent = "Reconcile error: " + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     async function refresh() {
       try {
         const [stRes, usRes] = await Promise.all([fetch("/api/state"), fetch("/api/usage")]);
@@ -471,7 +650,7 @@
         document.getElementById("owners-pill").textContent = `Escalation: ${owners || "unconfigured"}`;
         document.getElementById("sub-status").textContent =
           `Updated ${new Date().toLocaleTimeString()} · Platforms: ${(lastState.supported_platforms || []).join(", ")} · Checkpoint interval: ${lastState.checkpoint?.interval_minutes || 30}m`;
-        renderAlerts(lastUsage);
+        renderAlerts(lastUsage, lastState);
         renderKpis(lastState, lastUsage);
         renderBoard(lastState, lastUsage);
         renderTable("model-table", lastUsage.by_model, "Model");
@@ -485,6 +664,7 @@
       }
     }
 
+    document.getElementById("reconcile-btn").addEventListener("click", reconcileNow);
     document.getElementById("refresh-btn").addEventListener("click", refresh);
     refresh();
     setInterval(refresh, 5000);

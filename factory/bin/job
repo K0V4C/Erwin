@@ -9,9 +9,15 @@ on-demand / periodic resumable checkpoints.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
+import os
+import re
+import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -20,11 +26,14 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from factory_lib import (
+    NON_EXECUTION_STAGES,
+    TERMINAL_STAGES,
     atomic_write_json,
     atomic_write_text,
     capacity_lock,
     capacity_snapshot,
     load_config,
+    normalize_stage,
     require_capacity,
     resolve_repo,
     resolve_step_config,
@@ -32,8 +41,9 @@ from factory_lib import (
     validate_job_id,
 )
 from issue_claim import (
-    LIMIT, AdmissionOutcome, acquire_issue, admission_lock, bridge, cleanup, effect_lock, endpoint, inspect_claim,
-    job_record, manual_release, read_record, record, release_job_claim, verify_job_claim,
+    LIMIT, OID, AdmissionOutcome, acquire_issue, admission_lock, bridge, cleanup, complete_cleanup,
+    effect_lock, endpoint, identity, inspect_claim, job_record, manual_release, observe, read_record,
+    record, release_job_claim, verify_job_claim,
 )
 
 TRANSITIONS: dict[str, set[str]] = {
@@ -109,10 +119,32 @@ def default_review_panel(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _parse_iso(ts: str | None) -> dt.datetime | None:
+    if not ts:
+        return None
+    s = str(ts).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed
+    except ValueError:
+        return None
+
+
 def close_open_span(data: dict[str, Any], now: str) -> None:
-    spans = data.setdefault("stage_spans", [])
-    if spans and spans[-1].get("ended_at") is None:
-        spans[-1]["ended_at"] = now
+    now_dt = _parse_iso(now)
+    for span in data.setdefault("stage_spans", []):
+        if span.get("ended_at") is not None:
+            continue
+        start_str = span.get("started_at")
+        start_dt = _parse_iso(start_str)
+        if start_dt is not None and now_dt is not None and now_dt < start_dt:
+            span["ended_at"] = start_str
+        else:
+            span["ended_at"] = now
 
 
 def open_span(data: dict[str, Any], cfg: dict[str, Any], stage: str, now: str) -> None:
@@ -196,7 +228,8 @@ def initialize(repo: Path, cfg: dict[str, Any], args: argparse.Namespace, job_id
         if requeue:
             data["requeue_intent"] = True
         record(repo, job_record(repo, cfg, data), job_write_intent=True)
-    open_span(data, cfg, initial_stage, now)
+    if normalize_stage(initial_stage) not in NON_EXECUTION_STAGES:
+        open_span(data, cfg, initial_stage, now)
     save_job(repo, job_id, data)
     if not requeue:
         print(json.dumps(data, indent=2))
@@ -239,6 +272,7 @@ def finish_cleanup(repo, cfg, data, *, worker_stopped=False):
         raise SystemExit("Parked; stop old worker/children and disable resume, then cleanup --worker-stopped.")
     if worker_stopped:
         data["worker_stopped"] = True
+    close_open_span(data, utc_now())
     data["teardown"] = "pending"
     save_job(repo, data["id"], data)
     with effect_lock(repo, data["id"]):
@@ -372,7 +406,7 @@ def transition(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> Non
     now = utc_now()
     close_open_span(data, now)
     data["stage"] = target
-    if target not in {"merged", "rejected"}:
+    if normalize_stage(target) not in NON_EXECUTION_STAGES:
         open_span(data, cfg, target, now)
     data["history"].append(
         {"at": now, "stage": target, "round": data["round"], "note": args.note or ""}
@@ -670,6 +704,446 @@ def cmd_sync(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
     print(json.dumps({"id": data["id"], "synced_with": base}))
 
 
+PRE_BUILD_STAGES = frozenset({"intake", "route", "spec", "spec-approval", "needs-info"})
+PR_FIELDS = "number,url,state,mergedAt,mergeCommit,headRefName,baseRefName,body"
+
+
+def _normalize_rest_pr(raw: dict[str, Any]) -> dict[str, Any]:
+    merged_at = raw.get("merged_at") or ""
+    raw_state = str(raw.get("state") or "").upper()
+    state = "MERGED" if merged_at else raw_state
+    merge_sha = raw.get("merge_commit_sha") or ""
+    return {
+        "number": raw.get("number"),
+        "url": raw.get("html_url"),
+        "state": state,
+        "mergedAt": merged_at or None,
+        "mergeCommit": {"oid": merge_sha} if merge_sha else None,
+        "headRefName": (raw.get("head") or {}).get("ref"),
+        "baseRefName": (raw.get("base") or {}).get("ref"),
+        "body": raw.get("body") or "",
+    }
+
+
+def _github_rest_get(url: str, token: str) -> Any:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "erwin-factory",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _index_pr(
+    pr: dict[str, Any],
+    by_branch: dict[str, list[dict[str, Any]]],
+    by_number: dict[int, dict[str, Any]],
+) -> None:
+    head = pr.get("headRefName")
+    if head:
+        by_branch.setdefault(head, []).append(pr)
+    num = pr.get("number")
+    if isinstance(num, int):
+        by_number[num] = pr
+
+
+def _fetch_github_prs(
+    cfg: dict[str, Any],
+    needed_pr_numbers: set[int],
+) -> tuple[dict[str, list[dict[str, Any]]], dict[int, dict[str, Any]], bool, str | None]:
+    slug = cfg.get("repo", "")
+    base = cfg.get("base_branch", "main")
+    by_branch: dict[str, list[dict[str, Any]]] = {}
+    by_number: dict[int, dict[str, Any]] = {}
+
+    if shutil.which("gh"):
+        try:
+            res = subprocess.run(
+                [
+                    "gh", "pr", "list", "--repo", slug, "--state", "all",
+                    "--base", base, "--limit", "200", "--json", PR_FIELDS,
+                ],
+                text=True,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {}, {}, True, "gh pr list timed out"
+        if res.returncode != 0:
+            msg = (res.stderr or res.stdout or "gh pr list failed").strip().splitlines()[0]
+            return {}, {}, True, msg
+        try:
+            items = json.loads(res.stdout or "[]")
+        except json.JSONDecodeError:
+            return {}, {}, True, "invalid JSON from gh pr list"
+        if not isinstance(items, list):
+            return {}, {}, True, "unexpected payload from gh pr list"
+        for pr in items:
+            if isinstance(pr, dict):
+                _index_pr(pr, by_branch, by_number)
+        for num in sorted(needed_pr_numbers - set(by_number)):
+            try:
+                vres = subprocess.run(
+                    ["gh", "pr", "view", str(num), "--repo", slug, "--json", PR_FIELDS],
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                continue
+            if vres.returncode == 0 and vres.stdout.strip():
+                try:
+                    pr = json.loads(vres.stdout)
+                    if isinstance(pr, dict):
+                        _index_pr(pr, by_branch, by_number)
+                except json.JSONDecodeError:
+                    continue
+        return by_branch, by_number, False, None
+
+    token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if not token:
+        return {}, {}, True, "gh CLI not found and GH_TOKEN/GITHUB_TOKEN unset"
+
+    try:
+        raw_list = _github_rest_get(
+            f"https://api.github.com/repos/{slug}/pulls?state=all&base={base}&per_page=100",
+            token,
+        )
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        return {}, {}, True, f"GitHub REST error: {exc}"
+    if not isinstance(raw_list, list):
+        return {}, {}, True, "unexpected GitHub REST pulls response"
+    for item in raw_list:
+        if isinstance(item, dict):
+            _index_pr(_normalize_rest_pr(item), by_branch, by_number)
+    for num in sorted(needed_pr_numbers - set(by_number)):
+        try:
+            item = _github_rest_get(f"https://api.github.com/repos/{slug}/pulls/{num}", token)
+            if isinstance(item, dict):
+                _index_pr(_normalize_rest_pr(item), by_branch, by_number)
+        except (urllib.error.URLError, TimeoutError, ValueError):
+            continue
+    return by_branch, by_number, False, None
+
+
+def _match_github_pr(
+    data: dict[str, Any],
+    base_branch: str,
+    by_branch: dict[str, list[dict[str, Any]]],
+    by_number: dict[int, dict[str, Any]],
+) -> tuple[str, dict[str, Any] | None]:
+    branch = data.get("branch")
+    if not branch:
+        return "none", None
+
+    matches: list[dict[str, Any]] = [
+        pr for pr in by_branch.get(branch, [])
+        if pr.get("headRefName") == branch and pr.get("baseRefName") == base_branch
+    ]
+    pr_num = data.get("pr_number")
+    if isinstance(pr_num, int) and pr_num in by_number:
+        pr = by_number[pr_num]
+        if pr.get("headRefName") == branch and pr not in matches:
+            matches.append(pr)
+
+    if not matches:
+        return "none", None
+    if any(str(pr.get("state") or "").upper() == "OPEN" for pr in matches):
+        return "open", None
+
+    for pr in matches:
+        state = str(pr.get("state") or "").upper()
+        merged_at = (pr.get("mergedAt") or "").strip()
+        merge_sha = ((pr.get("mergeCommit") or {}).get("oid") or "").strip()
+        if state == "MERGED" and merged_at and OID.fullmatch(merge_sha):
+            return "merged", {
+                "source": "github_pr",
+                "pr_number": pr.get("number"),
+                "pr_url": pr.get("url"),
+                "merge_sha": merge_sha,
+                "merged_at": merged_at,
+            }
+    return "closed", None
+
+
+def _resolve_base_ref(repo: Path, base: str) -> str | None:
+    for ref in (f"origin/{base}", base):
+        res = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", ref],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return ref
+    return None
+
+
+def _branch_tip_shas(repo: Path, branch: str) -> set[str]:
+    tips: set[str] = set()
+    for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+        res = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", ref],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        sha = res.stdout.strip()
+        if res.returncode == 0 and OID.fullmatch(sha):
+            tips.add(sha)
+    return tips
+
+
+def _detect_git_merge(repo: Path, cfg: dict[str, Any], data: dict[str, Any]) -> dict[str, Any] | None:
+    if normalize_stage(data.get("stage")) in PRE_BUILD_STAGES:
+        return None
+    base_ref = _resolve_base_ref(repo, cfg.get("base_branch", "main"))
+    if not base_ref:
+        return None
+
+    branch = str(data.get("branch") or "").strip()
+    pr_num = data.get("pr_number") if isinstance(data.get("pr_number"), int) else None
+    tips = _branch_tip_shas(repo, branch) if branch else set()
+
+    merges_res = subprocess.run(
+        ["git", "-C", str(repo), "log", "--first-parent", "--merges", "--format=%H\t%P\t%cI\t%s", base_ref],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if merges_res.returncode == 0:
+        for line in merges_res.stdout.splitlines():
+            parts = line.split("\t", 3)
+            if len(parts) != 4:
+                continue
+            sha, parents_str, commit_iso, subject = parts
+            parents = parents_str.split()
+            second_parent = parents[1] if len(parents) > 1 else ""
+            pr_match = pr_num is not None and bool(re.search(rf"Merge pull request #{pr_num}\b", subject))
+            branch_match = bool(branch) and (
+                bool(re.search(rf"from [^/\s]+/{re.escape(branch)}(?:\s|$)", subject))
+                or f"Merge branch '{branch}'" in subject
+            )
+            parent_match = bool(tips) and second_parent in tips
+            if not (pr_match or branch_match or parent_match):
+                continue
+            extracted = re.search(r"Merge pull request #(\d+)\b", subject)
+            found_pr = pr_num or (int(extracted.group(1)) if extracted else None)
+            return {
+                "source": "git_merge",
+                "pr_number": found_pr,
+                "pr_url": None,
+                "merge_sha": sha,
+                "merged_at": commit_iso,
+            }
+
+    if pr_num is None:
+        return None
+
+    created_dt = _parse_iso(data.get("created_at"))
+    squash_res = subprocess.run(
+        ["git", "-C", str(repo), "log", "--first-parent", "--format=%H\t%cI\t%s", base_ref],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if squash_res.returncode != 0:
+        return None
+    suffix = f"(#{pr_num})"
+    for line in squash_res.stdout.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        sha, commit_iso, subject = parts
+        if not subject.rstrip().endswith(suffix):
+            continue
+        commit_dt = _parse_iso(commit_iso)
+        if created_dt is not None and commit_dt is not None and commit_dt < created_dt:
+            continue
+        return {
+            "source": "git_squash",
+            "pr_number": pr_num,
+            "pr_url": None,
+            "merge_sha": sha,
+            "merged_at": commit_iso,
+        }
+    return None
+
+
+def _release_reconciled_claim(
+    repo: Path,
+    cfg: dict[str, Any],
+    job_id: str,
+    data: dict[str, Any],
+    errors: list[str],
+) -> None:
+    if not data.get("claim"):
+        return
+    a = read_record(repo, job_id)
+    if not a or a.get("phase") == "released":
+        return
+    if identity(a) != data.get("claim"):
+        return
+    with effect_lock(repo, job_id):
+        try:
+            remote = endpoint(repo, cfg)
+            observed = observe(repo, remote, a["issue"])
+            if observed != a["sha"]:
+                complete_cleanup(repo, a, observed)
+            elif bridge(repo, "disposition", a["issue"]) is True:
+                cleanup(repo, remote, a)
+        except (SystemExit, Exception) as exc:
+            errors.append(f"{job_id}: claim cleanup warning: {exc}")
+
+
+def _reconcile_one_job(
+    repo: Path,
+    cfg: dict[str, Any],
+    job_id: str,
+    *,
+    by_branch: dict[str, list[dict[str, Any]]],
+    by_number: dict[int, dict[str, Any]],
+    offline: bool,
+    dry_run: bool,
+    no_release_claims: bool,
+    errors: list[str],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    base_branch = cfg.get("base_branch", "main")
+    slug = cfg.get("repo", "")
+
+    with admission_lock(repo, job_id):
+        with capacity_lock(repo):
+            data = load_job(repo, job_id)
+            if normalize_stage(data.get("stage")) in TERMINAL_STAGES:
+                return None, {"id": job_id, "reason": "already_terminal", "stage": data.get("stage")}
+
+            proof: dict[str, Any] | None = None
+            gh_status = "none"
+            if not offline:
+                gh_status, proof = _match_github_pr(data, base_branch, by_branch, by_number)
+                if gh_status in {"open", "closed"}:
+                    return None, {"id": job_id, "reason": f"pr_{gh_status}", "stage": data.get("stage")}
+
+            if proof is None:
+                proof = _detect_git_merge(repo, cfg, data)
+            if proof is None:
+                return None, {"id": job_id, "reason": "not_merged", "stage": data.get("stage")}
+
+            merge_ts = proof["merged_at"]
+            merge_sha = proof["merge_sha"]
+            pr_num = data.get("pr_number") or proof.get("pr_number")
+            pr_url = data.get("pr_url") or proof.get("pr_url")
+            if not pr_url and pr_num and slug:
+                pr_url = f"https://github.com/{slug}/pull/{pr_num}"
+            prev_stage = data.get("stage")
+
+            if not dry_run:
+                close_open_span(data, merge_ts)
+                data["stage"] = "merged"
+                data["merge_sha"] = merge_sha
+                if pr_num is not None:
+                    data["pr_number"] = pr_num
+                if pr_url:
+                    data["pr_url"] = pr_url
+                data.setdefault("history", []).append(
+                    {
+                        "at": merge_ts,
+                        "stage": "merged",
+                        "round": data.get("round", 1),
+                        "note": f"reconciled externally merged ({proof['source']})",
+                    }
+                )
+                save_job(repo, job_id, data)
+
+        if not dry_run and not offline and not no_release_claims:
+            _release_reconciled_claim(repo, cfg, job_id, data, errors)
+
+    return {
+        "id": job_id,
+        "previous_stage": prev_stage,
+        "stage": "merged",
+        "source": proof["source"],
+        "merge_sha": merge_sha,
+        "merged_at": merge_ts,
+        "pr_number": pr_num,
+        "pr_url": pr_url,
+    }, None
+
+
+def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    jobs_root = repo / "factory" / "jobs"
+    target_ids: list[str] = []
+    if args.job_id:
+        target_ids = [validate_job_id(args.job_id)]
+    elif jobs_root.is_dir():
+        for entry in sorted(jobs_root.iterdir()):
+            jf = entry / "job.json"
+            if not jf.is_file():
+                continue
+            try:
+                data = json.loads(jf.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                continue
+            if normalize_stage(data.get("stage")) not in TERMINAL_STAGES:
+                target_ids.append(data["id"])
+
+    needed_prs: set[int] = set()
+    for jid in target_ids:
+        data = load_job(repo, jid)
+        if isinstance(data.get("pr_number"), int):
+            needed_prs.add(data["pr_number"])
+
+    by_branch: dict[str, list[dict[str, Any]]] = {}
+    by_number: dict[int, dict[str, Any]] = {}
+    offline_fallback = False
+    errors: list[str] = []
+
+    if not args.offline and target_ids:
+        by_branch, by_number, offline_fallback, err_msg = _fetch_github_prs(cfg, needed_prs)
+        if err_msg:
+            errors.append(err_msg)
+
+    effective_offline = args.offline or offline_fallback
+    reconciled: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for jid in target_ids:
+        rec, skip = _reconcile_one_job(
+            repo,
+            cfg,
+            jid,
+            by_branch=by_branch,
+            by_number=by_number,
+            offline=effective_offline,
+            dry_run=args.dry_run,
+            no_release_claims=args.no_release_claims,
+            errors=errors,
+        )
+        if rec:
+            reconciled.append(rec)
+        elif skip:
+            skipped.append(skip)
+
+    print(
+        json.dumps(
+            {
+                "checked": len(target_ids),
+                "reconciled": reconciled,
+                "skipped": skipped,
+                "offline_fallback": offline_fallback,
+                "dry_run": bool(args.dry_run),
+                "errors": errors,
+            },
+            indent=2,
+        )
+    )
+
+
 def cmd_pr(repo: Path, _cfg: dict[str, Any], args: argparse.Namespace) -> None:
     github_bin = repo / "factory" / "bin" / "github"
     cmd = [sys.executable, str(github_bin), "--repo", str(repo), "create-pr", args.job_id]
@@ -767,6 +1241,12 @@ def main() -> None:
     p_pr.add_argument("job_id")
     p_pr.add_argument("--draft", action="store_true")
 
+    p_rec = sub.add_parser("reconcile", help="Reconcile externally merged jobs to terminal merged stage")
+    p_rec.add_argument("job_id", nargs="?")
+    p_rec.add_argument("--offline", action="store_true", help="Skip GitHub lookup and use local git proof only")
+    p_rec.add_argument("--dry-run", action="store_true", help="Report planned reconciliations without modifying job.json")
+    p_rec.add_argument("--no-release-claims", action="store_true", help="Skip remote claim cleanup during reconcile")
+
     args = parser.parse_args()
     repo = resolve_repo(args.repo)
     cfg = load_config(repo)
@@ -792,6 +1272,7 @@ def main() -> None:
         "claim-release": manual_release,
         "sync": cmd_sync,
         "pr": cmd_pr,
+        "reconcile": cmd_reconcile,
     }
     try:
         if args.command in {"checkpoint", "record-span", "record-review", "set-routing"} and args.job_id:

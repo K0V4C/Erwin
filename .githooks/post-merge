@@ -6,3 +6,7 @@ if [[ -x "${REPO_ROOT}/factory/bin/prompt-guard" ]]; then
   echo "[post-merge] Running prompt-injection validation on pulled changes..."
   "${REPO_ROOT}/factory/bin/prompt-guard" --git-pull
 fi
+
+if [[ -x "${REPO_ROOT}/factory/bin/job" ]]; then
+  "${REPO_ROOT}/factory/bin/job" --repo "${REPO_ROOT}" reconcile --offline --no-release-claims >/dev/null 2>&1 || true
+fi

@@ -12,6 +12,8 @@ import argparse
 import json
 import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +25,48 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from factory_lib import load_config, resolve_repo, utc_now, validate_job_id
+
+RECONCILE_TTL_SECONDS = 60.0
+_reconcile_lock = threading.Lock()
+_last_reconcile_at: dict[Path, float] = {}
+
+
+def run_reconcile(
+    repo: Path,
+    *,
+    timeout: float = 5.0,
+    release_claims: bool = False,
+) -> dict[str, Any]:
+    job_script = repo / "factory" / "bin" / "job"
+    if not job_script.is_file():
+        return {"checked": 0, "reconciled": [], "skipped": [], "offline_fallback": True, "errors": ["missing factory/bin/job"]}
+    cmd = [sys.executable, str(job_script), "--repo", str(repo), "reconcile"]
+    if not release_claims:
+        cmd.append("--no-release-claims")
+    try:
+        res = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return {"checked": 0, "reconciled": [], "skipped": [], "offline_fallback": True, "errors": ["reconcile timed out"]}
+    except OSError as exc:
+        return {"checked": 0, "reconciled": [], "skipped": [], "offline_fallback": True, "errors": [str(exc)]}
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            return json.loads(res.stdout)
+        except json.JSONDecodeError:
+            pass
+    err = (res.stderr or res.stdout or "reconcile failed").strip()
+    return {"checked": 0, "reconciled": [], "skipped": [], "offline_fallback": True, "errors": [err]}
+
+
+def maybe_reconcile(repo: Path, *, timeout: float = 5.0) -> dict[str, Any] | None:
+    key = repo.resolve()
+    now = time.monotonic()
+    with _reconcile_lock:
+        last = _last_reconcile_at.get(key)
+        if last is not None and (now - last) < RECONCILE_TTL_SECONDS:
+            return None
+        _last_reconcile_at[key] = now
+    return run_reconcile(repo, timeout=timeout, release_claims=False)
 
 
 def collect_artifacts(job_dir: Path) -> list[str]:
@@ -140,6 +184,7 @@ def make_handler(repo: Path, db_override: str | None) -> type[BaseHTTPRequestHan
                 return
 
             if parsed.path == "/api/state":
+                maybe_reconcile(repo)
                 cfg = load_config(repo)
                 self.send_json(build_state_payload(repo, cfg))
                 return
@@ -164,6 +209,19 @@ def make_handler(repo: Path, db_override: str | None) -> type[BaseHTTPRequestHan
 
             self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 0:
+                self.rfile.read(length)
+            if parsed.path == "/api/reconcile":
+                result = run_reconcile(repo, timeout=10.0, release_claims=False)
+                with _reconcile_lock:
+                    _last_reconcile_at[repo.resolve()] = time.monotonic()
+                self.send_json(result)
+                return
+            self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+
     return DashboardHandler
 
 
@@ -174,12 +232,15 @@ def main() -> None:
     parser.add_argument("--port", type=int, help="Bind port (defaults to config dashboard.port)")
     parser.add_argument("--db", help="Override path to Copilot CLI session-store.db")
     parser.add_argument("--snapshot", action="store_true", help="Print combined state+usage JSON and exit")
+    parser.add_argument("--reconcile", action="store_true", help="Run merged-job reconciliation before --snapshot")
     args = parser.parse_args()
 
     repo = resolve_repo(args.repo)
     cfg = load_config(repo)
 
     if args.snapshot:
+        if args.reconcile:
+            run_reconcile(repo, timeout=10.0, release_claims=False)
         print(
             json.dumps(
                 {
