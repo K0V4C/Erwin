@@ -237,6 +237,7 @@ def run_llm_audit(
         model,
         "--output-format",
         "text",
+        "--silent",
     ]
     if effort:
         cmd.extend(["--reasoning-effort", effort])

@@ -42,7 +42,7 @@ class PromptGuardInputTests(unittest.TestCase):
             self.assertEqual(received, prompt)
             self.assertEqual(args, ["--no-custom-instructions", "--disable-builtin-mcps",
                                     "--available-tools", "", "--model", "test-model",
-                                    "--output-format", "text", "--reasoning-effort", "high"])
+                                    "--output-format", "text", "--silent", "--reasoning-effort", "high"])
 
     def test_launch_failure_reports_unexecuted_audit(self):
         guard = runpy.run_path(str(GUARD))
