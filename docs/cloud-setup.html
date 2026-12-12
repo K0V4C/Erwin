@@ -422,9 +422,13 @@
         --accent-strong: #111111;
         --code-bg: #f3f3f3;
         --info-bg: #ffffff;
+        --info-border: #333333;
         --warn-bg: #ffffff;
+        --warn-border: #333333;
         --danger-bg: #ffffff;
+        --danger-border: #111111;
         --ok-bg: #ffffff;
+        --ok-border: #333333;
       }
 
       body {
@@ -718,6 +722,7 @@
             <li>In Apple Developer Portal, enable Sign in with Apple on App ID <code>com.k0v4c.erwin</code> (for native iOS/macOS).</li>
             <li>Create a Services ID (e.g., <code>com.k0v4c.erwin.auth</code>) with return URL <code>https://&lt;project-ref&gt;.supabase.co/auth/v1/callback</code> for Web/Android/desktop OAuth.</li>
             <li>Generate a Sign in with Apple key (<code>.p8</code>), record Key ID and Team ID, mint a client-secret JWT (valid &le; 6 months), and set a rotation reminder before expiry.</li>
+            <li>In <strong>Supabase Dashboard &rarr; Authentication &rarr; Providers &rarr; Apple</strong>, enable the Apple provider, enter the Services ID and pre-minted client-secret JWT for web/browser OAuth, and configure the iOS/macOS Bundle ID (<code>com.k0v4c.erwin</code>) for native Sign in with Apple ID-token exchange.</li>
           </ul>
         </li>
         <li><strong>Distinguish OAuth Provider Callbacks from App Return URLs:</strong>
@@ -733,8 +738,14 @@
             </li>
           </ul>
         </li>
-        <li><strong>Enable Deny-by-Default Row Level Security (RLS):</strong> Enable RLS on <em>every</em> table in the <code>public</code> schema so no row is readable or writable without an explicit policy. Remember that subqueries inside an RLS policy run as the invoking user, so <code>shared_budget_members</code> needs a narrow <code>SELECT</code> policy for the caller's own active membership row (without querying <code>shared_budgets</code> back, which would cause RLS recursion). Writes on <code>shared_budgets</code> are restricted to the owner, and client writes on <code>shared_budget_members</code> remain <strong>denied by default</strong> (managed via an owner-checked server/<code>security definer</code> RPC or admin seed during local setup):
-          <pre tabindex="0" role="region" aria-label="Supabase PostgreSQL Row Level Security SQL example"><code>-- Example: user-owned private transactions table
+        <li><strong>Enable Deny-by-Default Row Level Security (RLS):</strong> Enable RLS on <em>every</em> table in the <code>public</code> schema so no row is readable or writable without an explicit policy. Remember that subqueries inside an RLS policy run as the invoking user, so <code>shared_budget_members</code> needs a narrow <code>SELECT</code> policy for the caller's own active membership row (without querying <code>shared_budgets</code> back, which would cause RLS recursion). Writes on <code>shared_budgets</code> are restricted to the owner, member contributions live in <code>public.shared_budget_contributions</code> with caller-owned attribution, and direct client writes on <code>shared_budget_members</code> remain <strong>denied by default</strong> — owner-side membership listing, granting, and revoking belong in an owner-checked <code>security definer</code> RPC (or local SQL/Studio seed during dev testing):
+          <pre tabindex="0" role="region" aria-label="Supabase PostgreSQL Row Level Security SQL example"><code>-- Schema prerequisites for the policies and Section 6 two-user exercise:
+--   public.transactions(id, user_id, ...)
+--   public.shared_budgets(id, owner_id, ...)
+--   public.shared_budget_members(budget_id, user_id, revoked_at)
+--   public.shared_budget_contributions(id, budget_id, contributor_id, amount_cents, note, created_at)
+
+-- Example: user-owned private transactions table
 alter table public.transactions enable row level security;
 
 create policy "Users can manage own transactions"
@@ -747,9 +758,10 @@ create policy "Users can manage own transactions"
 -- Example: shared budgets governed by explicit membership table
 alter table public.shared_budgets enable row level security;
 alter table public.shared_budget_members enable row level security;
+alter table public.shared_budget_contributions enable row level security;
 
 -- Narrow SELECT policy so members can read ONLY their own active membership row
--- (allows the EXISTS check below to succeed without recursive table lookups)
+-- (allows the EXISTS checks below to succeed without recursive table lookups)
 create policy "Members can read own active membership"
   on public.shared_budget_members
   for select
@@ -760,8 +772,8 @@ create policy "Members can read own active membership"
   );
 
 -- No client INSERT/UPDATE/DELETE policies on public.shared_budget_members:
--- membership changes remain denied to direct client writes unless exposed
--- through an explicit owner-scoped policy or owner-checked RPC.
+-- direct client writes remain denied; owner-side membership listing, granting,
+-- and revoking belong in an owner-checked security definer RPC.
 
 -- Owners and active members can read the shared budget
 create policy "Owners and active members can read shared budgets"
@@ -779,7 +791,6 @@ create policy "Owners and active members can read shared budgets"
   );
 
 -- Only the budget owner can create, modify, or delete the shared budget record
--- (member contributions belong in a separate contributions table scoped to active members)
 create policy "Owners can create shared budgets"
   on public.shared_budgets
   for insert
@@ -797,7 +808,108 @@ create policy "Owners can delete own shared budgets"
   on public.shared_budgets
   for delete
   to authenticated
-  using (owner_id = (select auth.uid()));</code></pre>
+  using (owner_id = (select auth.uid()));
+
+-- Shared budget contributions: readable by owner or active members;
+-- writable/deletable only by the contributor while still owner or active member
+create policy "Owners and active members can read contributions"
+  on public.shared_budget_contributions
+  for select
+  to authenticated
+  using (
+    exists (
+      select 1 from public.shared_budgets b
+      where b.id = shared_budget_contributions.budget_id
+        and b.owner_id = (select auth.uid())
+    )
+    or exists (
+      select 1 from public.shared_budget_members m
+      where m.budget_id = shared_budget_contributions.budget_id
+        and m.user_id = (select auth.uid())
+        and m.revoked_at is null
+    )
+  );
+
+create policy "Active members and owners can insert own contributions"
+  on public.shared_budget_contributions
+  for insert
+  to authenticated
+  with check (
+    contributor_id = (select auth.uid())
+    and (
+      exists (
+        select 1 from public.shared_budgets b
+        where b.id = shared_budget_contributions.budget_id
+          and b.owner_id = (select auth.uid())
+      )
+      or exists (
+        select 1 from public.shared_budget_members m
+        where m.budget_id = shared_budget_contributions.budget_id
+          and m.user_id = (select auth.uid())
+          and m.revoked_at is null
+      )
+    )
+  );
+
+-- Both USING and WITH CHECK enforce caller attribution and active membership/ownership
+-- so contributor_id cannot be reassigned and budget_id cannot move to an unauthorized budget
+create policy "Contributors can update own contributions while active"
+  on public.shared_budget_contributions
+  for update
+  to authenticated
+  using (
+    contributor_id = (select auth.uid())
+    and (
+      exists (
+        select 1 from public.shared_budgets b
+        where b.id = shared_budget_contributions.budget_id
+          and b.owner_id = (select auth.uid())
+      )
+      or exists (
+        select 1 from public.shared_budget_members m
+        where m.budget_id = shared_budget_contributions.budget_id
+          and m.user_id = (select auth.uid())
+          and m.revoked_at is null
+      )
+    )
+  )
+  with check (
+    contributor_id = (select auth.uid())
+    and (
+      exists (
+        select 1 from public.shared_budgets b
+        where b.id = shared_budget_contributions.budget_id
+          and b.owner_id = (select auth.uid())
+      )
+      or exists (
+        select 1 from public.shared_budget_members m
+        where m.budget_id = shared_budget_contributions.budget_id
+          and m.user_id = (select auth.uid())
+          and m.revoked_at is null
+      )
+    )
+  );
+
+create policy "Contributors can delete own contributions while active"
+  on public.shared_budget_contributions
+  for delete
+  to authenticated
+  using (
+    contributor_id = (select auth.uid())
+    and (
+      exists (
+        select 1 from public.shared_budgets b
+        where b.id = shared_budget_contributions.budget_id
+          and b.owner_id = (select auth.uid())
+      )
+      or exists (
+        select 1 from public.shared_budget_members m
+        where m.budget_id = shared_budget_contributions.budget_id
+          and m.user_id = (select auth.uid())
+          and m.revoked_at is null
+      )
+    )
+  );</code></pre>
         </li>
         <li><strong>Run the Local Stack First:</strong> Install the Supabase CLI and test schema migrations, RLS policies, and auth flows locally with Docker before touching cloud quotas:
           <pre tabindex="0" role="region" aria-label="Supabase local development CLI commands"><code>supabase init
@@ -824,15 +936,16 @@ supabase db reset   # applies local migrations including RLS policies
             <li>Provide Services ID, Team ID, Key ID, and private <code>.p8</code> key in Firebase Auth settings — Firebase mints the Apple client secret from these credentials (manual 6-month JWT rotation is not normally needed in Firebase, unlike pre-minted JWT setups such as Supabase).</li>
           </ul>
         </li>
-        <li><strong>Configure App Return URLs &amp; Authorized Domains per Supported Target:</strong> Distinguish the OAuth provider handler (<code>https://&lt;project-id&gt;.firebaseapp.com/__/auth/handler</code>) from your app's return destinations:
+        <li><strong>Configure App Return URLs &amp; Authorized Domains per Supported Target:</strong> Keep the provider-side redirect URI distinct from Firebase Authorized Domains and app return targets:
           <ul>
+            <li><strong>OAuth provider-side redirect URI (registered in Google Cloud &amp; Apple Services ID):</strong> <code>https://&lt;project-id&gt;.firebaseapp.com/__/auth/handler</code>.</li>
+            <li><strong>Web Authorized Domains (Firebase Authentication &rarr; Settings &rarr; Authorized domains):</strong> Accepts <strong>hostnames only</strong> (e.g., <code>localhost</code>, <code>127.0.0.1</code>, <code>app.example.com</code>) — <strong>not</strong> full URL origins (<code>https://...</code>) or paths.</li>
             <li><strong>Android:</strong> Register SHA-1/SHA-256 signing fingerprints in Firebase Console; native Google Sign-In and Chrome Custom Tabs OAuth return to package <code>com.k0v4c.erwin</code>.</li>
             <li><strong>iOS / macOS:</strong> Register bundle ID <code>com.k0v4c.erwin</code>, reversed client ID URL scheme (for Google), and Apple Sign-In entitlements (native token exchange on Apple platforms).</li>
-            <li><strong>Web:</strong> Add exact dev and production web origins under <strong>Firebase Authentication &rarr; Settings &rarr; Authorized domains</strong> and match exact redirect URIs in OAuth provider consoles.</li>
             <li><strong>Windows / Linux desktop:</strong> Official FlutterFire Auth plugins are <strong>unsupported on Linux</strong> and <strong>uneven/beta on Windows</strong>; do not register fake desktop callbacks for unsupported Firebase plugin flows (keep desktop offline-only or use a separate backend/REST flow if Firebase is chosen).</li>
           </ul>
         </li>
-        <li><strong>Write Deny-by-Default Firestore Security Rules:</strong> Never start in open "test mode" in a cloud project. Note that Firestore rules are <strong>OR-combined across matching blocks and deny-by-default when no rule matches</strong> (the <code>/{document=**}</code> block below is an explicit baseline reminder, not an override). Split <code>read</code>, <code>create</code>, <code>update</code>, and <code>delete</code> so active members can never rewrite <code>ownerUid</code> or <code>activeMemberUids</code> or delete the budget, and scope member contributions in a dedicated subcollection:
+        <li><strong>Write Deny-by-Default Firestore Security Rules:</strong> Never start in open "test mode" in a cloud project. Note that Firestore rules are <strong>OR-combined across matching blocks and deny-by-default when no rule matches</strong> (the <code>/{document=**}</code> block below is an explicit baseline reminder, not an override). Split <code>read</code>, <code>create</code>, <code>update</code>, and <code>delete</code> so active members can never rewrite <code>ownerUid</code> or <code>activeMemberUids</code>, keep <code>contributorUid</code> immutable on contribution updates, and deny direct client deletion of <code>/sharedBudgets/{budgetId}</code> (deleting a Firestore document does <strong>not</strong> delete its subcollections, so reusing a <code>budgetId</code> could expose orphaned contributions under a new budget's membership — perform budget deletion through a trusted backend/Cloud Function that deletes subcollections recursively, or soft-delete and reserve unguessable auto-IDs):
           <pre tabindex="0" role="region" aria-label="Cloud Firestore Security Rules example"><code>rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -849,6 +962,10 @@ service cloud.firestore {
 
     // Shared budgets: split read, create, update, and delete
     match /sharedBudgets/{budgetId} {
+      function budgetData() {
+        return get(/databases/$(database)/documents/sharedBudgets/$(budgetId)).data;
+      }
+
       allow read: if request.auth != null
         && (request.auth.uid == resource.data.ownerUid
             || request.auth.uid in resource.data.activeMemberUids);
@@ -866,32 +983,47 @@ service cloud.firestore {
                .hasOnly(['note', 'updatedAt']))
       );
 
-      allow delete: if request.auth != null
-        && request.auth.uid == resource.data.ownerUid;
+      // Direct client delete is disabled: deleting a Firestore document does NOT delete
+      // its subcollections, so reusing budgetId could expose orphaned contributions under
+      // a new budget's membership. Delete via a trusted backend/Cloud Function that cleans
+      // up subcollections recursively (or soft-delete / reserve unguessable auto-IDs).
+      allow delete: if false;
 
       // Member contributions scoped separately from budget ownership/membership
       match /contributions/{contributionId} {
         allow read: if request.auth != null
-          && (request.auth.uid == get(/databases/$(database)/documents/sharedBudgets/$(budgetId)).data.ownerUid
-              || request.auth.uid in get(/databases/$(database)/documents/sharedBudgets/$(budgetId)).data.activeMemberUids);
+          && (request.auth.uid == budgetData().ownerUid
+              || request.auth.uid in budgetData().activeMemberUids);
 
         allow create: if request.auth != null
-          && request.auth.uid in get(/databases/$(database)/documents/sharedBudgets/$(budgetId)).data.activeMemberUids
+          && request.auth.uid in budgetData().activeMemberUids
           && request.resource.data.contributorUid == request.auth.uid;
 
-        allow update, delete: if request.auth != null
+        // Split update from delete so contributorUid attribution stays immutable on update
+        allow update: if request.auth != null
           && request.auth.uid == resource.data.contributorUid
-          && request.auth.uid in get(/databases/$(database)/documents/sharedBudgets/$(budgetId)).data.activeMemberUids;
+          && request.resource.data.contributorUid == resource.data.contributorUid
+          && request.resource.data.contributorUid == request.auth.uid
+          && request.auth.uid in budgetData().activeMemberUids;
+
+        allow delete: if request.auth != null
+          && request.auth.uid == resource.data.contributorUid
+          && request.auth.uid in budgetData().activeMemberUids;
       }
     }
   }
 }</code></pre>
         </li>
-        <li><strong>Run Firebase Local Emulator Suite First (Loading These Exact Rules):</strong> Save the rules above to <code>firestore.rules</code>, reference <code>"firestore": { "rules": "firestore.rules" }</code> in <code>firebase.json</code>, and start the local emulators so every test runs against your real rules without cloud traffic or billing:
-          <pre tabindex="0" role="region" aria-label="Firebase Local Emulator Suite CLI commands"><code>firebase init emulators
+        <li><strong>Run Firebase Local Emulator Suite First (Loading &amp; Routing to These Exact Rules):</strong> Save the rules above to <code>firestore.rules</code>, reference <code>"firestore": { "rules": "firestore.rules" }</code> in <code>firebase.json</code>, start the emulators against a <code>demo-*</code> project ID (e.g., <code>demo-erwin-local</code>), and route your client SDKs to the emulators <strong>before any Auth or Firestore call</strong> (or run <code>@firebase/rules-unit-testing</code> with ordinary User A, User B, and unauthenticated contexts):
+          <pre tabindex="0" role="region" aria-label="Firebase Local Emulator Suite CLI and SDK routing commands"><code>firebase init emulators
 # Ensure firebase.json points "firestore.rules" to the rules file above
-firebase emulators:start --only auth,firestore
-# Run security-rule unit tests and two-user denial checks against local emulators</code></pre>
+firebase emulators:start --project demo-erwin-local --only auth,firestore
+
+# In your local test client, route SDKs BEFORE any Auth/Firestore calls:
+#   FirebaseAuth.instance.useAuthEmulator('127.0.0.1', 9099);
+#   FirebaseFirestore.instance.useFirestoreEmulator('127.0.0.1', 8080);
+# Or run @firebase/rules-unit-testing with projectId: 'demo-erwin-local'
+# using ordinary User A, User B, and unauthenticated contexts.</code></pre>
         </li>
       </ol>
     </section>
@@ -907,30 +1039,34 @@ firebase emulators:start --only auth,firestore
       <ul>
         <li><strong>Email verification &amp; recovery:</strong> Verify confirmation emails, password reset links, and expired-token error handling.</li>
         <li><strong>Safe provider linking:</strong> Linking Email, Google, and Apple to the same account must never create silent duplicate accounts or orphan local financial data.</li>
-        <li><strong>Session revocation &amp; token expiry:</strong> Distinguish <strong>local sign-out</strong> (which only clears client-side credentials) from <strong>server-side refresh-token revocation</strong> (e.g., Supabase global sign-out or Firebase Admin <code>revokeRefreshTokens(uid)</code>). Already-issued short-lived JWT/ID tokens may remain valid until expiry unless checked against revocation timestamps; always preserve local offline data if the user chooses to keep a local copy.</li>
+        <li><strong>Session revocation &amp; token expiry:</strong> Distinguish <strong>Firebase client sign-out</strong> (which only clears client-side credentials; by contrast, Supabase's <code>signOut({ scope: 'local' })</code> revokes the current session server-side rather than all sessions) from <strong>all-session server-side refresh-token revocation</strong> (e.g., Supabase global sign-out or Firebase Admin <code>revokeRefreshTokens(uid)</code>). Already-issued short-lived JWT/ID tokens may remain valid until expiry unless checked against revocation timestamps; always preserve local offline data if the user chooses to keep a local copy.</li>
         <li><strong>Full account &amp; data deletion:</strong> Provide an explicit in-app account deletion flow (also required by Apple App Store guidelines whenever account creation is offered) that removes cloud rows/documents, confirms what happens to local device data, and — when Sign in with Apple is offered — revokes Apple tokens server-side via Apple's REST revoke endpoint (<code>https://appleid.apple.com/auth/revoke</code>).</li>
       </ul>
 
       <h3>Mandatory Two-User Access-Denial Test Procedure</h3>
       <p>
         Load your exact RLS migrations (<code>supabase db reset</code>) or <code>firestore.rules</code> (via
-        <code>firebase.json</code> in the Firebase Local Emulator Suite) first so the test exercises real rules.
-        Execute these checks against your local stack/emulator and your dev project using two separate test accounts
-        (<strong>User A</strong> and <strong>User B</strong>). Run <strong>all</strong> client assertions using
-        standard authenticated client tokens (never <code>service_role</code> or Firebase Admin SDK):
+        <code>firebase.json</code> in the Firebase Local Emulator Suite with <code>--project demo-erwin-local</code>
+        and explicit <code>useAuthEmulator('127.0.0.1', 9099)</code> /
+        <code>useFirestoreEmulator('127.0.0.1', 8080)</code> calls before any SDK operation, or
+        <code>@firebase/rules-unit-testing</code>) first so the test exercises real rules. Execute these checks
+        against your local stack/emulator and your dev project using two separate test accounts (<strong>User A</strong>
+        and <strong>User B</strong>) plus an unauthenticated client. Run <strong>all</strong> client assertions using
+        standard authenticated or unauthenticated client contexts (never <code>service_role</code> or Firebase Admin SDK):
       </p>
       <ol>
-        <li><strong>Private write &amp; read (User A):</strong> Sign in as User A, create a private transaction and a private budget. Confirm User A can read and update both via confirmed writes and server-backed reads.</li>
-        <li><strong>Unauthenticated denial:</strong> Without any auth token, attempt to read and write User A's private transaction and shared budget. Confirm the backend rejects with <code>401/403</code> or empty denied result.</li>
-        <li><strong>Cross-user private denial (User B &rarr; User A):</strong> Sign in as User B and attempt to <code>SELECT/GET</code>, <code>UPDATE</code>, and <code>DELETE</code> User A's private transaction by exact ID. Confirm every operation is denied.</li>
-        <li><strong>Shared-budget membership grant &amp; anti-tampering check:</strong> User A creates a shared budget and grants User B active membership (for Supabase, seed/grant the <code>shared_budget_members</code> row via local SQL/Studio or an owner-checked RPC — never by giving clients <code>service_role</code>; for Firestore, User A updates <code>activeMemberUids</code> as <code>ownerUid</code>). Confirm via server-backed reads and confirmed writes (not local cache) that:
+        <li><strong>Seed User A's private row &amp; shared budget first (User A):</strong> Sign in as User A, create a private user-owned row (e.g., a <code>transactions</code> row — any private budget reuses the same user-owned <code>transactions</code> / <code>/users/{userId}</code> pattern), <strong>and</strong> create a shared budget before running step 2 so the anonymous probe tests an existing budget rather than a nonexistent ID. Confirm User A can read and update both via confirmed writes and server-backed reads.</li>
+        <li><strong>Unauthenticated denial (unauthenticated client):</strong> Using an explicitly unauthenticated client (no auth token), attempt to read and write User A's existing private row and shared budget. Confirm the backend rejects with <code>401/403</code> or an empty denied result (and confirm as User A that neither record changed).</li>
+        <li><strong>Cross-user private denial (User B &rarr; User A):</strong> Sign in as User B and attempt to <code>SELECT/GET</code>, <code>UPDATE</code>, and <code>DELETE</code> User A's private row by exact ID. Confirm every operation is denied. <em>Supabase note:</em> RLS filters out unauthorized rows on <code>UPDATE</code>/<code>DELETE</code> and returns HTTP 200 with <strong>0 affected rows</strong> rather than a <code>42501</code> error (which is raised on <code>INSERT ... with check</code> violations); assert an error <strong>or</strong> 0 affected rows (via <code>.select()</code>/<code>returning</code>) <strong>and</strong> verify as User A that the target row is unchanged.</li>
+        <li><strong>Shared-budget membership grant &amp; anti-tampering check:</strong> User A grants User B active membership on the shared budget created in step 1 (for Supabase, seed/grant the <code>shared_budget_members</code> row via local SQL/Studio or an owner-checked <code>security definer</code> RPC — never by giving clients <code>service_role</code>; for Firestore, User A updates <code>activeMemberUids</code> as <code>ownerUid</code>). Confirm via server-backed reads and confirmed writes (not local cache) that:
           <ul>
-            <li>User B <strong>can</strong> read the shared budget and create a scoped contribution;</li>
-            <li>User B is <strong>denied</strong> when attempting to alter <code>ownerUid</code>, <code>activeMemberUids</code>, or <code>shared_budget_members</code>, or to delete the shared budget;</li>
-            <li>User A's other private budgets remain inaccessible to User B.</li>
+            <li>User B <strong>can</strong> read the shared budget and create a scoped contribution in <code>shared_budget_contributions</code> / <code>contributions</code>;</li>
+            <li>User B is <strong>denied</strong> (error or 0 affected rows, verified unchanged as User A) when attempting to alter <code>ownerUid</code>, <code>activeMemberUids</code>, or <code>shared_budget_members</code>, or to delete the shared budget;</li>
+            <li>User B <strong>cannot reassign <code>contributorUid</code> / <code>contributor_id</code></strong> on their own contribution;</li>
+            <li>User A's private user-owned rows remain inaccessible to User B.</li>
           </ul>
         </li>
-        <li><strong>Membership revocation (server-backed verification):</strong> User A revokes User B's membership (setting <code>revoked_at</code> in Supabase via local SQL/owner RPC, or removing User B from <code>activeMemberUids</code> in Firestore). Immediately retry User B's <strong>server-backed</strong> reads (e.g., <code>Source.server</code> in Firestore, bypassing offline cache) and confirmed writes against the shared budget and contributions, confirming every request is denied.</li>
+        <li><strong>Membership revocation (server-backed verification):</strong> User A revokes User B's membership (setting <code>revoked_at</code> in Supabase via local SQL/owner RPC, or removing User B from <code>activeMemberUids</code> in Firestore). Immediately retry User B's <strong>server-backed</strong> reads (e.g., <code>Source.server</code> in Firestore, bypassing offline cache) and confirmed writes against the shared budget and contributions, confirming every request is denied (or returns 0 affected rows in Supabase, verified unchanged as User A).</li>
       </ol>
     </section>
 
@@ -972,7 +1108,7 @@ firebase emulators:start --only auth,firestore
             <tr>
               <th scope="row">Apple <code>.p8</code> private signing key &amp; OAuth client secrets</th>
               <td><strong>NEVER</strong></td>
-              <td>Store only in password manager / provider secret vault; rotate web OAuth JWT &le; every 6 months.</td>
+              <td>Store only in password manager / provider secret vault; rotate client-secret JWT &le; every 6 months for pre-minted JWT flows (e.g., Supabase; Firebase mints from the <code>.p8</code> key).</td>
             </tr>
             <tr>
               <th scope="row">Paid market-data or Open Banking API keys</th>
@@ -1061,7 +1197,7 @@ firebase emulators:start --only auth,firestore
       <ul class="checklist">
         <li><input type="checkbox" id="chk-provider"><label for="chk-provider">Selected provider (Supabase or Firebase) and created a dedicated dev project in the target region.</label></li>
         <li><input type="checkbox" id="chk-auth"><label for="chk-auth">Configured desired auth methods (Email, Google, Apple) and verified bundle ID <code>com.k0v4c.erwin</code> + redirect URLs.</label></li>
-        <li><input type="checkbox" id="chk-apple"><label for="chk-apple">If Apple Sign-In is enabled on non-Apple platforms: assigned an owner and recurring &le; 6-month calendar reminder for client-secret JWT rotation.</label></li>
+        <li><input type="checkbox" id="chk-apple"><label for="chk-apple">If Apple Sign-In uses a pre-minted client-secret JWT (e.g., Supabase web/browser OAuth): assigned an owner and recurring &le; 6-month calendar reminder for JWT rotation (not normally needed when Firebase mints from the <code>.p8</code> key).</label></li>
         <li><input type="checkbox" id="chk-rls"><label for="chk-rls">Enabled deny-by-default RLS / Firestore Security Rules and passed the two-user access-denial test (Section 6).</label></li>
         <li><input type="checkbox" id="chk-billing"><label for="chk-billing">Configured billing alerts and mitigations (acknowledging budget alerts are not a hard spend cap).</label></li>
         <li><input type="checkbox" id="chk-secrets"><label for="chk-secrets">Confirmed zero admin secrets (<code>service_role</code>, Admin JSON, DB passwords, <code>.p8</code> keys) are included in the handoff below.</label></li>
@@ -1082,11 +1218,14 @@ firebase emulators:start --only auth,firestore
 - Dev project identifier (non-secret name/ref/id only): [e.g., erwin-dev]
 - Data residency / region: [e.g., eu-central-1 / eur3]
 - Supported cloud platforms for this phase: [Android, iOS, macOS, Windows, Linux, Web]
-- Registered redirect / callback URLs (non-secret):
-  - Mobile: com.k0v4c.erwin://login-callback/
-  - Desktop/Web: [exact allowed callback URLs]
+- OAuth provider callback URL (registered in Google Cloud / Apple Services ID):
+  - [e.g., https://&lt;project-ref&gt;.supabase.co/auth/v1/callback | https://&lt;project-id&gt;.firebaseapp.com/__/auth/handler]
+- Per-target app return URLs / authorized hostnames (non-secret):
+  - Mobile (Android / iOS): [e.g., custom scheme / verified App or Universal Link / Firebase bundle &amp; SHA fingerprints]
+  - Desktop (macOS / Windows / Linux): [exact loopback callback or N/A if offline-only on target]
+  - Web: [exact callback URLs (Supabase) or Authorized Domain hostnames only (Firebase, e.g., localhost, app.example.com)]
 - Enabled auth methods: [Email, Google, Apple]
-- Apple Sign-In 6-month OAuth JWT rotation owner &amp; reminder: [Owner / N/A]
+- Apple Sign-In &le;6-month JWT rotation owner &amp; reminder (pre-minted JWT flows, e.g. Supabase only): [Owner / N/A (Firebase .p8 or Apple disabled)]
 - Local emulator / stack verified: [Yes — supabase start / firebase emulators:start]
 - Two-user access-denial test result (User A vs User B + unauthenticated + revoked member): [PASS — date]
 - Billing tier &amp; spend mitigations configured (alerts are NOT a hard cap): [Free/Spark | Pro/Blaze + limits]
