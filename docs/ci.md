@@ -5,7 +5,7 @@ Erwin validates cross-platform Flutter compilation on every pull request targeti
 ## Workflow Triggers & Scope
 
 - **Triggers:** `pull_request` (targeting `branches: [main]`) and `workflow_dispatch`.
-- **No path filters:** The workflow intentionally omits `paths` and `paths-ignore` filters so the required status check runs on every PR targeting `main` and cannot be left pending.
+- **No path filters:** The workflow intentionally omits `paths` and `paths-ignore` filters so the required status check runs on every PR targeting `main` and avoids skipped or pending required checks caused by path filtering.
 - **Concurrency:** Uses `group: ${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` to cancel superseded PR runs automatically.
 - **Build-only CI vs. local quality gate:** GitHub Actions is strictly **build-only** — it compiles all 6 targets and verifies each expected output on disk. It does **not** run `dart format`, `flutter analyze`, `flutter test`, factory Python tests, security scanners, deployments, releases, or code signing. Local formatting, strict analysis (`flutter analyze --fatal-infos`), Flutter widget/unit tests, and factory unit tests remain enforced locally by `./factory/checks.sh`.
 
@@ -50,7 +50,6 @@ Once `.github/workflows/erwin-builds.yml` is merged into `main`, repository admi
 
 - **Require a pull request before merging** with **1 approval**.
 - **Dismiss stale pull request approvals** when new commits are pushed.
-- **Require conversation resolution** before merging.
 - **Require status checks to pass before merging** with **strict up-to-date branches**, requiring the exact status check **`All platform builds`**.
 - **Enforce for administrators** (no admin bypass).
 - **Block force pushes** and **block branch deletion**.
