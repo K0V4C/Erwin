@@ -640,6 +640,45 @@ class FactoryLifecycleTests(unittest.TestCase):
 
 
 class FactoryBuildsGithubUsageDashboardTests(unittest.TestCase):
+    def test_checks_isolate_git_paths_from_tools_and_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app").mkdir()
+            tests = root / "factory" / "tests"
+            tests.mkdir(parents=True)
+            tools = root / "tools"
+            tools.mkdir()
+            for name in ("dart", "flutter"):
+                stub = tools / name
+                stub.write_bytes((
+                    "#!/usr/bin/env bash\nset -eu\n"
+                    "for key in " + " ".join(GIT_ENV_KEYS) + "; do\n"
+                    '  if printenv "$key" >/dev/null; then echo "leaked $key" >&2; exit 1; fi\n'
+                    'done\necho "${0##*/} $1" >> ../calls\n'
+                ).encode())
+                stub.chmod(0o755)
+            (tests / "test_env.py").write_text(
+                "import os, unittest\nclass HookEnvironment(unittest.TestCase):\n"
+                "    def test_isolation(self):\n"
+                f"        self.assertFalse(set({GIT_ENV_KEYS!r}).intersection(os.environ))\n",
+                encoding="utf-8",
+            )
+            bash = "bash"
+            if os.name == "nt":
+                exec_path = subprocess.check_output(["git", "--exec-path"], text=True).strip()
+                bash = str((Path(exec_path) / "../../../bin/bash.exe").resolve())
+            env = clean_git_env({key: "inherited-hook-path" for key in GIT_ENV_KEYS})
+            env.pop("BASH_ENV", None)
+            env["PATH"] = str(tools) + os.pathsep + env["PATH"]
+            result = subprocess.run(
+                [bash, "--", (REPO_ROOT / "factory/checks.sh").as_posix(), root.as_posix()],
+                cwd=root, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((root / "calls").read_text().splitlines(),
+                             ["dart format", "flutter analyze", "flutter test"])
+            self.assertIn("test_isolation", result.stderr)
+
     @unittest.skipUnless(os.name == "nt", "Windows batch launcher")
     def test_validate_builds_launches_flutter_batch_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
