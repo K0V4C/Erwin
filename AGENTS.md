@@ -111,4 +111,4 @@ cd app && flutter run -d linux   # or -d chrome / -d macos / -d windows
 - Design tokens & UI rules: `.agents/design.md`
 - Quality scorecard: `.agents/quality.md`
 - Product specification: `docs/product-spec.md`
-- Security baseline & audit policy: `docs/security.md`
+- Security baseline & audit policy: [docs/security.md](docs/security.md)

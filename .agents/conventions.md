@@ -19,7 +19,7 @@
 - Widget tests verify rendered output, callbacks, error/empty states, and user interactions.
 - Test real behavior, never source-string grepping.
 - Always keep test cases strictly in dedicated test files (`app/test/`, `factory/tests/`); never place tests in the same files as application logic (`app/lib/`, `factory/bin/`).
-- Security-sensitive code (SQL, file paths, CSV, QR, deep links, auth, crypto, network) must include behavioral security regression tests in separate test files under `app/test/` aligned with `docs/security.md`.
+- Security-sensitive code (SQL, file paths, CSV, QR, deep links, auth, crypto, network) must include behavioral security regression tests in separate test files under `app/test/` aligned with [docs/security.md](../docs/security.md).
 
 ## Git & Branches
 
