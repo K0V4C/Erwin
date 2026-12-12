@@ -11,7 +11,9 @@ lib/
   main.dart                 Entrypoint (calls runApp(const ErwinApp()))
   app.dart                  Root MaterialApp shell and routing setup
   core/
+    navigation/             Adaptive 5-destination mobile & desktop shell + master/detail layout
     theme/app_theme.dart    Centralized light/dark ThemeData and design tokens
+    widgets/                Reusable Material 3 UI primitives (cards, headers, state views)
   features/                 Feature modules (to be added per product spec)
 ```
 
