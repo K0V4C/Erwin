@@ -125,6 +125,8 @@ All cloud features are strictly optional, account-gated, and blocked until expli
 
 ## 5. Phased Delivery Roadmap
 
+For the current Done / In Progress / To-Do status snapshot, see the [Feature Tracking Board](../README.md#feature-tracking-board).
+
 Delivery is organized into 8 dependency-ordered phases (`#8`–`#45`) indexed in [`docs/roadmap.md`](roadmap.md):
 - **Phase 0 (Ready Now):** PR merge build validation across all 6 platforms (`#8`) and this documentation/cloud-guide package (`#9`).
 - **Phase 1 (Research):** Syncthing storage, QR standards, settlement algorithm, Balkan localization, Open Banking feasibility, and post-quantum security (`#10`–`#15`).
