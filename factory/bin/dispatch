@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Authorize intake from one finite queue scan. Each flushed intake event is a one-shot handoff."""
+
+import argparse
+import json
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+from factory_lib import atomic_write_json, capacity_lock, capacity_snapshot, file_lock, load_config, resolve_repo
+from issue_claim import read_record
+
+
+BIN = Path(__file__).resolve().parent
+
+
+def emit(event, **fields):
+    print(json.dumps({"event": event, **fields}), flush=True)
+
+
+def invoke(repo, script, *args):
+    return subprocess.run([sys.executable, str(BIN / script), "--repo", str(repo), *args],
+                          capture_output=True, text=True, timeout=900)
+
+
+def result(reply):
+    if reply.returncode:
+        raise SystemExit(reply.stderr.strip() or f"Factory command exited {reply.returncode}.")
+    return json.loads(reply.stdout)
+
+
+def attempt(repo, cfg, directory, entry, selector, markers):
+    number = entry["number"]
+    path = directory / f"{number}.json"
+    marker = markers.get(number)
+    if marker and (marker["label"], marker["repo"]) != (selector, cfg["repo"]):
+        raise SystemExit(f"Recover job {marker['job']} with its original repository and selector; do not start a new run.")
+    if not marker:
+        # A previous direct start can own an unresolved acquisition budget too.
+        for wal in (directory.parent / ".claims").glob("*.json"):
+            record = json.loads(wal.read_text(encoding="utf-8"))
+            if (record["repo"] == cfg["repo"] and record["issue"] == number
+                    and record["phase"] not in {"busy", "released"}):
+                raise SystemExit(f"Recover the existing local attempt {record['job']} ({record['phase']}); do not replace it.")
+        marker = {"job": f"issue-{number}-{uuid.uuid4().hex}", "number": number, "label": selector,
+                  "title": entry["title"], "repo": cfg["repo"]}
+        atomic_write_json(path, marker)
+    job = marker["job"]
+    for action in ("init", "resume"):
+        args = [action, job]
+        if action == "init":
+            args += [f"--title={marker['title']}", "--issue", str(number)]
+            if selector:
+                args.append(f"--label={selector}")
+        reply = invoke(repo, "job", *args)
+        if reply.returncode in (20, 21):
+            path.unlink()
+            return "busy" if reply.returncode == 20 else "stale"
+        if reply.returncode == 22:
+            return "no-slot"
+        if reply.returncode:
+            raise SystemExit(f"{job}: {reply.stderr.strip() or 'admission failed'}; inspect the same job, do not replay intake.")
+        data = result(reply)
+        if data["stage"] != "intake" or (data["id"], data["issue"]) != (job, number):
+            raise SystemExit(f"Unexpected job state for {job}; inspect before continuing.")
+    if not data.get("dispatch_intent") or data["claim"]["job"] != job or data["claim"]["issue"] != number:
+        raise SystemExit(f"Missing intake authorization for {job}.")
+    # Never clear the marker before delivering the authorization. A crash here must
+    # leave either a delivered event or a visible ambiguous handoff, never a replay.
+    emit("intake", job_id=job, issue=number, claim_sha=data["claim"]["sha"], run=data["claim"]["run"])
+    path.unlink()
+    return "started"
+
+
+def dispatch(repo, cfg, args):
+    directory = repo / "factory" / "jobs" / ".dispatch"
+    selector = (cfg.get("labels", {}).get("queue", "factory") if args.labeled_only else args.label) or None
+    if args.limit is not None and args.limit < 1:
+        raise SystemExit("--limit must be positive.")
+    with file_lock(directory / "scan.lock"):
+        markers = {}
+        for path in directory.glob("*.json"):
+            marker = json.loads(path.read_text(encoding="utf-8"))
+            if marker["repo"] != cfg["repo"]:
+                raise SystemExit("Local dispatch repository changed; reconcile old attempts before dispatch.")
+            record = read_record(repo, marker["job"])
+            job_path = directory.parent / marker["job"] / "job.json"
+            job = json.loads(job_path.read_text(encoding="utf-8")) if job_path.is_file() else {}
+            progressed = (record and job.get("dispatch_intent") and job.get("stage") != "intake"
+                          and job.get("claim", {}).get("sha") == record["sha"])
+            if progressed or (record and record["phase"] in {"released", "busy"}):
+                path.unlink()
+            else:
+                markers[marker["number"]] = marker
+        pending = {n: m for n, m in markers.items() if m["label"] == selector}
+        with capacity_lock(repo):
+            slots = capacity_snapshot(repo, cfg)
+        # A crash after job init may have reserved the final slot for our own resume.
+        reserved = {job["id"] for job in slots["active_jobs"] if Path(job["checkout"]) == repo}
+        resume_slots = sum(m["job"] in reserved for m in pending.values())
+        free = slots["available_slots"]
+        rows = {}
+        if free:
+            cmd = ["queue", *([f"--label={selector}"] if selector else [])]
+            queue = result(invoke(repo, "github", *cmd))
+            if not isinstance(queue, list):
+                raise SystemExit("Invalid queue: expected a complete array.")
+            for entry in queue:
+                if type(entry["number"]) is not int or entry["number"] < 1 or not isinstance(entry["title"], str):
+                    raise SystemExit("Invalid queue entry; refusing partial dispatch.")
+                rows[entry["number"]] = entry
+        rows.update({n: m for n, m in pending.items() if free or m["job"] in reserved})
+        limit = min(args.limit or slots["max_concurrent"], free + resume_slots)
+        counts = {"started": 0, "busy": 0, "stale": 0}
+        reason = "exhausted" if rows else "empty-or-all-claimed"
+        if not limit:
+            reason = "no-slot"
+        else:
+            for _, entry in sorted(rows.items()):
+                outcome = attempt(repo, cfg, directory, entry, selector, markers)
+                if outcome == "no-slot":
+                    reason = outcome
+                    break
+                counts[outcome] += 1
+                if counts["started"] >= limit:
+                    reason = "limit"
+                    break
+        emit("done", status="started" if counts["started"] else "idle", reason=reason, **counts)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--label")
+    group.add_argument("--labeled-only", action="store_true")
+    parser.add_argument("--limit", type=int, help="Maximum new intake handoffs this pass")
+    args = parser.parse_args()
+    repo = resolve_repo(args.repo)
+    try:
+        dispatch(repo, load_config(repo), args)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, SystemExit) as exc:
+        emit("error", reason=str(exc))
+        raise SystemExit(str(exc))
+
+
+if __name__ == "__main__":
+    main()

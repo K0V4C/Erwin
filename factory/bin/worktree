@@ -4,41 +4,18 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
-import fcntl
 import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Iterator
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from factory_lib import load_config, resolve_repo, validate_job_id
-
-
-@contextlib.contextmanager
-def worktree_lock(repo: Path) -> Iterator[None]:
-    """Serialize git worktree mutations across parallel agent workers."""
-    lock_path = repo / ".git" / "erwin-worktree.lock"
-    if not lock_path.parent.is_dir():
-        lock_path = repo / "factory" / "jobs" / ".worktree.lock"
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("w", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
-
-def max_concurrent_worktrees(cfg: dict) -> int:
-    pw = cfg.get("parallel_worktrees", {})
-    if pw.get("enabled") is False:
-        return 1
-    return max(1, int(pw.get("max_concurrent", cfg.get("concurrency", 1))))
+from factory_lib import (INACTIVE_CLAIM_PHASES, INACTIVE_STAGES, capacity_lock, capacity_snapshot, check_worktree_owner,
+                         load_config, local_claim_phase, registered_worktrees, require_capacity,
+                         resolve_repo, validate_job_id, worktree_limit)
 
 
 def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -66,22 +43,8 @@ def branch_exists(repo: Path, branch: str) -> bool:
 
 def list_factory_worktrees(repo: Path, cfg: dict) -> list[dict[str, str]]:
     root = (repo / cfg.get("worktree_root", "../Erwin-worktrees")).resolve()
-    res = run_git(repo, "worktree", "list", "--porcelain")
-    items: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    for line in res.stdout.splitlines():
-        if not line.strip():
-            if current:
-                items.append(current)
-                current = {}
-            continue
-        key, _, val = line.partition(" ")
-        current[key] = val
-    if current:
-        items.append(current)
-
     factory_items = []
-    for item in items:
+    for item in registered_worktrees(repo):
         p = Path(item.get("worktree", "")).resolve()
         if p.parent == root:
             factory_items.append(
@@ -101,18 +64,27 @@ def cmd_create(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
     branch = branch_for(cfg, job_id)
     base_ref = args.base or cfg.get("base_branch", "main")
 
-    with worktree_lock(repo):
+    with capacity_lock(repo):
+        slots = capacity_snapshot(repo, cfg)
+        check_worktree_owner(slots, repo, wt_path)
+        state = repo / "factory" / "jobs" / job_id / "job.json"
+        phase = local_claim_phase(repo, job_id)
+        if phase and (not state.is_file() or phase in INACTIVE_CLAIM_PHASES):
+            raise SystemExit("Issue worktree requires an admitted, active owner")
+        if state.is_file():
+            job = json.loads(state.read_text(encoding="utf-8"))
+            if job.get("issue") is not None and job["stage"] in INACTIVE_STAGES | {"intake"}:
+                raise SystemExit("Issue worktree requires accepted intake and an active job")
+        active = list_factory_worktrees(repo, cfg)
         if wt_path.exists():
+            if not any(w["path"] == str(wt_path) and w["branch"] == branch for w in active):
+                raise SystemExit(f"Refusing to reuse unexpected worktree at {wt_path}")
             print(json.dumps({"job_id": job_id, "branch": branch, "path": str(wt_path), "reused": True}))
             return
 
-        active = list_factory_worktrees(repo, cfg)
-        limit = max_concurrent_worktrees(cfg)
-        if not args.ignore_limit and len(active) >= limit:
-            raise SystemExit(
-                f"Parallel worktree limit reached ({len(active)}/{limit} active: "
-                f"{', '.join(w['job_id'] for w in active)}). Finish or remove one first."
-            )
+        limit = worktree_limit(cfg)
+        if not args.ignore_limit:
+            require_capacity(repo, cfg, job_id, worktree_only=True, state=slots)
 
         wt_path.parent.mkdir(parents=True, exist_ok=True)
         if branch_exists(repo, branch):
@@ -149,16 +121,19 @@ def cmd_list(repo: Path, cfg: dict, _args: argparse.Namespace) -> None:
 
 
 def cmd_slots(repo: Path, cfg: dict, _args: argparse.Namespace) -> None:
-    active = list_factory_worktrees(repo, cfg)
-    limit = max_concurrent_worktrees(cfg)
+    with capacity_lock(repo):
+        state = capacity_snapshot(repo, cfg)
+        active = list_factory_worktrees(repo, cfg)
+    limit = state["worktree_limit"]
     print(
         json.dumps(
             {
                 "parallel_enabled": limit > 1,
                 "max_concurrent": limit,
                 "active_count": len(active),
-                "available_slots": max(0, limit - len(active)),
+                "available_slots": max(0, limit - len(state["occupied_worktrees"])),
                 "active_worktrees": active,
+                "reserved_worktrees": state["reserved_worktrees"],
             },
             indent=2,
         )
@@ -207,8 +182,15 @@ def cmd_remove(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
     wt_path = worktree_path_for(repo, cfg, job_id)
     branch = branch_for(cfg, job_id)
 
-    with worktree_lock(repo):
-        if wt_path.exists():
+    with capacity_lock(repo):
+        check_worktree_owner(capacity_snapshot(repo, cfg), repo, wt_path)
+        registered = next((w for w in list_factory_worktrees(repo, cfg)
+                           if Path(w["path"]) == wt_path), None)
+        if registered and registered["branch"] != branch:
+            raise SystemExit(f"Refusing to remove unexpected branch at {wt_path}")
+        if not registered and wt_path.exists():
+            raise SystemExit(f"Refusing to remove unregistered directory at {wt_path}")
+        if registered:
             cmd = ["worktree", "remove"]
             if args.force:
                 cmd.append("--force")
@@ -217,8 +199,6 @@ def cmd_remove(repo: Path, cfg: dict, args: argparse.Namespace) -> None:
             if res.returncode != 0:
                 sys.stderr.write(res.stderr or res.stdout)
                 raise SystemExit(res.returncode)
-
-        run_git(repo, "worktree", "prune", check=False)
 
         if args.delete_branch and branch_exists(repo, branch):
             flag = "-D" if args.force else "-d"

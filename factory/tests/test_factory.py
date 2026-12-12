@@ -6,7 +6,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -31,6 +33,10 @@ def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def run_script(name: str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    if env is None and "--repo" in args:
+        fixture = Path(args[args.index("--repo") + 1]).parent
+        if (fixture / "mock-gh" / "issue.json").is_file():
+            env = issue_service_env(fixture / "mock-gh", fixture / "origin.git")
     return subprocess.run(
         [sys.executable, str(BIN_DIR / name), *args],
         text=True,
@@ -53,6 +59,7 @@ def init_temp_repo(root: Path, *, with_platforms: bool = False) -> Path:
     shutil.copy2(REPO_ROOT / "factory" / "factory.yaml", repo / "factory" / "factory.yaml")
     for script_name in (
         "factory_lib.py",
+        "issue_claim.py",
         "worktree",
         "route",
         "job",
@@ -146,6 +153,202 @@ def create_mock_copilot_db(db_path: Path, cwd: str) -> None:
     )
     conn.commit()
     conn.close()
+
+
+def mock_issue_service(root: Path, origin: Path, issue: int) -> dict[str, str]:
+    # Redirect Git to the bare remote and serve the single REST response offline.
+    tools = root / "mock-gh"
+    tools.mkdir()
+    response = json.dumps({"number": issue, "state": "open", "labels": []})
+    (tools / "issue.json").write_text(response, encoding="utf-8")
+    gh = tools / ("gh.cmd" if os.name == "nt" else "gh")
+    gh.write_text('@type "%~dp0issue.json"\n' if os.name == "nt"
+                  else '#!/bin/sh\ncat "$(dirname "$0")/issue.json"\n', encoding="utf-8")
+    gh.chmod(0o755)
+    return issue_service_env(tools, origin)
+
+
+def issue_service_env(tools: Path, origin: Path) -> dict[str, str]:
+    return {
+        "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.{origin.as_uri()}.insteadOf",
+        "GIT_CONFIG_VALUE_0": "https://github.com/K0V4C/Erwin.git",
+    }
+
+
+def init_fixture_issue(repo: Path, job: str, title: str, issue: int) -> subprocess.CompletedProcess[str]:
+    origin = repo.parent / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                    "https://github.com/K0V4C/Erwin.git"], check=True)
+    return run_script("job", "--repo", str(repo), "init", job, "--title", title, "--issue", str(issue),
+                      env=mock_issue_service(repo.parent, origin, issue))
+
+
+class IssueAdmissionTests(unittest.TestCase):
+    def test_metadata_claim_does_not_disable_code_push_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = init_temp_repo(root)
+            hook = repo / ".git" / "hooks" / "pre-push"
+            hook.write_bytes(b"#!/bin/sh\necho 'test code gate rejected push' >&2\nexit 1\n")
+            hook.chmod(0o755)
+            admission = init_fixture_issue(repo, "guarded", "Guarded", 42)
+            self.assertEqual(admission.returncode, 0, admission.stderr)
+            origin = root / "origin.git"
+            publication = subprocess.run(
+                ["git", "-C", str(repo), "push", str(origin), "HEAD:refs/heads/feature"],
+                capture_output=True, text=True, timeout=30, env=clean_git_env({"GIT_ALLOW_PROTOCOL": "file"}),
+            )
+            self.assertNotEqual(publication.returncode, 0)
+            self.assertIn("test code gate rejected push", publication.stderr)
+            refs = subprocess.check_output(
+                ["git", "--git-dir", str(origin), "for-each-ref", "--format=%(refname)", "refs/heads"],
+                text=True).splitlines()
+            self.assertEqual(refs, ["refs/heads/factory-claims/issue-42"])
+
+    def test_restart_after_remote_accepts_claim_before_worker_sees_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = init_temp_repo(root)
+            origin = root / "origin.git"
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                            "https://github.com/K0V4C/Erwin.git"], check=True)
+            env = mock_issue_service(root, origin, 42)
+            args = ["init", "shared", "--title", "Shared", "--issue", "42"]
+            # Exit the worker after a real push, before its caller can inspect the result.
+            crash_worker = """
+import os, runpy, sys
+from pathlib import Path
+sys.path.insert(0, str(Path('factory/bin').resolve()))
+import issue_claim
+git = issue_claim.git
+def interrupt(repo, *args, **kwargs):
+    result = git(repo, *args, **kwargs)
+    if args[0] == 'push' and result.returncode == 0:
+        os._exit(73)
+    return result
+issue_claim.git = interrupt
+runpy.run_path('factory/bin/job', run_name='__main__')
+"""
+            crashed = subprocess.run([sys.executable, "-c", crash_worker, *args], cwd=repo,
+                                     env=clean_git_env(env), capture_output=True, text=True, timeout=30)
+            self.assertEqual(crashed.returncode, 73, crashed.stderr)
+            record = repo / "factory" / "jobs" / "shared" / "job.json"
+            self.assertFalse(record.exists())
+            claimed_sha = subprocess.check_output(
+                ["git", "--git-dir", str(origin), "rev-parse", "--verify",
+                 "refs/heads/factory-claims/issue-42"], text=True).strip()
+            recovered = run_script("job", "--repo", str(repo), *args, env=env)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            job = json.loads(record.read_text(encoding="utf-8"))
+            self.assertEqual((job["stage"], job["claim"]["sha"]), ("intake", claimed_sha))
+            retry = run_script("job", "--repo", str(repo), *args, env=env)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(json.loads(record.read_text(encoding="utf-8")), job)
+            authorized = run_script("job", "--repo", str(repo), "resume", "shared", env=env)
+            self.assertEqual(authorized.returncode, 0, authorized.stderr)
+            replay = run_script("job", "--repo", str(repo), "resume", "shared", env=env)
+            self.assertNotEqual(replay.returncode, 0)
+
+    def test_linked_worktree_cannot_resume_another_checkouts_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = init_temp_repo(root)
+            linked = root / "linked"
+            subprocess.run(["git", "-C", str(owner), "worktree", "add", "--detach", str(linked)],
+                           check=True, capture_output=True)
+            first = init_fixture_issue(owner, "shared", "Shared", 42)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            env = mock_issue_service(linked, root / "origin.git", 42)
+            (linked / "factory" / "config.local.json").write_text(
+                json.dumps({"worktree_root": str(root / "linked-tasks")}), encoding="utf-8")
+            second = run_script("job", "--repo", str(linked), "init", "shared",
+                                "--title", "Shared", "--issue", "42", env=env)
+            self.assertNotEqual(second.returncode, 0, "linked checkout admitted a second intake")
+            self.assertIn("busy", second.stderr)
+            self.assertFalse((linked / "factory" / "jobs" / "shared" / "job.json").exists())
+
+    def test_unknown_eligibility_retains_claim_and_closed_issue_releases_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = init_temp_repo(root)
+            origin = root / "origin.git"
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                            "https://github.com/K0V4C/Erwin.git"], check=True)
+            env = mock_issue_service(root, origin, 42)
+            response = root / "mock-gh" / "issue.json"
+            response.write_text("invalid response", encoding="utf-8")
+            args = ("job", "--repo", str(repo), "init", "shared", "--title", "Shared", "--issue", "42")
+            failed = run_script(*args, env=env)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("Eligibility unknown", failed.stderr)
+            record = repo / "factory" / "jobs" / "shared" / "job.json"
+            self.assertFalse(record.exists())
+            ref = "refs/heads/factory-claims/issue-42"
+            probe = ["git", "--git-dir", str(origin), "show-ref", "--verify", "--quiet", ref]
+            self.assertEqual(subprocess.run(probe).returncode, 0)
+
+            response.write_text(json.dumps({"number": 42, "state": "closed", "labels": []}), encoding="utf-8")
+            stale = run_script(*args, env=env)
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn("no longer eligible", stale.stderr)
+            self.assertFalse(record.exists())
+            self.assertEqual(subprocess.run(probe).returncode, 1)
+
+    def test_only_one_clone_enters_intake_for_a_shared_issue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = init_temp_repo(root)
+            origin = root / "origin.git"
+            env = clean_git_env({"GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0"})
+
+            def clone(source: Path, target: Path, *options: str) -> None:
+                subprocess.run(
+                    ["git", "clone", "--no-local", *options, str(source), str(target)],
+                    check=True, capture_output=True, env=env, timeout=30,
+                )
+
+            clone(seed, origin, "--bare")
+            workers = [root / name / "checkout" for name in ("alice", "bob")]
+            for worker in workers:
+                worker.parent.mkdir()
+                clone(origin, worker)
+                subprocess.run(["git", "-C", str(worker), "remote", "set-url", "origin",
+                                "https://github.com/K0V4C/Erwin.git"], check=True)
+            env.update(mock_issue_service(root, origin, 42))
+
+            # Both workers have selected the same eligible issue before either starts.
+            issue = {"number": 42, "title": "Shared request"}
+            ready = threading.Barrier(len(workers), timeout=10)
+
+            def start(worker: Path) -> subprocess.CompletedProcess[str]:
+                ready.wait()
+                return subprocess.run(
+                    [sys.executable, str(worker / "factory" / "bin" / "job"),
+                     "init", "shared-request", "--title", issue["title"],
+                     "--issue", str(issue["number"])],
+                    cwd=worker, env=env, capture_output=True, text=True, timeout=30,
+                )
+
+            with ThreadPoolExecutor(max_workers=len(workers)) as pool:
+                results = list(pool.map(start, workers))
+
+            admitted = []
+            for worker, result in zip(workers, results):
+                record = worker / "factory" / "jobs" / "shared-request" / "job.json"
+                if record.exists():
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    job = json.loads(record.read_text(encoding="utf-8"))
+                    self.assertEqual((job["stage"], job["issue"]), ("intake", 42))
+                    admitted.append(worker.parent.name)
+                else:
+                    self.assertIn("busy", (result.stdout + result.stderr).lower())
+            self.assertEqual(len(admitted), 1, f"Workers admitted to intake for #42: {admitted}")
 
 
 class FactoryRouteTests(unittest.TestCase):
@@ -296,7 +499,7 @@ class FactoryLifecycleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(Path(td))
 
-            res = run_script("job", "--repo", str(repo), "init", "001-hello", "--title", "Hello", "--issue", "42")
+            res = init_fixture_issue(repo, "001-hello", "Hello", 42)
             self.assertEqual(res.returncode, 0, res.stderr)
 
             bad = run_script("job", "--repo", str(repo), "transition", "001-hello", "merged")
@@ -441,7 +644,8 @@ class FactoryBuildsGithubUsageDashboardTests(unittest.TestCase):
     def test_github_dry_run_close_and_escalate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(Path(td))
-            run_script("job", "--repo", str(repo), "init", "005-esc", "--title", "Escalate test", "--issue", "12")
+            initialized = init_fixture_issue(repo, "005-esc", "Escalate test", 12)
+            self.assertEqual(initialized.returncode, 0, initialized.stderr)
 
             closed = run_script(
                 "github", "--repo", str(repo), "close", "12", "--comment", "Not a valid issue.", "--dry-run"
@@ -533,7 +737,8 @@ class FactoryUpgradesTests(unittest.TestCase):
     def test_spec_approval_and_critic_stage_transitions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(Path(td))
-            run_script("job", "--repo", str(repo), "init", "010-critic", "--title", "Critic loop", "--issue", "7")
+            initialized = init_fixture_issue(repo, "010-critic", "Critic loop", 7)
+            self.assertEqual(initialized.returncode, 0, initialized.stderr)
 
             for stage in ("route", "spec", "spec-approval", "build", "validate", "critic"):
                 step = run_script("job", "--repo", str(repo), "transition", "010-critic", stage)
@@ -569,7 +774,8 @@ class FactoryUpgradesTests(unittest.TestCase):
             self.assertEqual(ci_data["labels"], ["factory", "ui"])
             self.assertTrue(ci_data["dry_run"])
 
-            run_script("job", "--repo", str(repo), "init", "011-specgate", "--title", "Spec Gate", "--issue", "15")
+            initialized = init_fixture_issue(repo, "011-specgate", "Spec Gate", 15)
+            self.assertEqual(initialized.returncode, 0, initialized.stderr)
             spec_path = repo / "factory" / "jobs" / "011-specgate" / "spec.md"
             spec_path.write_text("## Summary\n- Build feature X\n", encoding="utf-8")
 
