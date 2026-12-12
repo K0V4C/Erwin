@@ -572,7 +572,7 @@ class FactoryLifecycleTests(unittest.TestCase):
             self.assertIn("Run approver", restored["checkpoint"])
 
     def test_worktree_and_gate_pass_and_protected_path_fail(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix="gate with spaces ") as td:
             repo = init_temp_repo(Path(td), with_platforms=True)
             run_script("job", "--repo", str(repo), "init", "002-wt", "--title", "Worktree test")
 
@@ -595,6 +595,15 @@ class FactoryLifecycleTests(unittest.TestCase):
             self.assertTrue(checks_md.startswith("VERDICT: PASS"))
             self.assertTrue((repo / "factory" / "jobs" / "002-wt" / "round-1" / "diff.patch").is_file())
             self.assertTrue((repo / "factory" / "jobs" / "002-wt" / "round-1" / "builds.json").is_file())
+
+            # Use main's script, pass exactly one path, and retain its failure in the report.
+            (repo / "factory" / "checks.sh").write_bytes(
+                b'#!/usr/bin/env bash\n[[ $# == 1 && -d "$1/app" ]] || exit 99\nexit 37\n'
+            )
+            failed_checks = run_script("gate", "--repo", str(repo), "002-wt", "--skip-builds")
+            self.assertNotEqual(failed_checks.returncode, 0)
+            self.assertFalse(json.loads(failed_checks.stdout)["checks_ok"])
+            self.assertIn("exit code `37`", (repo / "factory/jobs/002-wt/round-1/checks.md").read_text())
 
             # Modifying a protected path must fail the gate
             (wt_path / "factory" / "checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n# tampered\n", encoding="utf-8")

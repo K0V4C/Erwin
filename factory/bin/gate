@@ -70,6 +70,18 @@ def format_platform_table(builds_report: dict[str, Any] | None) -> list[str]:
     return lines
 
 
+def checks_command(script: Path, worktree: Path) -> list[str]:
+    if sys.platform != "win32":
+        return [str(script), str(worktree)]
+    # PATH may resolve bash.exe to the WSL launcher. Use the Bash shipped
+    # with the Git for Windows installation that is running this gate.
+    exec_path = subprocess.check_output(["git", "--exec-path"], text=True).strip()
+    bash = (Path(exec_path) / "../../.." / "bin" / "bash.exe").resolve()
+    if not bash.is_file():
+        raise SystemExit(f"Cannot run factory/checks.sh: Git for Windows Bash not found at {bash}")
+    return [str(bash), "--", script.as_posix(), worktree.as_posix()]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run deterministic validation gate for a job.")
     parser.add_argument("--repo", help="Path to main git repository root")
@@ -124,7 +136,7 @@ def main() -> None:
 
     checks_script = repo / "factory" / "checks.sh"
     res = subprocess.run(
-        [str(checks_script), str(worktree)],
+        checks_command(checks_script, worktree),
         text=True,
         capture_output=True,
         check=False,
