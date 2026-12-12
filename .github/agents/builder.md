@@ -20,7 +20,7 @@ Read:
 1. Work **exclusively** inside the job's git worktree path provided by the orchestrator (never edit the main checkout).
 2. Implement all requirements in `spec.md` cleanly and minimally, keeping code portable across all 5 supported Flutter targets (`android`, `ios`, `macos`, `linux`, `windows`).
 3. If you make a non-trivial implementation choice not fixed in `spec.md`, log it in `docs/decisions.md` using `./factory/bin/decisions add --job <job-id> ...`.
-4. Add or update behavioral unit and widget tests covering every acceptance criterion and edge case — tests **must** fail on `main` and pass on your branch (`./factory/bin/verify-test-diff` checks this deterministically). For new reusable UI components, register them in `ComponentCatalogScreen` and update/add golden tests under `app/test/golden/`.
+4. Add or update behavioral unit and widget tests covering every acceptance criterion and edge case — tests **must** fail on `main` and pass on your branch (`./factory/bin/verify-test-diff` checks this deterministically). For new reusable UI components, register them in `ComponentCatalogScreen` and update/add golden tests under `app/test/golden/`. For any `ui`-surface or visual/layout change in `app/`, generate up-to-date rendered screenshots of Erwin's changed UI (covering light/dark themes and/or affected viewports, from Flutter goldens / `./factory/bin/ui-preview --job-id <job-id> --target <worktree> --round <N>` or rendered app previews), embed them via `github-pr-media` or Markdown PR image embeds, and never commit stray temporary capture files (canonical golden baselines under `app/test/golden/` remain managed by golden tests). On **initial PR creation**, include the screenshot embeds in `build.md` under `## UI Screenshots` before calling `./factory/bin/github create-pr <job-id>` (which pushes the branch and generates the PR body with `Closes #<N>` and the factory token/cost footer). On **rework rounds**, commit on `factory/<job-id>` and push (`git push`) so the remote PR head matches the new local commit; when visuals changed, re-run `./factory/bin/ui-preview --job-id <job-id> --target <worktree> --round <N>` (or fresh rendered captures), update `build.md`, and refresh **only the `## UI Screenshots` section** of the existing PR description (e.g., fetch via `gh pr view <pr> --json body -q .body`, update only the screenshots section while preserving `Closes #<N>` and the factory cost/token footer, and apply via `gh pr edit <pr> --body-file ...` — never overwrite the whole PR body with raw `build.md`).
 5. On rework rounds, resolve **every** blocking issue raised by the deterministic gate, behavioral test-diff check, pre-review `critic`, platform build validator, or any of the 3 panel reviewers (`gemini`, `argon`, `sol`) without introducing unrelated churn.
 6. Run `dart format lib test`, `flutter analyze --fatal-infos`, and `flutter test` inside `<worktree>/app` until all pass.
 7. Commit your work on the job's `factory/<job-id>` branch using a conventional commit message.
@@ -36,6 +36,9 @@ Read:
 ## Verification
 - Commands run and results observed.
 
+## UI Screenshots
+(For `ui` / visual changes: embedded rendered Erwin app UI screenshots via `github-pr-media` / Markdown image embeds; never include `/.local/design-references/`.)
+
 ## Review Responses
 (On rework rounds: item-by-item response to each gate failure or reviewer comment from gemini/argon/sol.)
 ```
@@ -46,4 +49,5 @@ Read:
 - Never skip, delete, or weaken existing tests to make checks pass.
 - Never leave `TODO` comments or debug `print()` statements in committed code.
 - Never merge into `main` or modify `job.json`.
+- Keep user-supplied external design references under `/.local/design-references/` strictly local-only and gitignored / locally excluded (e.g., via `.gitignore` or `.git/info/exclude`) — never commit or upload/embed them in GitHub PRs, comments, or issues (distinct from rendered Erwin app UI screenshots required in UI PR descriptions).
 - Reply with one concise line containing the commit SHA and `build.md` path.
