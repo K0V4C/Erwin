@@ -204,8 +204,18 @@ call_log = Path(os.environ["PR_MONITOR_CALL_LOG"])
 with call_log.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({"tool": "git", "args": sys.argv[1:]}, ensure_ascii=False) + "\\n")
 
+fixture = {}
+fixture_env = os.environ.get("PR_MONITOR_FIXTURE")
+if fixture_env:
+    fixture = json.loads(Path(fixture_env).read_text(encoding="utf-8"))
+
 if "ls-remote" in sys.argv:
-    print("deadbeef\\trefs/heads/factory-claims/issue-1-café")
+    if fixture.get("fail_remote_claims"):
+        sys.stderr.write("simulated git ls-remote failure\\n")
+        sys.exit(1)
+    claims = fixture.get("remote_claims", ["deadbeef\\trefs/heads/factory-claims/issue-1-café"])
+    for line in claims:
+        print(line)
     sys.exit(0)
 sys.stderr.write(f"unexpected git args: {sys.argv}\\n")
 sys.exit(1)
@@ -620,6 +630,38 @@ class PrMonitorSkillTests(unittest.TestCase):
         calls_thread = assert_capture_fails_and_write_rejects(fixture_thread)
         self.assertTrue(any("tid=PRRT_1" in c["args"] and "c=100" in c["args"] for c in calls_thread))
 
+    def test_snapshot_surfaces_remote_only_claim_and_fails_closed_on_claim_lookup_error(self) -> None:
+        state_path = self.work_dir / "state-claims.json"
+        prior_hash = "1" * 64
+        state_path.write_text(json.dumps({"last_snapshot_hash": prior_hash}), encoding="utf-8")
+
+        fixture = build_base_fixture(num_issues=2, num_prs=1)
+        fixture["remote_claims"] = []
+        res_unclaimed, calls_unclaimed = self._run_snapshot(fixture)
+        self.assertEqual(res_unclaimed.returncode, 0, msg=res_unclaimed.stderr)
+        digest_unclaimed = res_unclaimed.stdout.strip()
+        self.assertEqual(len(digest_unclaimed), 64)
+        git_calls = [c["args"] for c in calls_unclaimed if c["tool"] == "git"]
+        self.assertEqual(len(git_calls), 1)
+        self.assertIn("refs/heads/factory-claims/issue-*", git_calls[0])
+
+        # A remote-only claim appears with zero PR/issue metadata changes -> snapshot digest MUST change.
+        fixture["remote_claims"] = ["cafebabe\trefs/heads/factory-claims/issue-92"]
+        res_claimed, _ = self._run_snapshot(fixture)
+        self.assertEqual(res_claimed.returncode, 0, msg=res_claimed.stderr)
+        digest_claimed = res_claimed.stdout.strip()
+        self.assertEqual(len(digest_claimed), 64)
+        self.assertNotEqual(digest_unclaimed, digest_claimed)
+
+        # Remote claim lookup failure MUST fail closed without persisting state.
+        fixture["fail_remote_claims"] = True
+        res_failed, _ = self._run_snapshot(fixture)
+        self.assertNotEqual(res_failed.returncode, 0)
+        self.assertEqual(res_failed.stdout.strip(), "")
+        res_write, _ = self._persist_digest(state_path, res_failed.stdout.strip())
+        self.assertNotEqual(res_write.returncode, 0)
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], prior_hash)
+
     def test_skill_documents_blocked_pr_unblock_and_human_handback_guardrails(self) -> None:
         required_sections_and_guardrails = [
             "### (E) Blocked Owner PRs (`UNBLOCK_MY_PR` & `NEEDS_HUMAN_DECISION`)",
@@ -628,12 +670,36 @@ class PrMonitorSkillTests(unittest.TestCase):
             "`unblock_pr`",
             "`human_decision`",
             "blocker_fingerprint",
-            "NO active factory worker",
+            "Single unconditional exclusion for ALL monitor mutations",
+            "zero monitor edits/pushes",
+            "non-factory, unclaimed, non-fork `ME`-authored PRs",
+            "refs/heads/factory-claims/issue-*",
             "forbids self-approval",
             "**Never** auto-approve or auto-merge any human-only gate",
         ]
         for marker in required_sections_and_guardrails:
             self.assertIn(marker, self.skill_text)
+
+        forbidden_loopholes = [
+            "NO active factory worker",
+            "owner-authorized targeted rework",
+            "Post-push fresh review council",
+        ]
+        for loophole in forbidden_loopholes:
+            self.assertNotIn(loophole, self.skill_text)
+
+        step_2_3_match = re.search(
+            r"### 3\. Address `PEER` Comments & Unblock `ME`'s PRs.*?(?=### 4\. Review `PEER`'s Open Non-Draft PRs)",
+            self.skill_text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(step_2_3_match, "Step 2.3 section not found in SKILL.md")
+        step_2_3 = step_2_3_match.group(0)
+        self.assertIn("unconditional canonical factory-ownership & claim exclusion", step_2_3)
+        self.assertIn("zero monitor edits/pushes", step_2_3)
+        self.assertIn("hand the newly pushed `headRefOid` to `PEER` after CI", step_2_3)
+        self.assertIn("at most one budgeted peer council", step_2_3)
+        self.assertIn("**Never** launch a review council from Step 2.3 on `ME`'s own PR", step_2_3)
 
 
 if __name__ == "__main__":
