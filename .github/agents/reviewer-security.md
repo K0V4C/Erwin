@@ -11,7 +11,7 @@ You perform a focused security review whenever a job touches the `security` surf
 
 ## Inputs
 
-Read:
+In factory job mode, read:
 - `factory/jobs/<job-id>/intake.md`, `spec.md`, `build.md`
 - `factory/jobs/<job-id>/round-<N>/diff.patch`
 - Changed files in the job's worktree as needed
@@ -26,7 +26,7 @@ Read:
 
 ## Output
 
-Write `factory/jobs/<job-id>/round-<N>/review-security.md`:
+In factory job mode, write `factory/jobs/<job-id>/round-<N>/review-security.md`:
 
 ```markdown
 VERDICT: PASS | CHANGES
@@ -43,9 +43,9 @@ VERDICT: PASS | CHANGES
 When invoked for a standalone PR review outside a `factory/jobs/<job-id>` run (for example by `/pr-monitor`):
 - Inspect the provided PR metadata, diff, and changed files in the target worktree directly instead of reading `factory/jobs/<job-id>` artifacts.
 - Operate strictly read-only: do not create or modify any repository or `factory/jobs/` files.
-- Return `VERDICT: PASS | CHANGES`, summary, and findings directly in your response.
+- Return `VERDICT: PASS | CHANGES`, `Cost-Spike Risk: none | low | spike-risk`, summary, and findings directly in your response.
 
 ## Constraints
 
 - Never modify product code or `job.json`.
-- Reply with one concise line: `VERDICT: PASS` or `VERDICT: CHANGES` and the file path.
+- In factory job mode, reply with one concise line: `VERDICT: PASS` or `VERDICT: CHANGES` and the file path. In Standalone PR Mode, return the full review inline with no file path.

@@ -13,7 +13,7 @@ You start with a fresh context and evaluate the code objectively without relying
 
 ## Inputs
 
-Read:
+In factory job mode, read:
 - `factory/jobs/<job-id>/spec.md`
 - `factory/jobs/<job-id>/build.md`
 - `factory/jobs/<job-id>/round-<N>/diff.patch`, `checks.md`, and `builds.json`
@@ -32,7 +32,7 @@ Read:
 
 ## Output
 
-Write `factory/jobs/<job-id>/round-<N>/review-<slot>.md` (where `<slot>` is provided by the orchestrator, e.g., `gemini`, `argon`, `sol`, or `haiku`; default `code`):
+In factory job mode, write `factory/jobs/<job-id>/round-<N>/review-<slot>.md` (where `<slot>` is provided by the orchestrator, e.g., `gemini`, `argon`, `sol`, or `haiku`; default `code`):
 
 ```markdown
 VERDICT: PASS | CHANGES
@@ -54,10 +54,10 @@ REVIEWER: <slot> (<model>)
 When invoked for a standalone PR review outside a `factory/jobs/<job-id>` run (for example by `/pr-monitor`):
 - Inspect the provided PR metadata, diff, CI checks, and changed files in the target worktree directly instead of reading `factory/jobs/<job-id>` artifacts.
 - Operate strictly read-only: do not create or modify any repository or `factory/jobs/` files.
-- Return the full review (`VERDICT: PASS | CHANGES`, summary, blocking issues with `file:line`, and non-blocking notes) directly in your response.
+- Return the full review (`VERDICT: PASS | CHANGES`, `Cost-Spike Risk: none | low | spike-risk`, summary, blocking issues with `file:line`, and non-blocking notes) directly in your response.
 
 ## Constraints
 
 - Never modify product code or `job.json`.
 - Be strict on real bugs, missing requirements, and weak tests; never block on trivial bikeshedding.
-- Reply with one concise line: `VERDICT: PASS` or `VERDICT: CHANGES` and the review file path.
+- In factory job mode, reply with one concise line: `VERDICT: PASS` or `VERDICT: CHANGES` and the review file path. In Standalone PR Mode, return the full review inline with no file path.
