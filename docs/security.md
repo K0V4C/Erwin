@@ -74,7 +74,7 @@ Cloud account and sync architectures (`#40`, `#41`, `#42`, `#72`) must ensure th
 
 ### 3.1 Secure Password Reset & Zero-Knowledge Key Recovery (`#40`, `#72`)
 - Issue high-entropy CSPRNG, single-use, short-lived reset tokens stored **only as cryptographic hashes** and verified in constant time.
-- Rate-limit requests with anti-enumeration responses; execute password reset in a single atomic transaction that verifies and consumes a still-current reset token, updates the credential, invalidates all remaining reset tokens, and **invalidates all pre-reset sessions**.
+- Rate-limit requests with anti-enumeration responses; execute password reset in a single atomic transaction that verifies and consumes a still-current reset token, updates the credential, invalidates **all outstanding password-reset tokens and pending email-change tokens** (or equivalently advances a shared account-security version checked by both confirmation paths), and **invalidates all pre-reset sessions**, so a pending email-change token cannot outlive password reset and session revocation.
 - Preserve auth-secret vs. vault-KEK separation (§2.1) during reset and **never** use operator-recoverable vault-key escrow (including wrapped escrow). Account password reset does **not** restore vault access without a user-held recovery key or another authorized device; pair reset with user-held recovery (e.g., a high-entropy **Recovery Key** that re-wraps the DEK client-side), display clear UX warnings if the recovery key is lost, and allow cloud-vault re-provisioning to start a new vault **only after explicit user confirmation without erasing local data**.
 
 ### 3.2 Secure Email Change (`#40`, `#72`)
@@ -82,7 +82,7 @@ Cloud account and sync architectures (`#40`, `#41`, `#42`, `#72`) must ensure th
 - Verify ownership of the **new** email via a CSPRNG, single-use, short-lived **hashed** token strictly bound to `(user_id, pending_new_email)` (rate-limited, constant-time verify, anti-enumeration responses).
 - Invalidate prior pending email-change tokens whenever a new change is requested or canceled via the old-email security alert.
 - Send an immediate security notification and revocation alert to the **old** email address.
-- Confirm and apply the email update in a single atomic transaction that verifies and consumes the still-current pending token alongside the address update (preventing races with replacement or cancellation), cleanly refresh/revoke active sessions without exposing plaintext financial data, and decouple KDF salts and `key_id` identifiers from mutable email addresses.
+- Confirm and apply the email update in a single atomic transaction that verifies and consumes the still-current pending token alongside the address update (preventing races with replacement or cancellation) and invalidates **all remaining pending email-change tokens and outstanding password-reset tokens** (or equivalently advances the shared account-security version checked by both confirmation paths) so a reset token issued to the old email cannot remain valid after the address is replaced; cleanly refresh/revoke active sessions without exposing plaintext financial data, and decouple KDF salts and `key_id` identifiers from mutable email addresses.
 
 ---
 
@@ -110,7 +110,7 @@ Cloud account and sync architectures (`#40`, `#41`, `#42`, `#72`) must ensure th
 
 ### 4.4 Separate-File Security Regression Tests (`app/test/`)
 - Every code PR touching SQL, file paths, CSV, QR, deep links, auth, cryptography, or network boundaries **MUST** add behavioral security regression tests in **separate test files** under `app/test/` (e.g., `app/test/security/<module>_security_test.dart` or `app/test/features/<feature>/<module>_security_test.dart`).
-- Tests must exercise real exploit payloads (SQLi, formula injection, path traversal, malformed QR/JSON, token reuse/expiry, IDOR) and pass `./factory/bin/verify-test-diff` (fail on `main`, pass on branch) — never source-grepping tests.
+- Tests must exercise real exploit payloads and security invariants (SQLi, formula injection, path traversal, malformed QR/JSON, token reuse/expiry, cross-flow token invalidation — rejecting a pending email-change token after password reset and rejecting an old-email password-reset token after email change — and IDOR) and pass `./factory/bin/verify-test-diff` (fail on `main`, pass on branch) — never source-grepping tests.
 
 ---
 
