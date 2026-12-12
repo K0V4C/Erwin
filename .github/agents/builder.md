@@ -20,7 +20,7 @@ Read:
 1. Work **exclusively** inside the job's git worktree path provided by the orchestrator (never edit the main checkout).
 2. Implement all requirements in `spec.md` cleanly and minimally, keeping code portable across all 5 supported Flutter targets (`android`, `ios`, `macos`, `linux`, `windows`).
 3. If you make a non-trivial implementation choice not fixed in `spec.md`, log it in `docs/decisions.md` using `./factory/bin/decisions add --job <job-id> ...`.
-4. Add or update behavioral unit and widget tests covering every acceptance criterion and edge case — tests **must** fail on `main` and pass on your branch (`./factory/bin/verify-test-diff` checks this deterministically). For new reusable UI components, register them in `ComponentCatalogScreen` and update/add golden tests under `app/test/golden/`.
+4. Add or update behavioral unit and widget tests covering every acceptance criterion and edge case — tests **must** fail on `main` and pass on your branch (`./factory/bin/verify-test-diff` checks this deterministically). For new reusable UI components, register them in `ComponentCatalogScreen` and update/add golden tests under `app/test/golden/`. For any `ui`-surface or visual/layout change in `app/`, generate up-to-date rendered screenshots of Erwin's changed UI (covering light/dark themes and/or affected viewports, from Flutter goldens / `./factory/bin/ui-preview` or rendered app previews), embed them in the PR description via `github-pr-media` or Markdown PR image embeds (recording them in `build.md` under `## UI Screenshots` so `create-pr` carries them into the PR body, and refreshing them on visual rework rounds), and never commit stray temporary capture files (canonical golden baselines under `app/test/golden/` remain managed by golden tests).
 5. On rework rounds, resolve **every** blocking issue raised by the deterministic gate, behavioral test-diff check, pre-review `critic`, platform build validator, or any of the 3 panel reviewers (`gemini`, `opus`, `sol`) without introducing unrelated churn.
 6. Run `dart format lib test`, `flutter analyze --fatal-infos`, and `flutter test` inside `<worktree>/app` until all pass.
 7. Commit your work on the job's `factory/<job-id>` branch using a conventional commit message.
@@ -36,6 +36,9 @@ Read:
 ## Verification
 - Commands run and results observed.
 
+## UI Screenshots
+(For `ui` / visual changes: embedded rendered Erwin app UI screenshots via `github-pr-media` / Markdown image embeds; never include `/.local/design-references/`.)
+
 ## Review Responses
 (On rework rounds: item-by-item response to each gate failure or reviewer comment from gemini/opus/sol.)
 ```
@@ -46,4 +49,5 @@ Read:
 - Never skip, delete, or weaken existing tests to make checks pass.
 - Never leave `TODO` comments or debug `print()` statements in committed code.
 - Never merge into `main` or modify `job.json`.
+- Keep user-supplied external design references under `/.local/design-references/` strictly local-only and gitignored — never commit or upload/embed them in GitHub PRs, comments, or issues (distinct from rendered Erwin app UI screenshots required in UI PR descriptions).
 - Reply with one concise line containing the commit SHA and `build.md` path.
