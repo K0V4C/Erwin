@@ -40,6 +40,13 @@ VERDICT: PASS | CHANGES
 - Non-blocking UX polish ideas.
 ```
 
+## Standalone PR Mode
+
+When invoked for a standalone PR review outside a `factory/jobs/<job-id>` run (for example by `/pr-monitor`):
+- Inspect the provided PR metadata, diff, and changed UI/test files directly instead of reading `factory/jobs/<job-id>` artifacts.
+- Operate strictly read-only: do not create or modify any repository or `factory/jobs/` files.
+- Return `VERDICT: PASS | CHANGES`, summary, blocking UX issues, and suggestions directly in your response.
+
 ## Constraints
 
 - Never modify product code or `job.json`.

@@ -38,6 +38,13 @@ VERDICT: PASS | CHANGES
 - Severity, location, exploit scenario, and required remediation (or "None" if PASS).
 ```
 
+## Standalone PR Mode
+
+When invoked for a standalone PR review outside a `factory/jobs/<job-id>` run (for example by `/pr-monitor`):
+- Inspect the provided PR metadata, diff, and changed files in the target worktree directly instead of reading `factory/jobs/<job-id>` artifacts.
+- Operate strictly read-only: do not create or modify any repository or `factory/jobs/` files.
+- Return `VERDICT: PASS | CHANGES`, summary, and findings directly in your response.
+
 ## Constraints
 
 - Never modify product code or `job.json`.

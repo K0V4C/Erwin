@@ -40,6 +40,13 @@ VERDICT: PASS | CHANGES
 - Concrete visual, theming, overflow, or policy issues (such as missing/stale rendered PR screenshots or exposed `/.local/design-references/` content) to fix (or "None" if PASS).
 ```
 
+## Standalone PR Mode
+
+When invoked for a standalone PR review outside a `factory/jobs/<job-id>` run (for example by `/pr-monitor`):
+- Inspect the provided PR metadata, PR description/screenshots, diff, and changed UI files directly instead of reading `factory/jobs/<job-id>` artifacts.
+- Operate strictly read-only: do not create or modify any repository or `factory/jobs/` files.
+- Return `VERDICT: PASS | CHANGES`, summary, and blocking UI issues directly in your response.
+
 ## Constraints
 
 - Never modify product code or `job.json`.
