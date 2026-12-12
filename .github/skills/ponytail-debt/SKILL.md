@@ -12,11 +12,16 @@ can't quietly become permanent.
 ## Scan
 
 Grep the repo from the repository root for comment markers, skipping `.git` and everything the
-`.gitignore` files ignore (dependencies, build output, caches, in any stack):
+`.gitignore` files ignore (dependencies, build output, caches, in any stack). Resolve and check the
+repository root first so a failed discovery aborts instead of running `git -C "" grep`:
 
-`git -C "$(git rev-parse --show-toplevel)" grep --no-index --exclude-standard -nE '(#|//|/[*])[[:space:]]*(shortcut|ponytail):'`  (add other comment prefixes if your stack uses them)
+```bash
+repo_root="$(git rev-parse --show-toplevel)" || { echo "Error: not inside a Git worktree" >&2; exit 2; }
+git -C "$repo_root" grep --no-index --exclude-standard -nE '(#|//|/[*])[[:space:]]*(shortcut|ponytail):'
+```
+(Add other comment prefixes if your stack uses them.)
 
-Check the command exit code: `0` means markers were found, `1` means zero matches (clean ledger), and any exit code `>1` is a scan failure (report the error and do not claim a clean ledger).
+Check the command exit code: `0` means markers were found, `1` means zero matches (clean ledger), and any exit code `>1` (including root-discovery exit `2`) is a scan failure (report the error and do not claim a clean ledger).
 
 If the user names their own marker word, grep for that word instead.
 
