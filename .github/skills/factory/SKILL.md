@@ -23,7 +23,7 @@ You are the **Foreman** orchestrator for Erwin's software factory (`factory/fact
 2. **Resolve every step's model/effort dynamically** via `./factory/bin/job step-config <step>` so shared `factory/config.json` and personal `factory/config.local.json` overrides always take effect.
 3. **Record stage spans** via `./factory/bin/job record-span <job-id> <stage> start|end` around every stage so token and USD spend are accurately attributed in the dashboard.
 4. **Never run reviewers on a failing build or failing checks.** Always run `./factory/bin/gate <job-id>` first.
-5. **Always run all 3 fresh parallel review panel agents** (`gemini`, `opus`, `sol`) from `factory/config.json -> review_panel`. All 3 must agree (`PASS`) to advance.
+5. **Always run all 3 fresh parallel review panel agents** (`gemini`, `argon`, `sol`) from `factory/config.json -> review_panel`. All 3 must agree (`PASS`) to advance.
 6. **Never write product code yourself.** Delegate implementation to `builder` inside the job's isolated git worktree.
 7. **Parallel Worktrees & Serialized Merges:** Up to `concurrency` (default `6`, overridable in `factory/config.local.json`) independent tasks may run **in parallel**, each strictly inside its **own isolated git worktree** (`../Erwin-worktrees/<job-id>` on branch `factory/<job-id>`). Check `./factory/bin/worktree slots` and `./factory/bin/worktree conflicts` before dispatching overlapping work, **serialize merges to `main` one at a time** (`sync` -> re-`gate` -> `merge-pr` -> `worktree remove <job-id> --delete-branch`), and always enforce `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`).
 
@@ -78,7 +78,7 @@ git pull / open GitHub issues (K0V4C/Erwin)
         └─ PASS   -> ./factory/bin/job transition <job-id> review
   └─> 3 FRESH PARALLEL REVIEWERS (WAIT FOR ALL) from review_panel (+ optional ux/ui/security):
         - gemini  (reviewer-code, gemini-4-neon, high)   ──> round-N/review-gemini.md
-        - opus    (reviewer-code, claude-opus-5.5, high) ──> round-N/review-opus.md
+        - argon   (reviewer-code, gemini-4-argon, high)  ──> round-N/review-argon.md
         - sol     (reviewer-code, gpt-6.2-sol, high)     ──> round-N/review-sol.md
         Record each verdict: ./factory/bin/job record-review <job-id> <slot> <PASS|CHANGES>
         ├─ any CHANGES -> post consolidated missing items via ./factory/bin/github comment --job <job-id>
@@ -139,7 +139,7 @@ before enabling the shared queue. Never run a race test against a production iss
 ## Reviewer Dispatch Mapping
 
 Read `job.json["reviewers"]` (populated by `./factory/bin/job set-routing`) and spawn **every** listed reviewer as a **fresh** parallel `task` call using its exact `model` and `reasoning_effort` from `factory/config.json` (never reuse an existing reviewer or builder agent):
-- `gemini`, `opus`, `sol` → `reviewer-code` (passing slot name + slot `focus` + output file `round-N/review-<slot>.md`)
+- `gemini`, `argon`, `sol` → `reviewer-code` (passing slot name + slot `focus` + output file `round-N/review-<slot>.md`)
 - `security` → `reviewer-security`
 - `ux` → `reviewer-ux`
 - `ui` → `reviewer-ui`

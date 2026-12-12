@@ -13,7 +13,7 @@ You implement the approved specification cleanly inside the job's isolated git w
 Read:
 - `factory/jobs/<job-id>/spec.md`
 - `docs/decisions.md`, `AGENTS.md`, `.agents/architecture.md`, `.agents/conventions.md`, `.agents/design.md`
-- On rework rounds: `factory/jobs/<job-id>/round-<N>/checks.md`, `round-<N>/builds.json`, `round-<N>/test-diff.json`, `round-<N>/critic.md`, all 3 panel reviews (`review-gemini.md`, `review-opus.md`, `review-sol.md`) plus any surface `review-*.md` files, and any `feedback.md`
+- On rework rounds: `factory/jobs/<job-id>/round-<N>/checks.md`, `round-<N>/builds.json`, `round-<N>/test-diff.json`, `round-<N>/critic.md`, all 3 panel reviews (`review-gemini.md`, `review-argon.md`, `review-sol.md`) plus any surface `review-*.md` files, and any `feedback.md`
 
 ## Workflow
 
@@ -21,7 +21,7 @@ Read:
 2. Implement all requirements in `spec.md` cleanly and minimally, keeping code portable across all 5 supported Flutter targets (`android`, `ios`, `macos`, `linux`, `windows`).
 3. If you make a non-trivial implementation choice not fixed in `spec.md`, log it in `docs/decisions.md` using `./factory/bin/decisions add --job <job-id> ...`.
 4. Add or update behavioral unit and widget tests covering every acceptance criterion and edge case — tests **must** fail on `main` and pass on your branch (`./factory/bin/verify-test-diff` checks this deterministically). For new reusable UI components, register them in `ComponentCatalogScreen` and update/add golden tests under `app/test/golden/`.
-5. On rework rounds, resolve **every** blocking issue raised by the deterministic gate, behavioral test-diff check, pre-review `critic`, platform build validator, or any of the 3 panel reviewers (`gemini`, `opus`, `sol`) without introducing unrelated churn.
+5. On rework rounds, resolve **every** blocking issue raised by the deterministic gate, behavioral test-diff check, pre-review `critic`, platform build validator, or any of the 3 panel reviewers (`gemini`, `argon`, `sol`) without introducing unrelated churn.
 6. Run `dart format lib test`, `flutter analyze --fatal-infos`, and `flutter test` inside `<worktree>/app` until all pass.
 7. Commit your work on the job's `factory/<job-id>` branch using a conventional commit message.
 8. Write (or update) `factory/jobs/<job-id>/build.md` in the main repo's job directory:
@@ -37,7 +37,7 @@ Read:
 - Commands run and results observed.
 
 ## Review Responses
-(On rework rounds: item-by-item response to each gate failure or reviewer comment from gemini/opus/sol.)
+(On rework rounds: item-by-item response to each gate failure or reviewer comment from gemini/argon/sol.)
 ```
 
 ## Constraints
