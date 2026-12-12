@@ -23,8 +23,14 @@ final class PeriodRange {
   /// Returns `true` if [date] falls within `[start, end]` inclusively.
   bool contains(LocalDate date) => date.isInInclusiveRange(start, end);
 
-  /// Returns `true` if [dateTime]'s local calendar date component falls within
-  /// `[start, end]` inclusively, without applying any timezone shift.
+  /// Returns `true` if [dateTime]'s supplied wall-clock calendar date fields
+  /// (`year`, `month`, `day`) fall within `[start, end]` inclusively.
+  ///
+  /// Note: This reads the supplied [DateTime]'s wall-clock fields directly and
+  /// does not inspect or recover an original UTC offset. Because Dart's
+  /// `DateTime.parse` normalizes offset-bearing ISO strings to UTC, callers
+  /// should resolve the intended attribution date and call [contains] with a
+  /// [LocalDate] when the original local calendar day matters.
   bool containsDateTime(DateTime dateTime) {
     return contains(LocalDate.fromDateTime(dateTime));
   }
@@ -45,13 +51,20 @@ final class PeriodRange {
 sealed class PeriodInterval {
   const PeriodInterval();
 
-  /// Returns the [PeriodRange] containing [date].
+  /// Returns the [PeriodRange] containing [date], intersected with
+  /// `[LocalDate.min, LocalDate.max]` for recurring intervals.
   PeriodRange periodContaining(LocalDate date);
 
   /// Returns the period immediately following [current].
+  ///
+  /// Throws a [RangeError] if stepping forward would exceed [LocalDate.max],
+  /// or an [UnsupportedError] for non-recurring intervals.
   PeriodRange nextPeriod(PeriodRange current);
 
   /// Returns the period immediately preceding [current].
+  ///
+  /// Throws a [RangeError] if stepping backward would precede [LocalDate.min],
+  /// or an [UnsupportedError] for non-recurring intervals.
   PeriodRange previousPeriod(PeriodRange current);
 }
 
@@ -72,16 +85,24 @@ final class MonthlyInterval extends PeriodInterval {
     return LocalDate(year, month, day);
   }
 
-  LocalDate _nextMonthStart(int year, int month) {
-    return month == 12
-        ? _startForMonth(year + 1, 1)
-        : _startForMonth(year, month + 1);
+  LocalDate? _nextMonthStart(int year, int month) {
+    if (month == 12) {
+      if (year >= LocalDate.maxYear) {
+        return null;
+      }
+      return _startForMonth(year + 1, 1);
+    }
+    return _startForMonth(year, month + 1);
   }
 
-  LocalDate _previousMonthStart(int year, int month) {
-    return month == 1
-        ? _startForMonth(year - 1, 12)
-        : _startForMonth(year, month - 1);
+  LocalDate? _previousMonthStart(int year, int month) {
+    if (month == 1) {
+      if (year <= LocalDate.minYear) {
+        return null;
+      }
+      return _startForMonth(year - 1, 12);
+    }
+    return _startForMonth(year, month - 1);
   }
 
   @override
@@ -89,10 +110,16 @@ final class MonthlyInterval extends PeriodInterval {
     final currentMonthStart = _startForMonth(date.year, date.month);
     if (date >= currentMonthStart) {
       final nextStart = _nextMonthStart(date.year, date.month);
-      return PeriodRange(start: currentMonthStart, end: nextStart.addDays(-1));
+      return PeriodRange(
+        start: currentMonthStart,
+        end: nextStart == null ? LocalDate.max : nextStart.addDays(-1),
+      );
     }
     final prevStart = _previousMonthStart(date.year, date.month);
-    return PeriodRange(start: prevStart, end: currentMonthStart.addDays(-1));
+    return PeriodRange(
+      start: prevStart ?? LocalDate.min,
+      end: currentMonthStart.addDays(-1),
+    );
   }
 
   @override
@@ -145,11 +172,15 @@ final class YearlyInterval extends PeriodInterval {
   PeriodRange periodContaining(LocalDate date) {
     final thisYearStart = _startForYear(date.year);
     if (date >= thisYearStart) {
-      final nextYearStart = _startForYear(date.year + 1);
-      return PeriodRange(start: thisYearStart, end: nextYearStart.addDays(-1));
+      final end = date.year >= LocalDate.maxYear
+          ? LocalDate.max
+          : _startForYear(date.year + 1).addDays(-1);
+      return PeriodRange(start: thisYearStart, end: end);
     }
-    final prevYearStart = _startForYear(date.year - 1);
-    return PeriodRange(start: prevYearStart, end: thisYearStart.addDays(-1));
+    final start = date.year <= LocalDate.minYear
+        ? LocalDate.min
+        : _startForYear(date.year - 1);
+    return PeriodRange(start: start, end: thisYearStart.addDays(-1));
   }
 
   @override
@@ -243,13 +274,24 @@ final class CustomRecurringDaysInterval extends PeriodInterval {
 
   @override
   PeriodRange periodContaining(LocalDate date) {
+    final minOffset = anchorStart.daysUntil(LocalDate.min);
+    final maxOffset = anchorStart.daysUntil(LocalDate.max);
     final offsetDays = anchorStart.daysUntil(date);
     final periodIndex = offsetDays >= 0
         ? offsetDays ~/ lengthDays
         : -((-offsetDays + lengthDays - 1) ~/ lengthDays);
-    final periodStart = anchorStart.addDays(periodIndex * lengthDays);
-    final periodEnd = periodStart.addDays(lengthDays - 1);
-    return PeriodRange(start: periodStart, end: periodEnd);
+    final rawStartOffset = periodIndex * lengthDays;
+    final rawEndOffset = rawStartOffset + lengthDays - 1;
+    final clampedStartOffset = rawStartOffset < minOffset
+        ? minOffset
+        : rawStartOffset;
+    final clampedEndOffset = rawEndOffset > maxOffset
+        ? maxOffset
+        : rawEndOffset;
+    return PeriodRange(
+      start: anchorStart.addDays(clampedStartOffset),
+      end: anchorStart.addDays(clampedEndOffset),
+    );
   }
 
   @override
@@ -294,11 +336,33 @@ final class CustomRecurringMonthsInterval extends PeriodInterval {
   final LocalDate anchorStart;
   final int lengthMonths;
 
-  LocalDate _startForIndex(int periodIndex) {
-    return anchorStart.addMonthsClamped(
-      periodIndex * lengthMonths,
-      anchorDay: anchorStart.day,
-    );
+  ({int year, int month, int day}) _rawStartForIndex(int periodIndex) {
+    final totalMonths =
+        anchorStart.year * 12 +
+        (anchorStart.month - 1) +
+        periodIndex * lengthMonths;
+    final targetYear = totalMonths >= 0
+        ? totalMonths ~/ 12
+        : -((-totalMonths + 11) ~/ 12);
+    final targetMonth = totalMonths - targetYear * 12 + 1;
+    final maxDay = LocalDate.daysInMonth(targetYear, targetMonth);
+    final clampedDay = anchorStart.day > maxDay ? maxDay : anchorStart.day;
+    return (year: targetYear, month: targetMonth, day: clampedDay);
+  }
+
+  static int _compareDateToRaw(
+    LocalDate date,
+    ({int year, int month, int day}) raw,
+  ) {
+    final yearCmp = date.year.compareTo(raw.year);
+    if (yearCmp != 0) {
+      return yearCmp;
+    }
+    final monthCmp = date.month.compareTo(raw.month);
+    if (monthCmp != 0) {
+      return monthCmp;
+    }
+    return date.day.compareTo(raw.day);
   }
 
   @override
@@ -309,15 +373,21 @@ final class CustomRecurringMonthsInterval extends PeriodInterval {
         ? monthDiff ~/ lengthMonths
         : -((-monthDiff + lengthMonths - 1) ~/ lengthMonths);
 
-    while (date < _startForIndex(index)) {
+    while (_compareDateToRaw(date, _rawStartForIndex(index)) < 0) {
       index -= 1;
     }
-    while (date >= _startForIndex(index + 1)) {
+    while (_compareDateToRaw(date, _rawStartForIndex(index + 1)) >= 0) {
       index += 1;
     }
 
-    final start = _startForIndex(index);
-    final end = _startForIndex(index + 1).addDays(-1);
+    final rawStart = _rawStartForIndex(index);
+    final rawNext = _rawStartForIndex(index + 1);
+    final start = rawStart.year < LocalDate.minYear
+        ? LocalDate.min
+        : LocalDate(rawStart.year, rawStart.month, rawStart.day);
+    final end = rawNext.year > LocalDate.maxYear
+        ? LocalDate.max
+        : LocalDate(rawNext.year, rawNext.month, rawNext.day).addDays(-1);
     return PeriodRange(start: start, end: end);
   }
 

@@ -252,6 +252,51 @@ void main() {
       expect(() => m.allocateByWeights([0, 0]), throwsArgumentError);
       expect(() => m.allocateByWeights([1, -1, 2]), throwsArgumentError);
     });
+
+    test('allocates minimum signed 64-bit int without losing a minor unit', () {
+      const minInt64 = -9223372036854775808;
+      const minMoney = Money(minorUnits: minInt64, currency: CurrencyCode.eur);
+
+      final single = minMoney.allocateByWeights([1]);
+      expect(single.map((m) => m.minorUnits).toList(), [minInt64]);
+      expect(single.reduce((a, b) => a + b), minMoney);
+
+      final withLeadingZero = minMoney.allocateByWeights([0, 1]);
+      expect(withLeadingZero.map((m) => m.minorUnits).toList(), [0, minInt64]);
+      expect(withLeadingZero.reduce((a, b) => a + b), minMoney);
+
+      final thirds = minMoney.allocateEqual(3);
+      expect(thirds.map((m) => m.minorUnits).toList(), [
+        -3074457345618258603,
+        -3074457345618258603,
+        -3074457345618258602,
+      ]);
+      expect(thirds.reduce((a, b) => a + b), minMoney);
+    });
+
+    test('checked arithmetic throws RangeError on overflow and preserves currency check first', () {
+      const minInt64 = -9223372036854775808;
+      const maxInt64 = 9223372036854775807;
+      const minEur = Money(minorUnits: minInt64, currency: CurrencyCode.eur);
+      const maxEur = Money(minorUnits: maxInt64, currency: CurrencyCode.eur);
+      const oneEur = Money(minorUnits: 1, currency: CurrencyCode.eur);
+      const oneUsd = Money(minorUnits: 1, currency: CurrencyCode.usd);
+
+      expect(
+        () => Money.fromMajorUnits(maxInt64, CurrencyCode.eur),
+        throwsRangeError,
+      );
+      expect(() => minEur.abs(), throwsRangeError);
+      expect(() => -minEur, throwsRangeError);
+      expect(() => maxEur + oneEur, throwsRangeError);
+      expect(() => minEur - oneEur, throwsRangeError);
+      expect(() => maxEur * 2, throwsRangeError);
+      expect(() => minEur * -1, throwsRangeError);
+
+      // CurrencyMismatchException must be thrown before overflow checks.
+      expect(() => maxEur + oneUsd, throwsA(isA<CurrencyMismatchException>()));
+      expect(() => minEur - oneUsd, throwsA(isA<CurrencyMismatchException>()));
+    });
   });
 
   group('AssetQuantity', () {

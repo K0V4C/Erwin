@@ -1,7 +1,9 @@
 /// Timezone-free calendar date (`year`, `month`, `day`) with strict Gregorian
 /// calendar validation and pure integer arithmetic.
 final class LocalDate implements Comparable<LocalDate> {
-  LocalDate(this.year, this.month, this.day) {
+  const LocalDate._(this.year, this.month, this.day);
+
+  factory LocalDate(int year, int month, int day) {
     if (year < minYear || year > maxYear) {
       throw RangeError.range(year, minYear, maxYear, 'year');
     }
@@ -9,6 +11,7 @@ final class LocalDate implements Comparable<LocalDate> {
     if (day < 1 || day > maxDay) {
       throw RangeError.range(day, 1, maxDay, 'day');
     }
+    return LocalDate._(year, month, day);
   }
 
   /// Extracts the calendar date components from [dateTime] directly without
@@ -49,6 +52,12 @@ final class LocalDate implements Comparable<LocalDate> {
 
   static const int minYear = 1;
   static const int maxYear = 9999;
+
+  /// Earliest representable [LocalDate] (`0001-01-01`).
+  static const LocalDate min = LocalDate._(minYear, 1, 1);
+
+  /// Latest representable [LocalDate] (`9999-12-31`).
+  static const LocalDate max = LocalDate._(maxYear, 12, 31);
 
   static final RegExp _isoPattern = RegExp(r'^(\d{4})-(\d{2})-(\d{2})$');
 

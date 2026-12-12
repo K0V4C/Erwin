@@ -33,9 +33,14 @@ final class Money implements Comparable<Money> {
 
   /// Creates a [Money] value from whole [majorUnits] scaled by
   /// `currency.minorUnitFactor`.
+  ///
+  /// Throws a [RangeError] if the scaled minor-unit value overflows the
+  /// representable integer range.
   factory Money.fromMajorUnits(int majorUnits, CurrencyCode currency) {
+    final scaled =
+        BigInt.from(majorUnits) * BigInt.from(currency.minorUnitFactor);
     return Money(
-      minorUnits: majorUnits * currency.minorUnitFactor,
+      minorUnits: _checkedBigIntToInt(scaled, 'fromMajorUnits'),
       currency: currency,
     );
   }
@@ -43,6 +48,15 @@ final class Money implements Comparable<Money> {
   static final RegExp _strictDecimalPattern = RegExp(
     r'^([+-])?(\d+)(?:\.(\d+))?$',
   );
+
+  static int _checkedBigIntToInt(BigInt value, String operation) {
+    if (!value.isValidInt) {
+      throw RangeError(
+        'Monetary $operation overflowed representable int range: $value.',
+      );
+    }
+    return value.toInt();
+  }
 
   /// Integer amount in the currency's smallest unit (e.g. cents, paras, yen).
   final int minorUnits;
@@ -102,22 +116,60 @@ final class Money implements Comparable<Money> {
   bool get isPositive => minorUnits > 0;
   bool get isNegative => minorUnits < 0;
 
-  Money abs() => Money(minorUnits: minorUnits.abs(), currency: currency);
+  /// Returns the absolute value of this amount.
+  ///
+  /// Throws a [RangeError] if the result overflows the representable integer
+  /// range (for example, `abs()` of the minimum signed 64-bit integer).
+  Money abs() => Money(
+    minorUnits: _checkedBigIntToInt(BigInt.from(minorUnits).abs(), 'abs'),
+    currency: currency,
+  );
 
-  Money operator -() => Money(minorUnits: -minorUnits, currency: currency);
+  /// Returns the negated amount.
+  ///
+  /// Throws a [RangeError] if the result overflows the representable integer
+  /// range (for example, negating the minimum signed 64-bit integer).
+  Money operator -() => Money(
+    minorUnits: _checkedBigIntToInt(-BigInt.from(minorUnits), 'negation'),
+    currency: currency,
+  );
 
+  /// Adds [other] to `this`.
+  ///
+  /// Throws [CurrencyMismatchException] if currencies differ, or [RangeError]
+  /// if the sum overflows the representable integer range.
   Money operator +(Money other) {
     _requireSameCurrency(other, 'addition');
-    return Money(minorUnits: minorUnits + other.minorUnits, currency: currency);
+    final sum = BigInt.from(minorUnits) + BigInt.from(other.minorUnits);
+    return Money(
+      minorUnits: _checkedBigIntToInt(sum, 'addition'),
+      currency: currency,
+    );
   }
 
+  /// Subtracts [other] from `this`.
+  ///
+  /// Throws [CurrencyMismatchException] if currencies differ, or [RangeError]
+  /// if the difference overflows the representable integer range.
   Money operator -(Money other) {
     _requireSameCurrency(other, 'subtraction');
-    return Money(minorUnits: minorUnits - other.minorUnits, currency: currency);
+    final diff = BigInt.from(minorUnits) - BigInt.from(other.minorUnits);
+    return Money(
+      minorUnits: _checkedBigIntToInt(diff, 'subtraction'),
+      currency: currency,
+    );
   }
 
+  /// Multiplies `this` by an integer [factor].
+  ///
+  /// Throws a [RangeError] if the product overflows the representable integer
+  /// range.
   Money operator *(int factor) {
-    return Money(minorUnits: minorUnits * factor, currency: currency);
+    final product = BigInt.from(minorUnits) * BigInt.from(factor);
+    return Money(
+      minorUnits: _checkedBigIntToInt(product, 'multiplication'),
+      currency: currency,
+    );
   }
 
   @override
@@ -197,7 +249,7 @@ final class Money implements Comparable<Money> {
       );
     }
 
-    final sign = minorUnits < 0 ? -1 : 1;
+    final isNegativeAmount = minorUnits < 0;
     final absTotal = BigInt.from(minorUnits).abs();
     final shares = List<BigInt>.filled(weights.length, BigInt.zero);
     final remainders = <_IndexedRemainder>[];
@@ -227,11 +279,13 @@ final class Money implements Comparable<Money> {
       }
     }
 
-    return List<Money>.generate(
-      weights.length,
-      (i) => Money(minorUnits: sign * shares[i].toInt(), currency: currency),
-      growable: false,
-    );
+    return List<Money>.generate(weights.length, (i) {
+      final signedShare = isNegativeAmount ? -shares[i] : shares[i];
+      return Money(
+        minorUnits: _checkedBigIntToInt(signedShare, 'allocation'),
+        currency: currency,
+      );
+    }, growable: false);
   }
 
   void _requireSameCurrency(Money other, String operation) {

@@ -22,50 +22,104 @@ void main() {
       expect(CurrencyCode.builtIn.length, 12);
     });
 
-    test('parses built-in and custom 3-letter ISO codes', () {
+    test('parses supported ISO-4217 codes with authoritative scales', () {
       expect(CurrencyCode.parse('eur'), CurrencyCode.eur);
       expect(CurrencyCode.parse('  jpy  '), CurrencyCode.jpy);
       expect(CurrencyCode.parse('kwd'), CurrencyCode.kwd);
 
-      final custom = CurrencyCode('CLF', minorUnitDigits: 4);
-      expect(custom.code, 'CLF');
-      expect(custom.minorUnitDigits, 4);
-      expect(custom.minorUnitFactor, 10000);
+      // Non-default authoritative scales
+      final krw = CurrencyCode.parse('krw');
+      expect(krw.code, 'KRW');
+      expect(krw.minorUnitDigits, 0);
+      expect(krw.minorUnitFactor, 1);
 
-      final defaultUnknown = CurrencyCode.parse('cad');
-      expect(defaultUnknown.code, 'CAD');
-      expect(defaultUnknown.minorUnitDigits, 2);
+      final vnd = CurrencyCode.parse('VND');
+      expect(vnd.minorUnitDigits, 0);
+
+      final bhd = CurrencyCode.parse('bhd');
+      expect(bhd.code, 'BHD');
+      expect(bhd.minorUnitDigits, 3);
+      expect(bhd.minorUnitFactor, 1000);
+
+      final omr = CurrencyCode('OMR', minorUnitDigits: 3);
+      expect(omr.minorUnitDigits, 3);
+
+      final clf = CurrencyCode('CLF', minorUnitDigits: 4);
+      expect(clf.code, 'CLF');
+      expect(clf.minorUnitDigits, 4);
+      expect(clf.minorUnitFactor, 10000);
+
+      final cad = CurrencyCode.parse('cad');
+      expect(cad.code, 'CAD');
+      expect(cad.minorUnitDigits, 2);
+
+      // Matching explicit minorUnitDigits is accepted
+      expect(CurrencyCode('JPY', minorUnitDigits: 0), CurrencyCode.jpy);
     });
 
-    test('lookup returns built-in currency or null for unknown', () {
+    test('lookup returns supported ISO currency or null for unknown', () {
       expect(CurrencyCode.lookup('rsd'), CurrencyCode.rsd);
       expect(CurrencyCode.lookup('USD'), CurrencyCode.usd);
+      expect(CurrencyCode.lookup('krw')?.minorUnitDigits, 0);
+      expect(CurrencyCode.lookup('bhd')?.minorUnitDigits, 3);
       expect(CurrencyCode.lookup('XYZ'), isNull);
     });
 
-    test('rejects invalid codes and out-of-range minorUnitDigits', () {
-      expect(() => CurrencyCode('eu'), throwsFormatException);
-      expect(() => CurrencyCode('EURO'), throwsFormatException);
-      expect(() => CurrencyCode('eur'), throwsFormatException);
-      expect(() => CurrencyCode('EU1'), throwsFormatException);
-      expect(() => CurrencyCode.parse(''), throwsFormatException);
-      expect(() => CurrencyCode.parse('123'), throwsFormatException);
-      expect(CurrencyCode.tryParse('bad!'), isNull);
+    test(
+      'rejects malformed, unknown, and conflicting minorUnitDigits inputs',
+      () {
+        expect(() => CurrencyCode('eu'), throwsFormatException);
+        expect(() => CurrencyCode('EURO'), throwsFormatException);
+        expect(() => CurrencyCode('eur'), throwsFormatException);
+        expect(() => CurrencyCode('EU1'), throwsFormatException);
+        expect(() => CurrencyCode.parse(''), throwsFormatException);
+        expect(() => CurrencyCode.parse('123'), throwsFormatException);
+        expect(CurrencyCode.tryParse('bad!'), isNull);
 
-      expect(() => CurrencyCode('XYZ', minorUnitDigits: -1), throwsRangeError);
-      expect(() => CurrencyCode('XYZ', minorUnitDigits: 5), throwsRangeError);
-      expect(CurrencyCode.tryParse('XYZ', minorUnitDigits: 5), isNull);
-    });
+        // Unknown / non-ISO codes rejected
+        expect(() => CurrencyCode('XYZ'), throwsFormatException);
+        expect(() => CurrencyCode.parse('foo'), throwsFormatException);
+        expect(CurrencyCode.tryParse('XYZ'), isNull);
 
-    test('supports equality, ordering, and JSON round-trip', () {
+        // Conflicting minor-unit overrides rejected
+        expect(
+          () => CurrencyCode('JPY', minorUnitDigits: 2),
+          throwsArgumentError,
+        );
+        expect(
+          () => CurrencyCode.parse('EUR', minorUnitDigits: 3),
+          throwsArgumentError,
+        );
+        expect(
+          () => CurrencyCode('BHD', minorUnitDigits: 2),
+          throwsArgumentError,
+        );
+        expect(CurrencyCode.tryParse('JPY', minorUnitDigits: 2), isNull);
+
+        // Out-of-range minorUnitDigits rejected
+        expect(
+          () => CurrencyCode('EUR', minorUnitDigits: -1),
+          throwsRangeError,
+        );
+        expect(() => CurrencyCode('EUR', minorUnitDigits: 5), throwsRangeError);
+        expect(CurrencyCode.tryParse('EUR', minorUnitDigits: 5), isNull);
+      },
+    );
+
+    test('supports equality, ordering, and authoritative JSON round-trip', () {
       expect(CurrencyCode('EUR'), CurrencyCode.eur);
       expect(CurrencyCode('EUR').hashCode, CurrencyCode.eur.hashCode);
       expect(CurrencyCode.eur.compareTo(CurrencyCode.usd), lessThan(0));
-      expect(
-        CurrencyCode.fromJson(CurrencyCode.rsd.toJson()),
-        CurrencyCode.rsd,
-      );
+
+      for (final code in ['RSD', 'JPY', 'KRW', 'BHD', 'KWD', 'CLF']) {
+        final original = CurrencyCode.parse(code);
+        final roundTripped = CurrencyCode.fromJson(original.toJson());
+        expect(roundTripped, original);
+        expect(roundTripped.minorUnitDigits, original.minorUnitDigits);
+      }
+
       expect(() => CurrencyCode.fromJson(42), throwsFormatException);
+      expect(() => CurrencyCode.fromJson('XYZ'), throwsFormatException);
     });
   });
 }

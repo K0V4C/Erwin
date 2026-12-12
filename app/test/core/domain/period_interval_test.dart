@@ -245,6 +245,85 @@ void main() {
     });
   });
 
+  group('Recurring PeriodInterval LocalDate min/max bounds', () {
+    test('MonthlyInterval intersects cleanly with LocalDate.min and max', () {
+      final standard = MonthlyInterval();
+      final maxPeriod = standard.periodContaining(LocalDate.max);
+      expect(
+        maxPeriod,
+        PeriodRange(start: LocalDate(9999, 12, 1), end: LocalDate.max),
+      );
+      expect(() => standard.nextPeriod(maxPeriod), throwsRangeError);
+
+      final midMonth = MonthlyInterval(anchorDay: 15);
+      final upperAnchored = midMonth.periodContaining(LocalDate.max);
+      expect(
+        upperAnchored,
+        PeriodRange(start: LocalDate(9999, 12, 15), end: LocalDate.max),
+      );
+      expect(() => midMonth.nextPeriod(upperAnchored), throwsRangeError);
+
+      final lowerAnchored = midMonth.periodContaining(LocalDate(1, 1, 5));
+      expect(
+        lowerAnchored,
+        PeriodRange(start: LocalDate.min, end: LocalDate(1, 1, 14)),
+      );
+      expect(() => midMonth.previousPeriod(lowerAnchored), throwsRangeError);
+    });
+
+    test('YearlyInterval intersects cleanly with LocalDate.min and max', () {
+      final standard = YearlyInterval();
+      final maxPeriod = standard.periodContaining(LocalDate.max);
+      expect(
+        maxPeriod,
+        PeriodRange(start: LocalDate(9999, 1, 1), end: LocalDate.max),
+      );
+      expect(() => standard.nextPeriod(maxPeriod), throwsRangeError);
+
+      final marchAnchored = YearlyInterval(anchorMonth: 3, anchorDay: 1);
+      final lowerPeriod = marchAnchored.periodContaining(LocalDate(1, 2, 1));
+      expect(
+        lowerPeriod,
+        PeriodRange(start: LocalDate.min, end: LocalDate(1, 2, 28)),
+      );
+      expect(() => marchAnchored.previousPeriod(lowerPeriod), throwsRangeError);
+    });
+
+    test('CustomRecurringDaysInterval intersects cleanly with min and max', () {
+      final biWeekly = CustomRecurringDaysInterval(LocalDate(2025, 1, 6), 14);
+
+      final upper = biWeekly.periodContaining(LocalDate.max);
+      expect(upper.end, LocalDate.max);
+      expect(upper.contains(LocalDate.max), isTrue);
+      expect(() => biWeekly.nextPeriod(upper), throwsRangeError);
+
+      final lower = biWeekly.periodContaining(LocalDate.min);
+      expect(lower.start, LocalDate.min);
+      expect(lower.contains(LocalDate.min), isTrue);
+      expect(() => biWeekly.previousPeriod(lower), throwsRangeError);
+    });
+
+    test(
+      'CustomRecurringMonthsInterval intersects cleanly with min and max',
+      () {
+        final quarterly = CustomRecurringMonthsInterval(
+          LocalDate(2025, 1, 31),
+          3,
+        );
+
+        final upper = quarterly.periodContaining(LocalDate.max);
+        expect(upper.end, LocalDate.max);
+        expect(upper.contains(LocalDate.max), isTrue);
+        expect(() => quarterly.nextPeriod(upper), throwsRangeError);
+
+        final lower = quarterly.periodContaining(LocalDate.min);
+        expect(lower.start, LocalDate.min);
+        expect(lower.contains(LocalDate.min), isTrue);
+        expect(() => quarterly.previousPeriod(lower), throwsRangeError);
+      },
+    );
+  });
+
   group('CarryOverCalculator', () {
     const base = Money(minorUnits: 50000, currency: CurrencyCode.eur);
     const surplus = Money(minorUnits: 12000, currency: CurrencyCode.eur);
