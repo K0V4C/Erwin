@@ -27,6 +27,7 @@ Read:
 - **Cross-platform compatibility:** Changes work cleanly across `android`, `ios`, `macos`, `linux`, and `windows` (no unguarded platform-only APIs).
 - **Conventions & simplicity (Ponytail YAGNI):** Idiomatic Dart/Flutter, proportional to the task, no dead code, speculative abstractions beyond the clean boundaries needed for `spec.md` / `.agents/architecture.md`, or unnecessary churn, no `TODO`s, no `print()`, and no security regressions (never flag required behavioral tests, security checks, or accessibility as bloat, and never block on trivial bikeshedding).
 - **Real test integrity:** Tests verify real behavior and would fail if the change were reverted. **Reject (`CHANGES`)** any PR that weakens, skips, or mocks away tests just to pass.
+- **Product & legal compliance:** **Reject (`CHANGES`)** any PR that introduces live trading, live buying, or live selling of stocks or cryptocurrencies, or facilitates illegal activities; verify any investment functionality remains strictly informational/read-only tracking and analytics.
 - **Assigned slot focus:** Pay extra attention to the `focus` area provided in your dispatch prompt.
 
 ## Output

@@ -20,3 +20,4 @@ lib/
 - Keep feature code isolated under `app/lib/features/<feature>/` (data, domain, presentation).
 - Shared UI tokens and reusable primitives live under `app/lib/core/`.
 - Do not mix UI widgets with direct I/O or persistence calls; inject repositories/services so logic is unit-testable.
+- **Compliance boundary (no live trading / no illegal facilitation):** Never integrate brokerage, exchange, wallet-execution, or order-routing APIs for live stock/crypto trading, buying, or selling, and never implement capabilities that facilitate illegal activities. Investment modules under `app/lib/features/` remain strictly informational/read-only tracking and analytics (optional user-configured read-only market-data feeds only, per `docs/product-spec.md` Section 4.7).

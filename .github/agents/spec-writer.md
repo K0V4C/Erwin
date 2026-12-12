@@ -67,5 +67,6 @@ Write `factory/jobs/<job-id>/spec.md`:
 - Record any non-trivial architectural/UX tradeoff in `docs/decisions.md` via `./factory/bin/decisions add --job <job-id> --title "..." --context "..." --options "..." --choice "..."`.
 - For `ui`-surface specs, require `ComponentCatalogScreen` updates and golden tests (`app/test/golden/`) when introducing new reusable components.
 - Do not propose edits to `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`).
+- **Product & legal compliance:** Never specify live trading, live buying, or live selling of stocks or cryptocurrencies, or features that facilitate illegal activities; any investment specification must remain strictly informational/read-only tracking and analytics.
 - Never modify product code or `job.json`.
 - Reply with one concise line confirming `spec.md` is written and noting any major assumptions.
