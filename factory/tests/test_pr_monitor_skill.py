@@ -701,6 +701,53 @@ class PrMonitorSkillTests(unittest.TestCase):
         self.assertIn("at most one budgeted peer council", step_2_3)
         self.assertIn("**Never** launch a review council from Step 2.3 on `ME`'s own PR", step_2_3)
 
+    def test_skill_routes_human_only_gates_to_comment_needs_human_decision_not_request_changes(self) -> None:
+        # Guardrail item 8 must not instruct REQUEST_CHANGES solely when auto_merge_eligible is false.
+        self.assertNotIn("submit formal `REQUEST_CHANGES` noting mandatory human sign-off", self.skill_text)
+        self.assertNotIn(
+            "OR `human_signoff_required == true` (`risk-classify` `auto_merge_eligible: false`), OR high-risk human-only",
+            self.skill_text,
+        )
+
+        # Guardrail item 8 (risk-classify) encodes COMMENT + NEEDS_HUMAN_DECISION on technical pass.
+        guardrail_8_match = re.search(
+            r'Valid `"auto_merge_eligible": false`.*?(?=\n     2\. Before)',
+            self.skill_text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(guardrail_8_match, "Guardrail item 8 auto_merge_eligible rule not found")
+        guardrail_8 = guardrail_8_match.group(0)
+        self.assertIn("Do **not** submit `REQUEST_CHANGES` solely because automatic landing is ineligible", guardrail_8)
+        self.assertIn("`COMMENT` reporting `NEEDS_HUMAN_DECISION`", guardrail_8)
+        self.assertIn("keep automatic `APPROVE` and automatic merge disabled", guardrail_8)
+        self.assertIn("wait for the authorized human on the same SHA", guardrail_8)
+        self.assertIn("reserve `REQUEST_CHANGES` strictly for concrete author edits", guardrail_8)
+
+        # Step 2.4 distinguishes concrete author edits (REQUEST_CHANGES) from human-only gates (COMMENT + NEEDS_HUMAN_DECISION).
+        step_2_4_match = re.search(
+            r"### 4\. Review `PEER`'s Open Non-Draft PRs.*?(?=### 5\. Human-Approval Handback)",
+            self.skill_text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(step_2_4_match, "Step 2.4 section not found in SKILL.md")
+        step_2_4 = step_2_4_match.group(0)
+        self.assertIn("Reserve `REQUEST_CHANGES` strictly for specific code/doc/test/UI edits the author must make", step_2_4)
+        self.assertIn("Do **not** submit `REQUEST_CHANGES` solely for a human-only gate", step_2_4)
+        self.assertIn('-f event="COMMENT"', step_2_4)
+        self.assertIn("NEEDS_HUMAN_DECISION (<reviewed_sha>)", step_2_4)
+        self.assertIn("keep automatic `APPROVE` and automatic merge disabled", step_2_4)
+        self.assertIn("wait for the authorized human on the same SHA", step_2_4)
+
+        # Step 1 (B) & (C) avoid bouncing a clean diff through a fixer or re-running the council on the same SHA.
+        self.assertIn(
+            "`NEEDS_HUMAN_DECISION` human-only gate `COMMENT` reviews that request no author edit",
+            self.skill_text,
+        )
+        self.assertIn(
+            "already submitted an `APPROVED`, `CHANGES_REQUESTED`, or `NEEDS_HUMAN_DECISION` `COMMENT` review on exact `headRefOid`",
+            self.skill_text,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
