@@ -70,7 +70,10 @@ class ErwinMasterDetailPane extends StatelessWidget {
           children: <Widget>[
             Expanded(flex: masterFlex, child: master),
             SizedBox(width: effectiveSpacing),
-            Expanded(flex: detailFlex, child: effectiveDetail),
+            Expanded(
+              flex: detailFlex,
+              child: PrimaryScrollController.none(child: effectiveDetail),
+            ),
           ],
         );
       },

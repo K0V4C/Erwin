@@ -1049,5 +1049,126 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'isolates custom destinationBuilder widget state when switching tabs directly',
+      (WidgetTester tester) async {
+        await pumpShell(
+          tester,
+          size: const Size(1280, 800),
+          initialDestination: ErwinDestination.savings,
+          destinationBuilders: <ErwinDestination, WidgetBuilder>{
+            ErwinDestination.savings: (BuildContext context) =>
+                TextFormField(initialValue: 'Savings draft'),
+            ErwinDestination.budgets: (BuildContext context) =>
+                TextFormField(initialValue: 'Budget draft'),
+          },
+        );
+
+        expect(find.text('Savings draft'), findsOneWidget);
+
+        await tester.enterText(find.byType(TextFormField), 'Edited savings');
+        await tester.pumpAndSettle();
+        expect(find.text('Edited savings'), findsOneWidget);
+
+        final Finder budgetsItem = find.descendant(
+          of: find.byKey(ErwinNavigationShell.desktopSidebarKey),
+          matching: find.text(ErwinDestination.budgets.label),
+        );
+        await tester.tap(budgetsItem);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Budget draft'), findsOneWidget);
+        expect(find.text('Edited savings'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'handles PageDown from desktop Search without PrimaryScrollController conflict on wide Android/iOS',
+      (WidgetTester tester) async {
+        await pumpShell(tester, size: const Size(1280, 800));
+        expect(tester.takeException(), isNull);
+
+        final Finder searchFinder = find.byKey(
+          ErwinNavigationShell.desktopSearchKey,
+        );
+        bool searchFocused = false;
+        for (int i = 0; i < 10; i++) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pumpAndSettle();
+          final FocusNode? primary = FocusManager.instance.primaryFocus;
+          if (primary?.context != null &&
+              find
+                  .ancestor(
+                    of: find.byWidget(primary!.context!.widget),
+                    matching: searchFinder,
+                  )
+                  .evaluate()
+                  .isNotEmpty) {
+            searchFocused = true;
+            break;
+          }
+        }
+        expect(searchFocused, isTrue);
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.pageDown);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.mobile(),
+    );
+
+    testWidgets(
+      'scrolls desktop Quick entry dialog explanation and dismisses via Close at 1024x220 and 1.5x scale',
+      (WidgetTester tester) async {
+        await pumpShell(tester, size: const Size(1024, 220), textScale: 1.5);
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.byKey(ErwinNavigationShell.desktopQuickAddKey));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        expect(find.byType(AlertDialog), findsOneWidget);
+        expect(find.text('Quick entry'), findsOneWidget);
+
+        const String explanation =
+            'Quickly log transactions, transfers, or savings updates from anywhere in Erwin.';
+        final Finder explanationFinder = find.text(explanation);
+        expect(explanationFinder, findsOneWidget);
+
+        final Finder dialogScrollableFinder = find.ancestor(
+          of: find.text('Quick entry'),
+          matching: find.byType(Scrollable),
+        );
+        expect(dialogScrollableFinder, findsOneWidget);
+
+        final ScrollableState dialogScrollable = tester.state<ScrollableState>(
+          dialogScrollableFinder,
+        );
+        expect(dialogScrollable.position.maxScrollExtent, greaterThan(0.0));
+
+        await tester.drag(dialogScrollableFinder, const Offset(0, -200));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(dialogScrollable.position.pixels, greaterThan(0.0));
+
+        final Rect dialogViewport = tester.getRect(dialogScrollableFinder);
+        final Rect explanationRect = tester.getRect(explanationFinder);
+        expect(
+          explanationRect.top,
+          greaterThanOrEqualTo(dialogViewport.top - 0.5),
+        );
+        expect(
+          explanationRect.bottom,
+          lessThanOrEqualTo(dialogViewport.bottom + 0.5),
+        );
+
+        final Finder closeButton = find.widgetWithText(FilledButton, 'Close');
+        expect(closeButton, findsOneWidget);
+        await tester.tap(closeButton);
+        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
+      },
+    );
   });
 }

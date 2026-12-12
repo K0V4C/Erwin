@@ -83,6 +83,7 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
         context: context,
         builder: (BuildContext dialogContext) {
           return AlertDialog(
+            scrollable: true,
             title: const Text('Quick entry'),
             content: const Text(
               'Quickly log transactions, transfers, or savings updates from anywhere in Erwin.',
@@ -165,7 +166,10 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
     final WidgetBuilder? builder =
         widget.destinationBuilders?[_selectedDestination];
     if (builder != null) {
-      return Builder(builder: builder);
+      return Builder(
+        key: ValueKey<ErwinDestination>(_selectedDestination),
+        builder: builder,
+      );
     }
     return ErwinDestinationPlaceholder(
       destination: _selectedDestination,
@@ -513,6 +517,7 @@ class _ErwinDesktopSidebarState extends State<_ErwinDesktopSidebar> {
             Expanded(
               child: FocusTraversalGroup(
                 child: SingleChildScrollView(
+                  primary: false,
                   padding: EdgeInsets.symmetric(
                     horizontal: tokens.spacingSm,
                     vertical: tokens.spacingMd,
