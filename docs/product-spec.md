@@ -4,7 +4,7 @@
 
 **Erwin** is an **offline-first personal-finance super-app** built in Flutter for **Android, iOS, macOS, Linux, Windows, and Web**.
 
-- **Useful without an account:** Every core personal-finance workflow (expenses, budgets, savings goals, manual investments, shared-expense tracking, QR scanning, analytics, search, and CSV import/export) works locally and offline without signing in.
+- **Useful without an account (target architecture):** Every core personal-finance workflow (expenses, budgets, savings goals, manual investments, shared-expense tracking, QR scanning, analytics, search, and CSV import/export) is designed to work locally and offline without signing in (delivered incrementally from the current theme/catalog scaffold described in Section 2).
 - **Accounts add capabilities, never lockouts:** Optional cloud accounts enable multi-device sync, shared budgets, cloud push alerts, and future backend-assisted integrations without restricting or degrading offline functionality.
 - **Cloud-gated by explicit owner confirmation:** No cloud provider (Supabase or Firebase) is selected or provisioned, no cloud SDK is added to `app/pubspec.yaml`, and no live external API integration is implemented until the owner explicitly confirms setup via [`docs/cloud-setup.html`](cloud-setup.html).
 - **Honest engineering & financial accuracy:** Currency-safe arithmetic, explicit calendar boundaries, transparent conflict handling, reproducible fixtures, and zero speculative claims (no fake "conflict-free" live DB syncing, no false "globally optimal greedy settlement" claims, and no custom cryptography).
@@ -20,7 +20,7 @@ All product features ship incrementally as small, vertical-slice PRs in isolated
 
 ## 3. Target Platforms & Adaptive Design Direction
 
-Erwin targets **Android, iOS, macOS, Linux, Windows, and Web** with full feature parity and platform-appropriate ergonomics:
+Erwin targets **Android, iOS, macOS, Linux, Windows, and Web** with full **offline personal-finance feature parity** and platform-appropriate ergonomics. Optional cloud feature coverage depends on the chosen provider's Flutter SDK maturity per platform (for example, official FlutterFire plugins do not broadly support Linux desktop; see [`docs/cloud-setup.html`](cloud-setup.html) for the platform matrix):
 
 - **Mobile navigation (exactly 5 destinations):**
   1. **Home / Dashboard**
@@ -29,7 +29,7 @@ Erwin targets **Android, iOS, macOS, Linux, Windows, and Web** with full feature
   4. **Investments**
   5. **Profile / Settings**
 - **Adaptive desktop layout (Trezor Suite desktop inspiration):**
-  - Desktop and wide screens take structural inspiration from [Trezor Suite desktop](https://trezor.io/guides/trezor-suite/getting-to-know-trezor-suite) — persistent sidebar/account navigation, portfolio overview, spacious summary cards, dense readable transaction tables, multi-pane detail inspectors, and global search — rather than a stretched phone UI.
+  - Desktop and wide screens take structural inspiration from [Trezor Suite desktop](https://trezor.io/guides/trezor-suite/getting-to-know-trezor-suite) (verified `2026-12-12`) — persistent sidebar/account navigation, portfolio overview, spacious summary cards, dense readable transaction tables, multi-pane detail inspectors, and global search — rather than a stretched phone UI.
   - Strictly original Erwin branding and shared tokens in `app/lib/core/theme/app_theme.dart`. Do not copy third-party assets or include irrelevant cryptocurrency-wallet or hardware-device functionality.
 - **Mobile visual direction:**
   - Warm orange primary accents, pastel teal/purple/yellow summary cards, rounded outlined panels, and a compact bottom navigation bar — implemented originally through shared theme tokens with WCAG AA accessible light and dark themes.

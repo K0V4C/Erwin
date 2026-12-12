@@ -5,10 +5,10 @@ This document is the dependency-ordered index of Erwin's planned work (`#8`–`#
 ## Execution Rules & Queue Safety
 
 - **Authorized now (Phase 0 only):** Only [#8](https://github.com/K0V4C/Erwin/issues/8) (CI PR merge build validation, documenting `docs/ci.md` in its own PR) and [#9](https://github.com/K0V4C/Erwin/issues/9) (this docs and cloud setup guide PR) are marked `status:ready` for immediate execution.
-- **Queue protection (`factory:needs-info`):** The factory's default queue scans all open issues and excludes only `factory:in-progress`, `factory:needs-info`, and `factory:needs-human`. Every deferred, research-pending, dependency-blocked, or cloud-blocked roadmap issue (`#10`–`#45`) therefore carries `factory:needs-info` alongside descriptive `status:planned`, `blocked:dependency`, `blocked:research`, or `blocked:cloud` labels until explicitly unblocked.
+- **Queue protection (`factory:needs-info`):** The factory's default queue scans all open issues and excludes only `factory:in-progress`, `factory:needs-info`, and `factory:needs-human`. Every deferred, research-pending, dependency-blocked, or cloud-blocked roadmap issue (`#10`–`#45`) therefore carries `factory:needs-info` alongside descriptive `status:planned`, `blocked:dependency`, `blocked:research`, or `blocked:cloud` labels. **Keep `factory:needs-info` on an issue until ALL per-issue dependencies (merged code/research PRs) AND owner prerequisites are satisfied**; only then remove `factory:needs-info` together with the applicable `blocked:cloud`, `blocked:dependency`, and `blocked:research` (for example, `#45`) labels.
 - **Cloud gate:** No cloud provider selection, provisioning, SDK dependency in `app/pubspec.yaml`, or live external API integration may be implemented before explicit owner setup confirmation via [`docs/cloud-setup.html`](cloud-setup.html).
 - **Single-feature PR discipline:** Each issue ships in its own isolated git worktree and dedicated PR; no direct pushes to `main`.
-- **Separate tracks (excluded here):** Unrelated existing factory/Windows issues (`#1`, `#2`, `#5`, `#6`), PRs (`#3`, `#4`), and standalone workflow improvements (such as `#46`) are independent of this 38-issue product/CI/cloud roadmap.
+- **Separate tracks (excluded here):** Unrelated existing factory/Windows issues (`#1`, `#2`, `#5`, `#6`), PRs (`#3`, `#4`), and standalone workflow improvements (such as open issue [#46](https://github.com/K0V4C/Erwin/issues/46), *Workflow: Add Ponytail skills and YAGNI workflow discipline*) are independent of this 38-issue product/CI/cloud roadmap.
 
 ---
 
@@ -83,7 +83,7 @@ Research issues produce concrete specifications, threat models, or test fixtures
 
 ## Phase 7 — Cloud-Gated & External Integrations (`blocked:cloud`)
 
-Every issue below requires explicit manual owner confirmation (using the non-secret readiness handoff in [`docs/cloud-setup.html`](cloud-setup.html)) in addition to its code/research dependencies.
+Every issue below requires explicit manual owner confirmation (using the non-secret readiness handoff in [`docs/cloud-setup.html`](cloud-setup.html)) **in addition to** all of its code and research dependencies. Keep `factory:needs-info` on each issue until **all** per-issue dependencies AND owner prerequisites are satisfied; only then remove `factory:needs-info` along with the applicable `blocked:cloud`, `blocked:dependency`, and `blocked:research` (for `#45`) labels.
 
 | Issue | Title | Labels | Dependencies | Unblocking Criteria |
 | :--- | :--- | :--- | :--- | :--- |
