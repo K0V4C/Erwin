@@ -21,7 +21,7 @@ Erwin targets **English** as the canonical source locale (`en`) plus **Balkan la
 | Serbian (Cyrillic) | `sr-Cyrl` (`sr`) | Standard locale (`sr` defaults to Cyrillic via CLDR likely-subtags `sr -> sr-Cyrl-RS`) | Native delegates (`MaterialLocalizationSr` & `MaterialLocalizationSrCyrl`; bare `sr` is Cyrillic). | `sr` is present in all 3 tables (Cyrillic). `sr_Cyrl` key is **absent**: `DateFormat.localeExists('sr_Cyrl') == false`, `NumberFormat.localeExists('sr_Cyrl') == false`, `numberFormatSymbols['sr_Cyrl'] == null`, and absent from `plural_rules`. `Intl.verifiedLocale('sr_Cyrl', ...)` falls back via `languageOnlyLocale` to `'sr'` once date data is initialized; `FormatService` should explicitly normalize `sr_Cyrl -> 'sr'` defensively. | Cyrillic |
 | Croatian | `hr` | Standard locale (`hr`, `hr-HR`, `hr-BA`) | Native delegates (`MaterialLocalizationHr`) | Present in all 3 tables (`hr`) | Latin |
 | Bosnian | `bs` | Standard locale (`bs` defaults to Latin; `bs-Cyrl` exists in CLDR) | Native delegates (`MaterialLocalizationBs`, Latin only). No `bs_Cyrl` delegate. | `bs` present in all 3 tables. `bs_Cyrl` absent from all 3 tables. | Latin (primary) / Cyrillic |
-| Montenegrin | `sr-ME` / `cnr` | Upstream CLDR `supplementalMetadata.xml` defines `cnr` as a language alias to `sr-Latn-ME` (with `sr-Latn-ME` / `sr-Cyrl-ME` regional locale data in CLDR). | **`cnr` is NOT supported** (zero entries in Material/Cupertino/Widgets delegates). Bare `sr-ME` is accepted by language code `sr` and defaults to **Cyrillic** `sr` unless Erwin's resolver explicitly routes `sr-ME` to `sr-Latn`. `sr-Latn-ME` / `sr-Cyrl-ME` select `SrLatn` / `SrCyrl` widget strings. | **`cnr` is NOT supported** (absent from `plural_rules`, `numberFormatSymbols`, `dateTimePatternMap`). `sr_Latn_ME` / `sr_Cyrl_ME` are not standalone keys and fall back to `'sr'` unless Erwin normalizes to `'sr_Latn'` / `'sr'`. | Latin / Cyrillic |
+| Montenegrin | `sr-ME` / `cnr` | Upstream CLDR 48 `supplementalMetadata.xml` defines the literal language alias `cnr -> sr_ME`, and CLDR `likelySubtags.xml` expands `sr_ME -> sr_Latn_ME` (alongside regional `sr-Latn-ME` / `sr-Cyrl-ME` locale data). | **`cnr` is NOT supported** (zero entries in Material/Cupertino/Widgets delegates). Bare `sr-ME` is accepted by language code `sr` and defaults to **Cyrillic** `sr` unless Erwin's application resolver explicitly overrides scriptless `sr-ME` to `sr-Latn`. `sr-Latn-ME` / `sr-Cyrl-ME` select `SrLatn` / `SrCyrl` widget strings. | **`cnr` is NOT supported** (absent from `plural_rules`, `numberFormatSymbols`, `dateTimePatternMap`). `sr_Latn_ME` / `sr_Cyrl_ME` are not standalone keys and fall back to `'sr'` unless Erwin normalizes to `'sr_Latn'` / `'sr'`. | Latin / Cyrillic |
 | Slovenian | `sl` | Standard locale (`sl`, `sl-SI`) | Native delegates (`MaterialLocalizationSl`) | Present in all 3 tables (`sl`) | Latin |
 | Macedonian | `mk` | Standard locale (`mk`, `mk-MK`) | Native delegates (`MaterialLocalizationMk`) | Present in all 3 tables (`mk`) | Cyrillic |
 | Bulgarian | `bg` | Standard locale (`bg`, `bg-BG`; CLDR 48 default currency `EUR`) | Native delegates (`MaterialLocalizationBg`) | Present in all 3 tables (`bg`) | Cyrillic |
@@ -40,36 +40,36 @@ Erwin's locale resolver separates three outputs rather than collapsing everythin
 #### Resolution Precedence & Standard Reduction vs Phase-Gated Aliases
 
 1. **Explicit in-app user selection:** The Profile language picker lists **only** currently shipped, verified locales. Selecting a locale sets `uiLocale` and `intlLocale` directly while keeping the user's chosen account currency independent. If a persisted user selection is no longer present in `supportedLocales` (e.g., after removing an experimental pack), clear/ignore the stale preference and fall through to Step 2 (ordered OS locale resolution).
-2. **Ordered OS locale list (`localeListResolutionCallback`):** Iterate the OS-provided `preferredLocales` list in priority order:
+2. **Ordered OS locale list (`localeListResolutionCallback`):** Iterate the OS-provided `preferredLocales` list in priority order (retaining each candidate's **original incoming BCP-47 tag** before any reduction):
    - **Preserve `regionCode` independently:** Extract `regionCode` from the highest-priority OS locale (if present) for initial default-currency suggestion only. If the highest-priority OS locale has no region subtag and matches an active alias that carries a default region (`cnr` -> `ME`, `bs-Cyrl` -> `BA`), use that alias default region.
-   - **Step 2a — Standard locale reduction (always active):** Strip region subtags (`xx-Script-RR` -> `xx-Script`, `xx-RR` -> `xx`) and apply internal Serbian Cyrillic mapping (`sr-Cyrl` -> `sr`). For example, `sr-Latn-ME` reduces to `sr_Latn` and `sr-Cyrl-ME` reduces to `sr` in **both** Phase A and Phase B via ordinary region stripping (no alias required).
-   - **Step 2b — Phase-gated aliases (active only once their wave ships):** If an alias is enabled, rewrite the candidate tag before matching against `supportedLocales`; if disabled, **do not** rewrite it (continue with Step 2a reduction or skip if not in `supportedLocales`).
-   - **English regional formatting route:** When `uiLocale` resolves to `en`, map OS `en-GB` -> `intlLocale: 'en_GB'` (24h clock, `dd/MM/y`, `.` decimal, `,` grouping); map all other `en-*` OS locales (including `en-ZA`, avoiding comma-decimal surprises) to `intlLocale: 'en_US'` (or `'en'`).
-   - Select the **first** candidate in the OS list that matches a shipped locale in `supportedLocales`. If **no** OS locale matches, fall back cleanly to `uiLocale = Locale('en')`, `intlLocale = 'en'`.
+   - **Step 2a — Enabled phase-gated aliases FIRST (evaluated against the original incoming tag before stripping region):** If an alias is enabled for the active rollout phase (e.g., Wave 1 `cnr`, `cnr-Latn`, `cnr-Cyrl`, scriptless `sr-ME`, or `bs-Cyrl` — with or without region subtags such as `cnr-ME` / `bs-Cyrl-BA`), rewrite the original tag to its mapped `(uiLocale, intlLocale)` target immediately before region stripping discards `-ME` from scriptless `sr-ME`. If an alias is disabled, leave the original tag untouched and proceed to Step 2b.
+   - **Step 2b — Standard locale reduction (always active):** Strip region subtags (`xx-Script-RR` -> `xx-Script`, `xx-RR` -> `xx`) and apply internal Serbian Cyrillic mapping (`sr-Cyrl` -> `sr`). For example, `sr-Latn-ME` reduces to `sr_Latn` and `sr-Cyrl-ME` reduces to `sr` in **both** Phase A and Phase B via ordinary region stripping (no alias required); scriptless `sr-ME` reduces here to `sr` (Cyrillic) only when the Wave 1 alias in Step 2a is disabled.
+   - **English regional formatting route (evaluated against the original matched tag):** When a candidate resolves to `uiLocale = Locale('en')`, inspect its **original matched BCP-47 tag**: if the original matched tag has region `GB` (e.g., `en-GB`), set `intlLocale = 'en_GB'` (24h clock, `dd/MM/y`, `.` decimal, `,` grouping); for **all other** matched English tags (bare `en`, `en-US`, `en-AU`, `en-ZA`, etc., avoiding comma-decimal surprises), set **`intlLocale = 'en_US'`**.
+   - Select the **first** candidate in the OS list that matches a shipped locale in `supportedLocales`. If **no** OS locale matches, fall back cleanly to `uiLocale = Locale('en')`, `intlLocale = 'en_US'`.
 
 #### Explicit Cross-Tag Alias Policy (Complete List of Allowed Exceptions)
 
-Erwin **never** silently substitutes one distinct language for another (e.g., never route unshipped `hr` -> `sr-Latn` or unshipped `mk` -> `bg`). Exactly **two** intentional cross-tag/script-override aliases are permitted, and each activates **only** at its designated rollout gate (note: `sr-Latn-ME` and `sr-Cyrl-ME` already resolve via Step 2a standard region stripping and are **not** gated by the alias below):
+Erwin **never** silently substitutes one distinct language for another (e.g., never route unshipped `hr` -> `sr-Latn` or unshipped `mk` -> `bg`). Exactly **two** intentional cross-tag/script-override aliases are permitted, and each activates **only** at its designated rollout gate (note: `sr-Latn-ME` and `sr-Cyrl-ME` already resolve via Step 2b standard region stripping and are **not** gated by the alias below):
 
 | Alias Exception | Mapping | Default Region (if OS omits region) | Earliest Phase Permitted |
 | --- | --- | --- | --- |
-| **Montenegrin (`cnr` & scriptless `sr-ME` Latin override)** | `cnr`, `cnr-Latn`, and scriptless `sr-ME` -> `sr-Latn` (`intlLocale: 'sr_Latn'`); `cnr-Cyrl` -> `sr` Cyrillic (`intlLocale: 'sr'`). | `ME` (`EUR`) | **Phase B Wave 1** (or Phase A only if explicitly enabled by owner). |
+| **Montenegrin (`cnr` & scriptless `sr-ME` Latin override)** | `cnr`, `cnr-Latn`, and scriptless `sr-ME` -> `sr-Latn` (`intlLocale: 'sr_Latn'`); `cnr-Cyrl` -> `sr` Cyrillic (`intlLocale: 'sr'`). (Erwin application override evaluated in Step 2a before region stripping; separate from upstream CLDR's `cnr -> sr_ME` alias + `sr_ME -> sr_Latn_ME` likely-subtag expansion.) | `ME` (`EUR`) | **Phase B Wave 1** (or Phase A only if explicitly enabled by owner). |
 | **Bosnian Cyrillic (`bs-Cyrl`)** | `bs-Cyrl` -> `sr` Cyrillic (`intlLocale: 'sr'`). | `BA` (`BAM`) | **Phase B Wave 1** (alongside verified `bs` Latin pack). |
 
 #### Concrete Resolution Examples (Phase A vs Phase B Wave 1 & Wave 3)
 
 | Rollout State | Incoming Ordered OS List | Resolved `uiLocale` (ARB) | Resolved `intlLocale` | Preserved `regionCode` -> Default Currency | Why |
 | --- | --- | --- | --- | --- | --- |
-| **Phase A** (`en`, `sr`, `sr_Latn` shipped; aliases OFF) | `[sr-Latn-RS, en-US]` | `sr_Latn` (`app_sr_Latn.arb`) | `'sr_Latn'` | `RS` -> `RSD` | Standard region stripping matches shipped `sr_Latn`. |
-| **Phase A** | `[sr-Cyrl-RS, en-US]` | `sr` (`app_sr.arb`, exposed as `sr-Cyrl`) | `'sr'` | `RS` -> `RSD` | Standard region stripping + internal `sr-Cyrl -> sr`. |
-| **Phase A** | `[sr-Latn-ME]` / `[sr-Cyrl-ME]` | `sr_Latn` / `sr` | `'sr_Latn'` / `'sr'` | `ME` -> `EUR` | Standard region stripping (Step 2a) matches shipped Serbian packs even with aliases OFF; `regionCode: ME` preserved. |
-| **Phase A** | `[sr-ME]` (scriptless) | `sr` (`app_sr.arb`, Cyrillic) | `'sr'` | `ME` -> `EUR` | With Wave 1 Latin-override alias OFF, standard region stripping reduces `sr-ME` -> `sr` (Cyrillic). |
-| **Phase A** | `[cnr-ME, en-GB]` | `en` (`app_en.arb`) | `'en_GB'` | `ME` -> `EUR` | With Wave 1 alias OFF, `cnr-ME` is skipped; next OS locale `en-GB` matches `en` with `'en_GB'` formatting; top OS region `ME` preserved. |
-| **Phase A** | `[hr-BA, en-US]` | `en` (`app_en.arb`) | `'en_US'` | `BA` -> `BAM` | `hr` is **unshipped** in Phase A; must NOT fall back to `sr_Latn`. Next OS locale `en-US` matches `en`; `BA` preserved. |
-| **Phase A** | `[bs-Cyrl-BA]` | `en` (`app_en.arb`) | `'en'` | `BA` -> `BAM` | `bs-Cyrl` alias is OFF in Phase A; falls back cleanly to `en`. |
-| **Phase B Wave 1** (`+ hr, bs`, aliases ON) | `[cnr]` or `[cnr-ME]` or `[sr-ME]` | `sr_Latn` (`app_sr_Latn.arb`) | `'sr_Latn'` | `ME` -> `EUR` | Montenegrin alias ON; bare `cnr` takes alias default `ME`; `intlLocale` is explicitly `'sr_Latn'`. |
+| **Phase A** (`en`, `sr`, `sr_Latn` shipped; aliases OFF) | `[sr-Latn-RS, en-US]` | `sr_Latn` (`app_sr_Latn.arb`) | `'sr_Latn'` | `RS` -> `RSD` | Standard region stripping (Step 2b) matches shipped `sr_Latn`. |
+| **Phase A** | `[sr-Cyrl-RS, en-US]` | `sr` (`app_sr.arb`, exposed as `sr-Cyrl`) | `'sr'` | `RS` -> `RSD` | Standard region stripping (Step 2b) + internal `sr-Cyrl -> sr`. |
+| **Phase A** | `[sr-Latn-ME]` / `[sr-Cyrl-ME]` | `sr_Latn` / `sr` | `'sr_Latn'` / `'sr'` | `ME` -> `EUR` | Standard region stripping (Step 2b) matches shipped Serbian packs even with aliases OFF; `regionCode: ME` preserved. |
+| **Phase A** | `[sr-ME]` (scriptless) | `sr` (`app_sr.arb`, Cyrillic) | `'sr'` | `ME` -> `EUR` | With Wave 1 alias OFF in Step 2a, Step 2b strips `-ME` and reduces `sr-ME` -> `sr` (Cyrillic). |
+| **Phase A** | `[cnr-ME, en-GB]` | `en` (`app_en.arb`) | `'en_GB'` | `ME` -> `EUR` | With Wave 1 alias OFF in Step 2a, `cnr-ME` is skipped; next OS locale `en-GB` matches `en` and retains original tag `en-GB` -> `'en_GB'`; top OS region `ME` preserved. |
+| **Phase A** | `[hr-BA, en-US]` | `en` (`app_en.arb`) | `'en_US'` | `BA` -> `BAM` | `hr` is **unshipped** in Phase A; must NOT fall back to `sr_Latn`. Next OS locale `en-US` matches `en` -> `'en_US'`; `BA` preserved. |
+| **Phase A** | `[bs-Cyrl-BA]` | `en` (`app_en.arb`) | `'en_US'` | `BA` -> `BAM` | `bs-Cyrl` alias is OFF in Phase A; falls back cleanly to `en` with canonical `'en_US'`. |
+| **Phase B Wave 1** (`+ hr, bs`, aliases ON) | `[cnr]` or `[cnr-ME]` or `[sr-ME]` | `sr_Latn` (`app_sr_Latn.arb`) | `'sr_Latn'` | `ME` -> `EUR` | Step 2a evaluates Montenegrin alias on original tag BEFORE region stripping; bare `cnr` takes alias default `ME`; `intlLocale` is explicitly `'sr_Latn'`. |
 | **Phase B Wave 1** | `[hr-BA, en-US]` | `hr` (`app_hr.arb`) | `'hr'` | `BA` -> `BAM` | `hr` is shipped; `regionCode: BA` selects `BAM` instead of `hr-HR`'s `EUR`. |
-| **Phase B Wave 1** | `[bs-Cyrl]` or `[bs-Cyrl-BA]` | `sr` (`app_sr.arb`) | `'sr'` | `BA` -> `BAM` | `bs-Cyrl` alias ON; bare `bs-Cyrl` takes alias default `BA` -> `BAM`. |
+| **Phase B Wave 1** | `[bs-Cyrl]` or `[bs-Cyrl-BA]` | `sr` (`app_sr.arb`) | `'sr'` | `BA` -> `BAM` | Step 2a evaluates `bs-Cyrl` alias ON; bare `bs-Cyrl` takes alias default `BA` -> `BAM`. |
 | **Phase B Wave 3** (`+ sq, ro, el`) | `[sq-XK, en-GB]` | `sq` (`app_sq.arb`) | `'sq'` | `XK` -> `EUR` | `sq` is shipped; `regionCode: XK` selects `EUR` instead of `sq-AL`'s `ALL`. |
 
 ---
@@ -261,16 +261,16 @@ Balkan users routinely search financial records (merchants, categories, notes, a
 
 Apply the following **pure, deterministic, cross-platform** pipeline (no platform-specific ICU C-library dependency) to produce normalized search forms:
 
-- **Step 0 — Canonical Composition (NFC) / Combining-Sequence Normalization (BEFORE Transliteration):**
-  - Normalize input to Unicode **NFC** (or fold Cyrillic combining sequences explicitly: `к` + `U+0301` -> `ќ`, `г` + `U+0301` -> `ѓ`, `и` + `U+0306` -> `й`, `е` + `U+0300` -> `ѐ`, `и` + `U+0300` -> `ѝ`, plus Latin combining marks) so macOS/iOS NFD text maps identically to precomposed NFC text before Step 3 runs.
-- **Step 1 — Trim & Collapse Whitespace:** Collapse runs of Unicode whitespace (`\s+`) to a single ASCII space (`' '`) and trim leading/trailing spaces.
-- **Step 2 — Case Fold:** Lowercase (`toLowerCase()`) and normalize Greek final sigma `ς` (`U+03C2`) -> `σ` (`U+03C3`).
+- **Step 0 — Trim & Collapse Whitespace:** Collapse runs of Unicode whitespace (`\s+`) to a single ASCII space (`' '`) and trim leading/trailing spaces.
+- **Step 1 — Case Fold:** Lowercase (`toLowerCase()`) and normalize Greek final sigma `ς` (`U+03C2`) -> `σ` (`U+03C3`).
+- **Step 2 — Canonical Composition (NFC) / Explicit Combining-Sequence Fold (AFTER Case Fold, BEFORE Transliteration):**
+  - Normalize the case-folded string to Unicode **NFC** (or apply the explicit combining-sequence fallback **after** Step 1 lowercasing so both uppercase decomposed `К` + `U+0301` and lowercase decomposed `к` + `U+0301` have already folded to `к` + `U+0301` -> `ќ`, matching precomposed `Ќ`/`ќ`; fold `к` + `U+0301` -> `ќ`, `г` + `U+0301` -> `ѓ`, `и` + `U+0306` -> `й`, `е` + `U+0300` -> `ѐ`, `и` + `U+0300` -> `ѝ`, plus Latin combining marks) so macOS/iOS NFD text maps identically to precomposed NFC text before Step 3 runs.
 - **Step 3 — Primary Transliteration & Step 4 — Uniform Alternate Generation (ALL derived directly from Step 2 pre-transliteration text):**
-  - Generate the **primary form** AND every triggered **uniform alternate form** independently from the **Step 2 (case-folded, pre-transliteration) string** before Cyrillic character distinctions (`ж`/`з`, `ч`/`ц`, `ш`/`с`) are erased.
+  - Generate the **primary form** AND every triggered **uniform alternate form** independently from the **Step 2 (case-folded, NFC-composed, pre-transliteration) string** before Cyrillic character distinctions (`ж`/`з`, `ч`/`ц`, `ш`/`с`) are erased.
   - **Primary form (Step 3):** Map all Serbian, Macedonian, and Bulgarian Cyrillic characters (including `ѐ -> e` and `ѝ -> i` directly to Latin, NOT left to Step 5) to canonical ASCII Latin per §4.2, and map Latin `đ` (`U+0111`) -> `dj`.
-  - **Independent Uniform Alternate Rules (Step 4):** Inspect the **Step 2** string for each of the **three** independent trigger families below. For each family whose trigger character(s) appear in the Step 2 text, emit **one** additional string applying that family's alternate mapping on top of the primary mapping (at most 4 total strings per input — deterministic $O(n)$, never Cartesian cross-products):
+  - **Independent Uniform Alternate Rules (Step 4):** Inspect the **Step 2** string for each of the **three** independent trigger families below. For each family whose trigger character(s) appear in the Step 2 text, emit **one** additional string applying that family's alternate mapping on top of the primary mapping (at most 4 total strings per string/token — deterministic $O(n)$, never Cartesian cross-products):
     1. **Serbian/Croatian/Bosnian `đ`/`ђ -> d`:** Triggered if Step 2 text contains `đ` or `ђ`. Maps every `đ`/`ђ` -> `d` (e.g., `Đorđe Petrović` -> primary `djordje petrovic`, alternate `dorde petrovic`).
-    2. **Macedonian `ѓ -> g`, `ќ -> k`:** Triggered if Step 2 text contains `ѓ` or `ќ`. Maps every `ѓ -> g` and `ќ -> k` (e.g., `к\u0301ерка` -> primary `kjerka`, alternate `kerka`).
+    2. **Macedonian `ѓ -> g`, `ќ -> k`:** Triggered if Step 2 text contains `ѓ` or `ќ`. Maps every `ѓ -> g` and `ќ -> k` (e.g., `к\u0301ерка` or `К\u0301ерка` -> primary `kjerka`, alternate `kerka`).
     3. **Bulgarian digraphs `ж -> zh`, `ч -> ch`, `ш -> sh`, `щ -> sht`:** Triggered if Step 2 text contains Cyrillic `ж`, `ч`, `ш`, or `щ`. Maps every `ж->zh`, `ч->ch`, `ш->sh`, `щ->sht` (e.g., `Ћевапи код Жике` -> primary `cevapi kod zike`, alternate `cevapi kod zhike`).
 - **Step 5 — NFKD Decomposition & Combining-Mark Stripping (applied to every form emitted by Steps 3–4):**
   - Decompose via **NFKD** (or pure-Dart canonical map) and strip all Unicode non-spacing combining marks (`\p{Mn}`, e.g. `U+0300..U+036F`, `U+0483..U+0489`).
@@ -280,10 +280,11 @@ Apply the following **pure, deterministic, cross-platform** pipeline (no platfor
     - **Albanian:** `ç -> c`, `ë -> e`
     - **Greek:** strip monotonic `tonos` and `dialytika` (`ά -> α`, `έ -> ε`, `ή -> η`, `ί/ϊ/ΐ -> ι`, `ό -> ο`, `ύ/ϋ/ΰ -> υ`, `ώ -> ω`) and fold final sigma (`ς -> σ`).
   - Deduplicate the resulting set of forms preserving insertion order (`[primary, ...alternates]`).
-- **Step 6 — Symmetric Multi-Token Matching Predicate:**
-  - Run **both** `input` and `query` through Steps 0–5 to obtain `targetForms` and `queryForms` (each a non-empty deduplicated list of normalized strings).
-  - If `query` normalizes to an empty string, return `true` (no filter).
-  - **Match predicate:** `matches(input, query)` is `true` **iff** there exists **at least one** `qf` in `queryForms` such that, when `qf` is split on `' '` into non-empty tokens `q_1, q_2, ..., q_k`, **every** token `q_i` is a substring of **at least one** `tf` in `targetForms` (`tf.contains(q_i)`). Running both sides through Steps 0–5 guarantees symmetric bidirectional matching even for Bulgarian digraphs (e.g., `Shokolad i chay` matched by Cyrillic query `Шоколад чай`).
+- **Step 6 — Token-Level Symmetric Multi-Token Matching Predicate:**
+  - Split `input` and `query` on Unicode whitespace into non-empty raw tokens `t_1, ..., t_m` and `q_1, ..., q_k`. If `q` has zero tokens (empty/whitespace query), return `true` (no filter).
+  - Run each token independently through Steps 0–5 (`normalizeToken(tok)` -> deduplicated list of 1..4 forms, strictly $O(|\text{tok}|)$).
+  - **Match predicate:** `matches(input, query)` is `true` **iff** for **every** query token `q_i`, there exists **at least one** target token `t_j`, **at least one** `tf` in `normalizeToken(t_j)`, and **at least one** `qf` in `normalizeToken(q_i)` such that `tf.contains(qf)`.
+  - Evaluating alternates **per token on both sides** preserves strict $O(n)$ bounded form count (≤4 per token) while guaranteeing **true bidirectional symmetry** even for mixed-spelling phrases (e.g., `Шоколад чай` vs `shokolad cay` matches in **both** directions, because `Шоколад` yields `["sokolad", "shokolad"]` and `чай` yields `["cay", "chay"]` independently). Whole-string `normalize(s)` remains defined as Steps 0–5 on the full string for preview/display indexing, while multi-token `matches(input, query)` uses per-token `normalizeToken`.
 
 ### 4.2 Cyrillic -> Search-Normalized ASCII Table
 
@@ -295,9 +296,9 @@ Apply the following **pure, deterministic, cross-platform** pipeline (no platfor
 | **Macedonian Additions** | `ѓ->gj`, `ѕ->dz`, `ќ->kj`, `ѐ->e`, `ѝ->i` (plus shared `љ->lj`, `њ->nj`, `џ->dz`, `ј->j`) | Rule 2: `ѓ -> g`, `ќ -> k` |
 | **Bulgarian Additions** | `й->y`, `щ->st`, `ъ->a`, `ь->""`, `ю->yu`, `я->ya` (plus shared `ж->z`, `ч->c`, `ш->s`) | Rule 3: `ж->zh`, `ч->ch`, `ш->sh`, `щ->sht` |
 
-### 4.3 Search Normalization & Cross-Script Test Vectors (21 Cases)
+### 4.3 Search Normalization & Cross-Script Test Vectors (26 Cases)
 
-Every implementation of Erwin's search normalizer **must** pass all **21** deterministic test vectors below:
+Every implementation of Erwin's search normalizer **must** pass all **26** deterministic test vectors below (table lists whole-string `normalize(...)` forms; `expectedMatch` is evaluated via Step 6 token-level `matches(input, query)`):
 
 | # | Indexed Target (`input`) | User Query (`query`) | Normalized `targetForms` (Primary / Alternates) | Normalized `queryForms` | `expectedMatch` | Coverage |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -317,11 +318,16 @@ Every implementation of Erwin's search normalizer **must** pass all **21** deter
 | 14 | `Македонска кујна` | `kujna` | `["makedonska kujna"]` | `["kujna"]` | `true` | Macedonian Cyrillic -> Latin search |
 | 15 | `Ѓорче ѕвезда ќерка` | `gjorce dzvezda kjerka` | `["gjorce dzvezda kjerka", "gorce dzvezda kerka", "gjorche dzvezda kjerka"]` | `["gjorce dzvezda kjerka"]` | `true` | Macedonian primary (`ѓ`, `ѕ`, `ќ`) + independent Rule 2 & Rule 3 forms |
 | 16 | `Ѓорче ѕвезда ќерка` | `gorce kerka` | `["gjorce dzvezda kjerka", "gorce dzvezda kerka", "gjorche dzvezda kjerka"]` | `["gorce kerka"]` | `true` | Rule 2 Macedonian uniform alternate (`ѓ -> g`, `ќ -> k`) direct match |
-| 17 | `к\u0301ерка и сѐ` (NFD `к` + `U+0301`, `ѐ`) | `kjerka se` | `["kjerka i se", "kerka i se"]` | `["kjerka se"]` | `true` | Step 0 NFC equivalence (`к` + `U+0301` == `ќ` -> `kj`) + Step 3 `ѐ -> e` |
+| 17 | `к\u0301ерка и сѐ` (NFD `к` + `U+0301`, `ѐ`) | `kjerka se` | `["kjerka i se", "kerka i se"]` | `["kjerka se"]` | `true` | Step 2 NFC equivalence (`к` + `U+0301` == `ќ` -> `kj`) + Step 3 `ѐ -> e` |
 | 18 | `Щастлив юли ябълка` | `shtastliv yuli yabalka` | `["stastliv yuli yabalka", "shtastliv yuli yabalka"]` | `["shtastliv yuli yabalka"]` | `true` | Bulgarian-specific letters (`щ`, `ю`, `я`, `ъ`) + Rule 3 `щ->sht` |
 | 19 | `Шоколад и чай` | `shokolad chay` | `["sokolad i cay", "shokolad i chay"]` | `["shokolad chay"]` | `true` | Bulgarian forward Cyrillic -> Latin digraph match (`ш->sh`, `ч->ch`, `й->y`) |
 | 20 | `Shokolad i chay` | `Шоколад чай` | `["shokolad i chay"]` | `["sokolad cay", "shokolad chay"]` | `true` | Bulgarian reverse Latin target -> Cyrillic query symmetric match (Step 6) |
-| 21 | `Ćevapi kod Žike` | `burek` | `["cevapi kod zike"]` | `["burek"]` | `false` | Negative non-match control |
+| 21 | `Ćevapi kod Žike` | `burek` | `["cevapi kod zike"]` | `["burek"]` | `false` | Single-token negative non-match control |
+| 22 | `К\u0301ерка` (uppercase NFD `К` + `U+0301`) | `Ќерка` (precomposed `U+040C`) | `["kjerka", "kerka"]` | `["kjerka", "kerka"]` | `true` | Step 1 case fold before Step 2 combining-sequence fold: uppercase decomposed `К\u0301` matches precomposed `Ќ` identically |
+| 23 | `и\u0300 сѐ` (NFD `и` + `U+0300`, `ѐ`) | `ѝ se` (precomposed `U+045D`) | `["i se"]` | `["i se"]` | `true` | Decomposed `и` + `U+0300` matches precomposed Macedonian/Bulgarian `ѝ` (`U+045D` -> `i`) |
+| 24 | `Шоколад чай` | `shokolad cay` | `["sokolad cay", "shokolad chay"]` | `["shokolad cay"]` | `true` | Mixed-spelling forward match (token-level Step 6: `Шоколад` -> `shokolad`, `чай` -> `cay`) |
+| 25 | `Shokolad cay` | `Шоколад чай` | `["shokolad cay"]` | `["sokolad cay", "shokolad chay"]` | `true` | Mixed-spelling reverse match (token-level Step 6 guarantees bidirectional symmetry) |
+| 26 | `Çaj dhe ëmbëlsirë` | `caj burek` | `["caj dhe embelsire"]` | `["caj burek"]` | `false` | Multi-token negative control (verifies AND across query tokens; rejects accidental OR) |
 
 ---
 
@@ -348,7 +354,7 @@ Every implementation of Erwin's search normalizer **must** pass all **21** deter
 
 Add **strictly one verified pack at a time** (or at most 2–3 closely related owner-reviewed packs per PR, splitting larger waves into separate PRs):
 
-1. **Wave 1 (Ex-YU Latin & Script/Region Aliases):** `hr` (Croatian), `bs` (Bosnian), plus verified Montenegrin (`cnr` / `sr-ME` -> `sr-Latn` / `sr-Cyrl` with `regionCode: ME` -> `EUR`) and Bosnian Cyrillic (`bs-Cyrl` -> `sr` with `regionCode: BA` -> `BAM`) routing.
+1. **Wave 1 (Ex-YU Latin & Script/Region Aliases):** `hr` (Croatian), `bs` (Bosnian), plus Step 2a verified Montenegrin (`cnr`, `cnr-Latn`, and scriptless `sr-ME` -> `sr-Latn`; `cnr-Cyrl` -> `sr`; with `regionCode: ME` -> `EUR`, evaluated before Step 2b region stripping; `sr-Latn-ME`/`sr-Cyrl-ME` already resolve in Phase A via Step 2b) and Bosnian Cyrillic (`bs-Cyrl` -> `sr` with `regionCode: BA` -> `BAM`) routing.
 2. **Wave 2 (4-Form Slavic & South Cyrillic):** `sl` (Slovenian — validates 4-form `one/two/few/other` pluralization and Unicode minus `\u2212`), `mk` (Macedonian), `bg` (Bulgarian — validates NBSP grouping, `EUR` default, and legacy `BGN` formatting).
 3. **Wave 3 (Non-Slavic Balkan):** `sq` (Albanian — with `sq-XK -> EUR` vs `sq-AL -> ALL`), `ro` (Romanian — validates `one/few/other` with `de` and `0` -> `few` vs `=0` override), `el` (Greek — validates Greek typography and tonos/final-sigma search folding).
 
@@ -360,7 +366,7 @@ A locale pack may only be added to `ErwinApp.supportedLocales` and the Profile l
 - [ ] **Zero Placeholder Mismatches:** Every `{placeholder}` name and type in the translated string matches `app_en.arb` metadata (`@key.placeholders`) exactly.
 - [ ] **ICU Syntax & Rendered-Output Plural Assertions:** `flutter gen-l10n` succeeds with zero warnings/errors, and unit tests **assert the exact rendered string / selected plural form** across boundary counts (`0, 1, 2, 3, 4, 5, 11, 12, 14, 19, 20, 21, 22, 100, 101, 102, 103, 104, 111`) for the locale's CLDR rule (never merely calling getters without asserting output). For Romanian (`ro`), include both a `=0`-override key and a fixture without `=0` to verify CLDR bare `0` selects `few` independently of `other`.
 - [ ] **`FormatService` Unit Tests:** Exact string assertions for currency (`RSD` and `ALL` with explicit `decimalDigits: 2`, `EUR`, and the locale's local currency), decimal separator, thousands separator (`.` vs `\u00A0` vs `,`), negative sign (`-` vs `\u2212` for `hr`/`sl`), trailing-dot date format, U+202F native skeleton handling, and hour-cycle precedence (§3.2, including `bg` compact `HH:mm` vs native `DateFormat.Hm('bg')`).
-- [ ] **Unicode Search Normalization Tests:** All applicable test vectors from §4.3 (21 vectors including NFC/NFD equivalence, `ѐ`/`ѝ`, diacritics, independent uniform alternates, symmetric multi-token matching, and cross-script Cyrillic/Latin/Greek) pass.
+- [ ] **Unicode Search Normalization Tests:** All applicable test vectors from §4.3 (26 vectors including uppercase & lowercase NFC/NFD equivalence, `ѐ`/`ѝ`, diacritics, independent uniform alternates, token-level bidirectional symmetry including mixed-spelling pairs, multi-token negative AND control, and cross-script Cyrillic/Latin/Greek) pass.
 - [ ] **Layout Overflow Widget Tests (String Expansion Resilience):** Slavic, Greek, Romanian, and German-length UI copy expands **30–40%** over English. Widget smoke tests render the navigation shell and key screens in the new locale at:
   - **Standard mobile:** `390dp` width × `1.3x` `TextScaler.linear(1.3)`
   - **Narrow mobile:** `360dp` width × `1.3x` `TextScaler.linear(1.3)`
