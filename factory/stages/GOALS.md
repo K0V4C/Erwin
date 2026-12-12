@@ -1,8 +1,8 @@
 # Erwin Pre-Review Goal Checklist (GOALS.md)
 
 The cheap `critic` agent (`claude-haiku-5.5`) evaluates every passing build against this
-concrete checklist **before** the expensive 3-model review panel (`gemini-4-neon`,
-`gemini-4-argon`, `gpt-6.2-sol`) is invoked.
+concrete checklist **before** the 4-model review panel (`gemini-4-neon`,
+`gemini-4-argon`, `gpt-6.2-sol`, `claude-haiku-5.5`) is invoked.
 
 ## Mandatory Goals
 
