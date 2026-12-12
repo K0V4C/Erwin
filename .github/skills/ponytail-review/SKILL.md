@@ -101,7 +101,7 @@ Lists findings, changes no code.
 
 ## Erwin Guardrails
 
-- This skill complements interactive review and never replaces Erwin's deterministic `./factory/bin/gate`, `./factory/checks.sh`, or mandatory 3-model parallel review panel (`gemini`, `opus`, `sol`).
+- This skill complements interactive review and never replaces Erwin's deterministic `./factory/bin/gate`, `./factory/checks.sh`, or mandatory 4-model parallel review panel (`gemini`, `argon`, `sol`, `haiku`).
 - Reports findings without modifying code; any follow-up fixes must follow Erwin's isolated git worktree, PR, and `protected_paths` rules.
 - In Erwin, an untracked `shortcut:` (or older `ponytail:`) comment missing a `factory/backlog.md` reference or GitHub Issue (`#<issue>`) is a finding, not a decision.
 - Even a tracked `shortcut:` comment exempts only the documented tradeoff itself -- never independently actionable correctness, security, data-loss, accessibility, or missing-required-test findings.

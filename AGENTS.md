@@ -28,7 +28,7 @@ factory/
   factory.yaml                    Open Factory Spec (v0.1) declarative blueprint
   stages/*.md                     Blueprint stage prompt contracts + GOALS.md (pre-review critic checklist)
   benchmarks/erwin-core/          OFS reproducible mini-benchmark suite pinned to commit SHAs
-  config.json                     Shared factory config (steps, 3-agent review_panel, spec_gate, risk_policy, pricing, budgets)
+  config.json                     Shared factory config (steps, 4-agent review_panel, spec_gate, risk_policy, pricing, budgets)
   config.local.example.json       Template for gitignored personal overrides (factory/config.local.json)
   dashboard.html                  Live Kanban + artifact viewer + token/spend dashboard UI
   checks.sh                       Deterministic quality gate (format, analyze, flutter test, factory tests)
@@ -88,7 +88,7 @@ cd app && flutter run -d linux   # or -d chrome / -d macos / -d windows
 ## Engineering Rules
 
 - Keep changes focused on the current task; do not edit unrelated files.
-- Apply Ponytail smallest-complete-change / YAGNI discipline (see `/ponytail`, `/ponytail-review`, `/ponytail-audit`, `/ponytail-debt`, `/ponytail-help`): prefer the smallest complete diff and reuse existing codebase patterns without speculative abstractions, while never cutting `./factory/checks.sh`, behavioral tests, security, accessibility, isolated worktrees, `protected_paths`, or the mandatory 3-model review panel.
+- Apply Ponytail smallest-complete-change / YAGNI discipline (see `/ponytail`, `/ponytail-review`, `/ponytail-audit`, `/ponytail-debt`, `/ponytail-help`): prefer the smallest complete diff and reuse existing codebase patterns without speculative abstractions, while never cutting `./factory/checks.sh`, behavioral tests, security, accessibility, isolated worktrees, `protected_paths`, or the mandatory 4-model review panel.
 - **Simple, straightforward changes:** Keep changes simple and straightforward; do not overcomplicate implementations.
 - **Human-readable code & naming:** Write easily human-readable code with clear, simple, non-verbose variable names; refactor touched code cleanly when it is not yet easy to read (without unrelated edits outside task scope).
 - **Minimal, high-signal comments:** Add comments only when the code itself does not already explain what it does very thoroughly (and never leave `TODO` or `FIXME` comments).

@@ -2,7 +2,7 @@
 name: intake
 description: Triages open GitHub issues or feature requests to decide whether they are valid, scopes them tightly, and classifies risk and review surfaces.
 tools: [read, search, edit]
-model: gemini-4-neon
+model: claude-haiku-5.5
 ---
 
 # Intake Agent

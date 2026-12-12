@@ -7,7 +7,7 @@ name: erwin-software-factory
 description: >-
   Issue-driven, parallel-worktree Flutter software factory for K0V4C/Erwin targeting
   Android, iOS, macOS, Linux, and Windows with prompt-injection guards,
-  scripted routing, 3-model parallel review, and automated or human-gated merges.
+  scripted routing, 4-model parallel review, and automated or human-gated merges.
 
 repositories:
   - owner: K0V4C
@@ -77,7 +77,7 @@ blueprint:
 
     build:
       worker: builder
-      inputs: spec.md, docs/decisions.md, and (on rework rounds) round-N/checks.md, round-N/critic.md, and 3-panel review-*.md comments.
+      inputs: spec.md, docs/decisions.md, and (on rework rounds) round-N/checks.md, round-N/critic.md, and 4-panel review-*.md comments.
       outputs: Commit on factory/<job-id> branch, draft/updated GitHub PR, updated docs/decisions.md (if choices made), and build.md.
       prompt:
         file: stages/build.md
@@ -110,7 +110,7 @@ blueprint:
         - stage: review
           when: Cheap pre-review critic (claude-haiku-5.5) returned PASS on all GOALS.md items.
         - stage: build
-          when: Critic returned REVISE and round < max_rounds (fix trivial gaps before 3-model panel).
+          when: Critic returned REVISE and round < max_rounds (fix trivial gaps before 4-model panel).
         - stage: approve
           when: Critic returned REVISE and round >= max_rounds (escalate to human owners).
 
@@ -118,13 +118,13 @@ blueprint:
       worker: reviewer-code
       inputs: spec.md, build.md, round-N/diff.patch, round-N/checks.md, round-N/builds.json, round-N/test-diff.json, round-N/critic.md.
       outputs: >-
-        Three fresh parallel review artifacts (review-gemini.md, review-argon.md, review-sol.md)
+        Four fresh parallel review artifacts (review-gemini.md, review-argon.md, review-sol.md, review-haiku.md)
         plus optional surface reviews (ux, ui, security) and PR comments on CHANGES.
       prompt:
         file: stages/review.md
       to:
         - stage: approve
-          when: All 3 mandatory panel reviewers (and any routed surface reviewers) returned PASS.
+          when: All 4 mandatory panel reviewers (and any routed surface reviewers) returned PASS.
         - stage: build
           when: Any reviewer returned CHANGES and round < max_rounds (comments posted back to builder).
         - stage: approve
@@ -177,6 +177,9 @@ x-erwin:
       reasoningEffort: high
     - slot: sol
       model: gpt-6.2-sol
+      reasoningEffort: high
+    - slot: haiku
+      model: claude-haiku-5.5
       reasoningEffort: high
   modelUpgradeRule:
     from: gemini-4-neon
