@@ -1,11 +1,78 @@
+import 'dart:io';
+
 import 'package:erwin/core/theme/app_theme.dart';
 import 'package:erwin/features/catalog/component_catalog_screen.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+Directory _resolveMaterialFontsDir() {
+  final String? flutterRoot = Platform.environment['FLUTTER_ROOT'];
+  if (flutterRoot != null && flutterRoot.isNotEmpty) {
+    final Directory candidate = Directory(
+      '$flutterRoot/bin/cache/artifacts/material_fonts',
+    );
+    if (candidate.existsSync()) {
+      return candidate;
+    }
+  }
+
+  Directory current = File(Platform.resolvedExecutable).parent;
+  for (int depth = 0; depth < 10; depth++) {
+    final Directory candidate = Directory(
+      '${current.path}/bin/cache/artifacts/material_fonts',
+    );
+    if (candidate.existsSync()) {
+      return candidate;
+    }
+    final Directory parent = current.parent;
+    if (parent.path == current.path) {
+      break;
+    }
+    current = parent;
+  }
+
+  throw StateError(
+    'Unable to locate Flutter SDK material_fonts directory for golden tests.',
+  );
+}
+
+Future<void> _loadMaterialFonts() async {
+  final Directory fontsDir = _resolveMaterialFontsDir();
+
+  final FontLoader roboto = FontLoader('Roboto');
+  for (final String fileName in <String>[
+    'Roboto-Regular.ttf',
+    'Roboto-Medium.ttf',
+    'Roboto-Bold.ttf',
+  ]) {
+    final File file = File('${fontsDir.path}/$fileName');
+    roboto.addFont(
+      Future<ByteData>.value(ByteData.sublistView(file.readAsBytesSync())),
+    );
+  }
+  await roboto.load();
+
+  final FontLoader materialIcons = FontLoader('MaterialIcons');
+  final File iconsFile = File('${fontsDir.path}/MaterialIcons-Regular.otf');
+  materialIcons.addFont(
+    Future<ByteData>.value(ByteData.sublistView(iconsFile.readAsBytesSync())),
+  );
+  await materialIcons.load();
+}
+
 void main() {
-  Future<void> pumpCatalog(WidgetTester tester, ThemeData theme) async {
-    tester.view.physicalSize = const Size(420, 720);
+  setUpAll(() async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await _loadMaterialFonts();
+  });
+
+  Future<void> pumpCatalog(
+    WidgetTester tester,
+    ThemeData theme,
+    Size viewport,
+  ) async {
+    tester.view.physicalSize = viewport;
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -20,10 +87,10 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('ComponentCatalogScreen renders light theme golden', (
+  testWidgets('ComponentCatalogScreen renders mobile 390x844 light golden', (
     WidgetTester tester,
   ) async {
-    await pumpCatalog(tester, AppTheme.light());
+    await pumpCatalog(tester, AppTheme.light(), const Size(390, 844));
     expect(find.text('Erwin Component Catalog'), findsOneWidget);
     await expectLater(
       find.byType(ComponentCatalogScreen),
@@ -31,14 +98,36 @@ void main() {
     );
   });
 
-  testWidgets('ComponentCatalogScreen renders dark theme golden', (
+  testWidgets('ComponentCatalogScreen renders mobile 390x844 dark golden', (
     WidgetTester tester,
   ) async {
-    await pumpCatalog(tester, AppTheme.dark());
+    await pumpCatalog(tester, AppTheme.dark(), const Size(390, 844));
     expect(find.text('Erwin Component Catalog'), findsOneWidget);
     await expectLater(
       find.byType(ComponentCatalogScreen),
       matchesGoldenFile('goldens/component_catalog_dark.png'),
+    );
+  });
+
+  testWidgets('ComponentCatalogScreen renders desktop 1280x800 light golden', (
+    WidgetTester tester,
+  ) async {
+    await pumpCatalog(tester, AppTheme.light(), const Size(1280, 800));
+    expect(find.text('Erwin Component Catalog'), findsOneWidget);
+    await expectLater(
+      find.byType(ComponentCatalogScreen),
+      matchesGoldenFile('goldens/component_catalog_desktop_light.png'),
+    );
+  });
+
+  testWidgets('ComponentCatalogScreen renders desktop 1280x800 dark golden', (
+    WidgetTester tester,
+  ) async {
+    await pumpCatalog(tester, AppTheme.dark(), const Size(1280, 800));
+    expect(find.text('Erwin Component Catalog'), findsOneWidget);
+    await expectLater(
+      find.byType(ComponentCatalogScreen),
+      matchesGoldenFile('goldens/component_catalog_desktop_dark.png'),
     );
   });
 }
