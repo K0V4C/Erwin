@@ -1,5 +1,6 @@
 import 'package:erwin/core/navigation/navigation.dart';
 import 'package:erwin/core/theme/app_theme.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -534,6 +535,88 @@ void main() {
     );
 
     testWidgets(
+      'reveals Savings when ArrowDown is pressed after wheel-scrolling sidebar to the bottom at 1024x260',
+      (WidgetTester tester) async {
+        await pumpShell(tester, size: const Size(1024, 260));
+
+        final Finder sidebarScrollFinder = find.descendant(
+          of: find.byKey(ErwinNavigationShell.desktopSidebarKey),
+          matching: find.byType(SingleChildScrollView),
+        );
+        expect(sidebarScrollFinder, findsOneWidget);
+        final Rect viewportRect = tester.getRect(sidebarScrollFinder);
+
+        final Finder sidebarScrollableFinder = find.descendant(
+          of: sidebarScrollFinder,
+          matching: find.byType(Scrollable),
+        );
+        final ScrollableState sidebarScrollable = tester.state<ScrollableState>(
+          sidebarScrollableFinder,
+        );
+        expect(sidebarScrollable.position.maxScrollExtent, greaterThan(0.0));
+
+        Finder sidebarTile(ErwinDestination destination) {
+          return find
+              .ancestor(
+                of: find.descendant(
+                  of: find.byKey(ErwinNavigationShell.desktopSidebarKey),
+                  matching: find.text(destination.label),
+                ),
+                matching: find.byType(InkWell),
+              )
+              .first;
+        }
+
+        // Tab into sidebar (focuses Home).
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+
+        // Wheel-scroll the sidebar to the bottom without moving focus from Home.
+        final TestPointer pointer = TestPointer(1, PointerDeviceKind.mouse);
+        await tester.sendEventToBinding(pointer.hover(viewportRect.center));
+        await tester.sendEventToBinding(
+          pointer.scroll(
+            Offset(0, sidebarScrollable.position.maxScrollExtent + 200),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          sidebarScrollable.position.pixels,
+          closeTo(sidebarScrollable.position.maxScrollExtent, 0.5),
+        );
+        final Rect clippedSavingsRect = tester.getRect(
+          sidebarTile(ErwinDestination.savings),
+        );
+        expect(clippedSavingsRect.top, lessThan(viewportRect.top));
+
+        // Pressing ArrowDown moves focus from Home -> Savings, which is above
+        // the viewport and must be scrolled UP into view before Enter activates it.
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+
+        final Rect revealedSavingsRect = tester.getRect(
+          sidebarTile(ErwinDestination.savings),
+        );
+        expect(
+          revealedSavingsRect.top,
+          greaterThanOrEqualTo(viewportRect.top - 0.5),
+        );
+        expect(
+          revealedSavingsRect.bottom,
+          lessThanOrEqualTo(viewportRect.bottom + 0.5),
+        );
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(
+          find.text(ErwinDestination.savings.placeholderTitle),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
       'supports mobile keyboard traversal (Tab/Shift+Tab) and activation for FAB and bottom bar destinations',
       (WidgetTester tester) async {
         int quickAddCount = 0;
@@ -819,6 +902,41 @@ void main() {
     );
 
     testWidgets(
+      'keeps mobile NavigationBar at compact themed 68dp height when 1.5x labels fit on one line at 640x360',
+      (WidgetTester tester) async {
+        await pumpShell(tester, size: const Size(640, 360), textScale: 1.5);
+        expect(tester.takeException(), isNull);
+
+        final Finder navBarFinder = find.byType(NavigationBar);
+        final Rect navBarRect = tester.getRect(navBarFinder);
+        expect(navBarRect.height, equals(68.0));
+
+        for (final ErwinDestination destination in ErwinDestination.values) {
+          final Finder labelFinder = find.descendant(
+            of: navBarFinder,
+            matching: find.text(destination.label),
+          );
+          expect(labelFinder, findsOneWidget);
+          final Rect labelRect = tester.getRect(labelFinder);
+          expect(labelRect.top, greaterThanOrEqualTo(navBarRect.top));
+          expect(labelRect.bottom, lessThanOrEqualTo(navBarRect.bottom));
+
+          final IconData expectedIcon = destination == ErwinDestination.home
+              ? destination.selectedIcon
+              : destination.icon;
+          final Finder iconFinder = find.descendant(
+            of: navBarFinder,
+            matching: find.byIcon(expectedIcon),
+          );
+          expect(iconFinder, findsOneWidget);
+          final Rect iconRect = tester.getRect(iconFinder);
+          expect(iconRect.top, greaterThanOrEqualTo(navBarRect.top));
+          expect(iconRect.bottom, lessThanOrEqualTo(navBarRect.bottom));
+        }
+      },
+    );
+
+    testWidgets(
       'keeps compact quick-entry sheet scrollable and Close button reachable at 640x360 landscape and 1.5x scale',
       (WidgetTester tester) async {
         await pumpShell(tester, size: const Size(640, 360), textScale: 1.5);
@@ -838,6 +956,49 @@ void main() {
         final Size closeSize = tester.getSize(closeButton);
         expect(closeSize.width, greaterThanOrEqualTo(48.0));
         expect(closeSize.height, greaterThanOrEqualTo(48.0));
+
+        await tester.tap(closeButton);
+        await tester.pumpAndSettle();
+        expect(find.text('Quick entry'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'scrolls quick-entry sheet content and dismisses via Close on a short 640x220 viewport at 1.5x scale',
+      (WidgetTester tester) async {
+        await pumpShell(tester, size: const Size(640, 220), textScale: 1.5);
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.byKey(ErwinNavigationShell.mobileQuickAddKey));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        expect(find.text('Quick entry'), findsOneWidget);
+        final Finder sheetScrollableFinder = find.ancestor(
+          of: find.text('Quick entry'),
+          matching: find.byType(Scrollable),
+        );
+        expect(sheetScrollableFinder, findsOneWidget);
+
+        final ScrollableState sheetScrollable = tester.state<ScrollableState>(
+          sheetScrollableFinder,
+        );
+        expect(sheetScrollable.position.maxScrollExtent, greaterThan(0.0));
+        expect(sheetScrollable.position.pixels, equals(0.0));
+
+        final Finder closeButton = find.widgetWithText(FilledButton, 'Close');
+        expect(closeButton, findsOneWidget);
+
+        await tester.drag(sheetScrollableFinder, const Offset(0, -200));
+        await tester.pumpAndSettle();
+        expect(sheetScrollable.position.pixels, greaterThan(0.0));
+
+        final Rect sheetViewport = tester.getRect(sheetScrollableFinder);
+        final Rect closeRect = tester.getRect(closeButton);
+        expect(closeRect.top, greaterThanOrEqualTo(sheetViewport.top - 0.5));
+        expect(closeRect.bottom, lessThanOrEqualTo(sheetViewport.bottom + 0.5));
+        expect(closeRect.width, greaterThanOrEqualTo(48.0));
+        expect(closeRect.height, greaterThanOrEqualTo(48.0));
 
         await tester.tap(closeButton);
         await tester.pumpAndSettle();

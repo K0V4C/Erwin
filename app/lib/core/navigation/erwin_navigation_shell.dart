@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:erwin/core/navigation/erwin_destination.dart';
 import 'package:erwin/core/navigation/erwin_destination_placeholder.dart';
 import 'package:erwin/core/theme/app_theme.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -177,19 +178,33 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
     double availableWidth,
   ) {
     final TextScaler rawScaler = MediaQuery.textScalerOf(context);
-    if (rawScaler.scale(12.0) <= 12.0) {
+    if (rawScaler.scale(1.0) <= 1.0) {
       return null;
     }
 
     final ThemeData theme = Theme.of(context);
-    final double baseHeight = theme.navigationBarTheme.height ?? 68.0;
+    final NavigationBarThemeData navigationBarTheme = NavigationBarTheme.of(
+      context,
+    );
+    final double baseHeight = navigationBarTheme.height ?? 68.0;
     final TextStyle labelStyle =
-        theme.textTheme.labelMedium ?? const TextStyle(fontSize: 12.0);
+        navigationBarTheme.labelTextStyle?.resolve(const <WidgetState>{
+          WidgetState.selected,
+        }) ??
+        theme.textTheme.labelMedium!;
     final TextScaler effectiveScaler = rawScaler.clamp(maxScaleFactor: 1.3);
     final TextDirection textDirection = Directionality.of(context);
-    final double itemWidth = math.max(
-      48.0,
-      (availableWidth / ErwinDestination.values.length) - 8.0,
+    final EdgeInsets labelPadding =
+        (navigationBarTheme.labelPadding ?? const EdgeInsets.only(top: 4))
+            .resolve(textDirection);
+    final double usableRowWidth = math.max(
+      0.0,
+      availableWidth - MediaQuery.paddingOf(context).horizontal,
+    );
+    final double destinationWidth = math.max(
+      0.0,
+      (usableRowWidth / ErwinDestination.values.length) -
+          labelPadding.horizontal,
     );
 
     double maxLabelHeight = 0.0;
@@ -198,16 +213,22 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
         text: TextSpan(text: destination.label, style: labelStyle),
         textDirection: textDirection,
         textScaler: effectiveScaler,
-      )..layout(maxWidth: itemWidth);
-      maxLabelHeight = math.max(maxLabelHeight, painter.height);
+      );
+      try {
+        painter.layout(maxWidth: destinationWidth);
+        maxLabelHeight = math.max(maxLabelHeight, painter.height);
+      } finally {
+        painter.dispose();
+      }
     }
 
-    // Account for top padding (12), 32dp indicator, 4dp gap, and bottom padding (16).
-    const double nonLabelVerticalChrome = 64.0;
-    return math.max(
-      baseHeight,
-      (nonLabelVerticalChrome + maxLabelHeight).ceilToDouble(),
-    );
+    // Material 3 NavigationBar centers the 32dp indicator and padded label
+    // vertically without reserving additional outer padding.
+    const double indicatorHeight = 32.0;
+    final double requiredHeight =
+        (indicatorHeight + labelPadding.vertical + maxLabelHeight)
+            .ceilToDouble();
+    return requiredHeight > baseHeight ? requiredHeight : null;
   }
 
   Map<ShortcutActivator, VoidCallback> _shortcutBindings() {
@@ -378,25 +399,49 @@ class _ErwinDesktopSidebarState extends State<_ErwinDesktopSidebar> {
     super.dispose();
   }
 
-  void _focusIndex(
-    int targetIndex, {
-    required ScrollPositionAlignmentPolicy alignmentPolicy,
-  }) {
+  void _focusIndex(int targetIndex) {
     final FocusNode targetNode = _itemFocusNodes[targetIndex];
     targetNode.requestFocus();
     final BuildContext? targetContext = targetNode.context;
-    if (targetContext != null && targetContext.mounted) {
-      Scrollable.ensureVisible(targetContext, alignmentPolicy: alignmentPolicy);
+    if (targetContext == null || !targetContext.mounted) {
+      return;
+    }
+
+    final RenderObject? renderObject = targetContext.findRenderObject();
+    final ScrollableState? scrollable = Scrollable.maybeOf(targetContext);
+    final RenderAbstractViewport? viewport = renderObject != null
+        ? RenderAbstractViewport.maybeOf(renderObject)
+        : null;
+    if (renderObject == null || scrollable == null || viewport == null) {
+      Scrollable.ensureVisible(targetContext);
+      return;
+    }
+
+    final double currentPixels = scrollable.position.pixels;
+    final double revealStartOffset = viewport
+        .getOffsetToReveal(renderObject, 0.0)
+        .offset;
+    final double revealEndOffset = viewport
+        .getOffsetToReveal(renderObject, 1.0)
+        .offset;
+
+    if (currentPixels > revealStartOffset) {
+      Scrollable.ensureVisible(
+        targetContext,
+        alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+      );
+    } else if (currentPixels < revealEndOffset) {
+      Scrollable.ensureVisible(
+        targetContext,
+        alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+      );
     }
   }
 
   void _moveFocus(int currentIndex, int delta) {
     final int count = _itemFocusNodes.length;
     final int nextIndex = (currentIndex + delta + count) % count;
-    final ScrollPositionAlignmentPolicy policy = nextIndex < currentIndex
-        ? ScrollPositionAlignmentPolicy.keepVisibleAtStart
-        : ScrollPositionAlignmentPolicy.keepVisibleAtEnd;
-    _focusIndex(nextIndex, alignmentPolicy: policy);
+    _focusIndex(nextIndex);
   }
 
   @override
@@ -492,16 +537,9 @@ class _ErwinDesktopSidebarState extends State<_ErwinDesktopSidebar> {
                           ),
                           onMoveUp: () => _moveFocus(index, -1),
                           onMoveDown: () => _moveFocus(index, 1),
-                          onMoveHome: () => _focusIndex(
-                            0,
-                            alignmentPolicy: ScrollPositionAlignmentPolicy
-                                .keepVisibleAtStart,
-                          ),
-                          onMoveEnd: () => _focusIndex(
-                            ErwinDestination.values.length - 1,
-                            alignmentPolicy:
-                                ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-                          ),
+                          onMoveHome: () => _focusIndex(0),
+                          onMoveEnd: () =>
+                              _focusIndex(ErwinDestination.values.length - 1),
                         ),
                       ],
                     ],
