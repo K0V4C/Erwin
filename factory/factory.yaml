@@ -116,7 +116,7 @@ blueprint:
       worker: reviewer-code
       inputs: spec.md, build.md, round-N/diff.patch, round-N/checks.md, round-N/builds.json, round-N/test-diff.json, round-N/critic.md.
       outputs: >-
-        Three fresh parallel review artifacts (review-gemini.md, review-opus.md, review-sol.md)
+        Three fresh parallel review artifacts (review-gemini.md, review-argon.md, review-sol.md)
         plus optional surface reviews (ux, ui, security) and PR comments on CHANGES.
       prompt:
         file: stages/review.md
@@ -170,8 +170,8 @@ x-erwin:
     - slot: gemini
       model: gemini-4-neon
       reasoningEffort: high
-    - slot: opus
-      model: claude-opus-5.5
+    - slot: argon
+      model: gemini-4-argon
       reasoningEffort: high
     - slot: sol
       model: gpt-6.2-sol

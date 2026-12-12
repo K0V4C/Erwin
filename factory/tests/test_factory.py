@@ -365,7 +365,7 @@ class FactoryRouteTests(unittest.TestCase):
             models_by_slot,
             {
                 "gemini": "gemini-4-neon",
-                "opus": "claude-opus-5.5",
+                "argon": "gemini-4-argon",
                 "sol": "gpt-6.2-sol",
             },
         )
@@ -384,11 +384,11 @@ class FactoryRouteTests(unittest.TestCase):
             models_by_slot,
             {
                 "gemini": "gemini-4-neon",
-                "opus": "claude-opus-5.5",
+                "argon": "gemini-4-argon",
                 "sol": "gpt-6.2-sol",
                 "ux": "claude-sonnet-5.5",
                 "ui": "claude-haiku-5.5",
-                "security": "claude-opus-5.5",
+                "security": "gemini-4-argon",
             },
         )
 
@@ -405,7 +405,7 @@ class FactoryRouteTests(unittest.TestCase):
             self.assertEqual(data["risk"], "high")
             self.assertEqual(data["next_action"], "run_pipeline")
             self.assertIn("gemini", data["reviewers"])
-            self.assertIn("opus", data["reviewers"])
+            self.assertIn("argon", data["reviewers"])
             self.assertIn("sol", data["reviewers"])
             self.assertIn("ux", data["reviewers"])
             self.assertNotIn("security", data["reviewers"])
@@ -517,7 +517,7 @@ class FactoryLifecycleTests(unittest.TestCase):
             self.assertEqual(r1.returncode, 0, r1.stderr)
             self.assertFalse(json.loads(r1.stdout)["complete"])
 
-            r2 = run_script("job", "--repo", str(repo), "record-review", "001-hello", "opus", "PASS")
+            r2 = run_script("job", "--repo", str(repo), "record-review", "001-hello", "argon", "PASS")
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertFalse(json.loads(r2.stdout)["complete"])
 
