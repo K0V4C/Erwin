@@ -11,6 +11,8 @@ lib/
   main.dart                 Entrypoint (calls runApp(const ErwinApp()))
   app.dart                  Root MaterialApp shell and routing setup
   core/
+    cloud/                  Provider-neutral cloud service contracts, DTOs, client boundary, offline adapters & registry
+    domain/                 Pure immutable domain primitives (EntityId, CurrencyCode, Money, LocalDate, PeriodInterval)
     navigation/             Adaptive 5-destination mobile & desktop shell + master/detail layout
     theme/app_theme.dart    Centralized light/dark ThemeData and design tokens
     widgets/                Reusable Material 3 UI primitives (cards, headers, state views)
@@ -22,6 +24,7 @@ lib/
 - Keep feature code isolated under `app/lib/features/<feature>/` (data, domain, presentation).
 - Shared UI tokens and reusable primitives live under `app/lib/core/`.
 - Do not mix UI widgets with direct I/O or persistence calls; inject repositories/services so logic is unit-testable.
+- Feature code consumes optional cloud capabilities exclusively through injected `app/lib/core/cloud/` interfaces (`CloudAuthService`, `CloudSyncService`, `CloudSharedBudgetService`, `CloudPushService`, `CloudMarketProxyService`, `CloudBankingProxyService`) rather than direct cloud SDKs or network sockets.
 - **Compliance boundary (no live trading / no illegal facilitation):** Never implement live trading, live buying, or live selling of stocks or cryptocurrencies — whether directly or through external integrations (for example, brokerage, exchange, wallet-execution, or order-routing APIs) — and never implement capabilities that facilitate illegal activities. Investment modules under `app/lib/features/` remain strictly informational/read-only tracking and analytics (optional user-configured read-only market-data feeds only, per `docs/product-spec.md` Section 4.7).
 
 ## Cross-Platform Sharing, Simplicity & Test Separation

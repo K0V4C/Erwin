@@ -1,0 +1,465 @@
+import '../../domain/domain.dart';
+
+/// Maximum allowed nesting depth for JSON sync payloads.
+const int maxJsonPayloadDepth = 16;
+
+/// Redaction placeholder used in `toString()` outputs for secrets and tokens.
+const String redactedValue = '[REDACTED]';
+
+final RegExp _utcIsoTimestampPattern = RegExp(
+  r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$',
+);
+
+final RegExp _printableAsciiPattern = RegExp(r'^[\x20-\x7E]+$');
+final RegExp _whitespacePattern = RegExp(r'\s');
+
+bool hasControlChars(String value) {
+  for (var i = 0; i < value.length; i++) {
+    final code = value.codeUnitAt(i);
+    if (code < 0x20 || code == 0x7F) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hasHeaderInjectionChars(String value) => hasControlChars(value);
+
+String? validateCorrelationId(
+  String? value, {
+  String fieldName = 'correlationId',
+}) {
+  if (value == null) {
+    return null;
+  }
+  if (value.isEmpty ||
+      value.length > 128 ||
+      !_printableAsciiPattern.hasMatch(value)) {
+    throw FormatException(
+      '$fieldName must be 1..128 printable ASCII characters.',
+    );
+  }
+  return value;
+}
+
+String? sanitizeCorrelationId(String? raw) {
+  if (raw == null) {
+    return null;
+  }
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty ||
+      trimmed.length > 128 ||
+      !_printableAsciiPattern.hasMatch(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+Map<String, Object?> requireJsonMap(Object? json, String context) {
+  if (json is! Map<Object?, Object?>) {
+    throw FormatException(
+      'Expected a JSON object for $context, got ${json.runtimeType}.',
+    );
+  }
+  final result = <String, Object?>{};
+  for (final entry in json.entries) {
+    final key = entry.key;
+    if (key is! String) {
+      throw FormatException(
+        'Expected String keys in $context, got ${key.runtimeType}.',
+      );
+    }
+    result[key] = entry.value;
+  }
+  return result;
+}
+
+String requireString(
+  Map<String, Object?> map,
+  String key, {
+  bool allowEmpty = false,
+}) {
+  final value = map[key];
+  if (value is! String) {
+    throw FormatException(
+      'Field "$key" must be a String, got ${value.runtimeType}.',
+    );
+  }
+  if (!allowEmpty && value.trim().isEmpty) {
+    throw FormatException('Field "$key" must not be empty.');
+  }
+  return value;
+}
+
+String? optionalString(
+  Map<String, Object?> map,
+  String key, {
+  bool allowEmpty = false,
+}) {
+  final value = map[key];
+  if (value == null) {
+    return null;
+  }
+  if (value is! String) {
+    throw FormatException(
+      'Field "$key" must be a String when present, got ${value.runtimeType}.',
+    );
+  }
+  if (!allowEmpty && value.trim().isEmpty) {
+    throw FormatException('Field "$key" must not be empty when present.');
+  }
+  return value;
+}
+
+int requireInt(Map<String, Object?> map, String key, {int? min, int? max}) {
+  final value = map[key];
+  if (value is! int) {
+    throw FormatException(
+      'Field "$key" must be an int, got ${value.runtimeType}.',
+    );
+  }
+  if (min != null && value < min) {
+    throw FormatException('Field "$key" must be >= $min (got $value).');
+  }
+  if (max != null && value > max) {
+    throw FormatException('Field "$key" must be <= $max (got $value).');
+  }
+  return value;
+}
+
+int? optionalInt(Map<String, Object?> map, String key, {int? min, int? max}) {
+  final value = map[key];
+  if (value == null) {
+    return null;
+  }
+  return requireInt(map, key, min: min, max: max);
+}
+
+bool requireBool(Map<String, Object?> map, String key) {
+  final value = map[key];
+  if (value is! bool) {
+    throw FormatException(
+      'Field "$key" must be a bool, got ${value.runtimeType}.',
+    );
+  }
+  return value;
+}
+
+List<Object?> requireJsonList(Map<String, Object?> map, String key) {
+  final value = map[key];
+  if (value is! List<Object?>) {
+    throw FormatException(
+      'Field "$key" must be a JSON array, got ${value.runtimeType}.',
+    );
+  }
+  return value;
+}
+
+List<String> requireStringList(
+  Map<String, Object?> map,
+  String key, {
+  bool allowEmptyItems = false,
+}) {
+  final rawList = requireJsonList(map, key);
+  final result = <String>[];
+  for (var i = 0; i < rawList.length; i++) {
+    final item = rawList[i];
+    if (item is! String) {
+      throw FormatException(
+        'Field "$key[$i]" must be a String, got ${item.runtimeType}.',
+      );
+    }
+    if (!allowEmptyItems && item.trim().isEmpty) {
+      throw FormatException('Field "$key[$i]" must not be empty.');
+    }
+    result.add(item);
+  }
+  return List<String>.unmodifiable(result);
+}
+
+T requireEnum<T extends Enum>(
+  Map<String, Object?> map,
+  String key,
+  List<T> values,
+) {
+  final raw = requireString(map, key);
+  for (final value in values) {
+    if (value.name == raw) {
+      return value;
+    }
+  }
+  throw FormatException('Unknown value "$raw" for field "$key".');
+}
+
+String formatUtcTimestamp(DateTime value) => value.toUtc().toIso8601String();
+
+DateTime parseUtcTimestamp(Object? json, String fieldName) {
+  if (json is! String) {
+    throw FormatException(
+      'Field "$fieldName" must be an ISO-8601 UTC timestamp String, '
+      'got ${json.runtimeType}.',
+    );
+  }
+  if (!_utcIsoTimestampPattern.hasMatch(json)) {
+    throw FormatException(
+      'Field "$fieldName" must include an explicit timezone offset (Z or ±HH:MM).',
+    );
+  }
+  try {
+    return DateTime.parse(json).toUtc();
+  } on FormatException {
+    throw FormatException(
+      'Field "$fieldName" is not a valid ISO-8601 date-time.',
+    );
+  }
+}
+
+DateTime? parseOptionalUtcTimestamp(Map<String, Object?> map, String key) {
+  final value = map[key];
+  if (value == null) {
+    return null;
+  }
+  return parseUtcTimestamp(value, key);
+}
+
+Map<String, Object?> moneyToJson(Money money) => <String, Object?>{
+  'minorUnits': money.minorUnits,
+  'currency': money.currency.toJson(),
+};
+
+Money moneyFromJson(Object? json, String fieldName) {
+  final map = requireJsonMap(json, fieldName);
+  final minorUnits = requireInt(map, 'minorUnits');
+  final currency = CurrencyCode.fromJson(map['currency']);
+  return Money(minorUnits: minorUnits, currency: currency);
+}
+
+void validateNonEmptyString(String value, String fieldName) {
+  if (value.trim().isEmpty) {
+    throw FormatException('$fieldName must not be empty.');
+  }
+}
+
+void validateSecretToken(String value, String fieldName) {
+  if (value.trim().isEmpty || hasHeaderInjectionChars(value)) {
+    throw FormatException(
+      '$fieldName must be non-empty and must not contain control characters.',
+    );
+  }
+}
+
+Uri validateHttpsUri(
+  Uri uri, {
+  required String fieldName,
+  bool allowQuery = false,
+  bool allowFragment = false,
+}) {
+  final raw = uri.toString();
+  if (hasControlChars(raw)) {
+    throw FormatException('$fieldName must not contain control characters.');
+  }
+  if (!uri.isScheme('https')) {
+    throw FormatException('$fieldName must use the https scheme.');
+  }
+  if (uri.host.isEmpty || _whitespacePattern.hasMatch(uri.host)) {
+    throw FormatException('$fieldName must have a valid host.');
+  }
+  if (uri.userInfo.isNotEmpty) {
+    throw FormatException('$fieldName must not embed userInfo credentials.');
+  }
+  if (!allowQuery && uri.hasQuery) {
+    throw FormatException('$fieldName must not contain query parameters.');
+  }
+  if (!allowFragment && uri.hasFragment) {
+    throw FormatException('$fieldName must not contain a fragment.');
+  }
+  final lowerPath = uri.path.toLowerCase();
+  if (uri.pathSegments.contains('..') ||
+      lowerPath.contains('..') ||
+      lowerPath.contains('%2e') ||
+      uri.path.contains(r'\')) {
+    throw FormatException(
+      '$fieldName must not contain path traversal segments.',
+    );
+  }
+  return uri;
+}
+
+Uri parseHttpsUri(
+  Object? json, {
+  required String fieldName,
+  bool allowQuery = false,
+  bool allowFragment = false,
+}) {
+  if (json is! String || json.trim().isEmpty) {
+    throw FormatException('$fieldName must be a non-empty HTTPS URI string.');
+  }
+  if (hasControlChars(json)) {
+    throw FormatException('$fieldName must not contain control characters.');
+  }
+  final lowerRaw = json.toLowerCase();
+  if (json.contains('..') || lowerRaw.contains('%2e') || json.contains(r'\')) {
+    throw FormatException(
+      '$fieldName must not contain path traversal segments.',
+    );
+  }
+  final uri = Uri.tryParse(json);
+  if (uri == null) {
+    throw FormatException('$fieldName is not a valid URI.');
+  }
+  return validateHttpsUri(
+    uri,
+    fieldName: fieldName,
+    allowQuery: allowQuery,
+    allowFragment: allowFragment,
+  );
+}
+
+String validateRelativeApiPath(String path, {required String fieldName}) {
+  if (path.isEmpty || !path.startsWith('/')) {
+    throw FormatException(
+      '$fieldName must be a non-empty path starting with "/".',
+    );
+  }
+  if (hasControlChars(path)) {
+    throw FormatException('$fieldName must not contain control characters.');
+  }
+  final lower = path.toLowerCase();
+  if (path.contains('//') ||
+      path.contains('://') ||
+      path.contains(r'\') ||
+      path.contains('..') ||
+      lower.contains('%2e') ||
+      path.contains('?') ||
+      path.contains('#')) {
+    throw FormatException(
+      '$fieldName contains forbidden path characters or traversal.',
+    );
+  }
+  return path;
+}
+
+String redactUriForLogs(Uri uri) =>
+    '${uri.scheme}://${uri.authority}${uri.path}';
+
+Map<String, Object?> freezeJsonPayload(
+  Map<String, Object?> payload, {
+  int maxDepth = maxJsonPayloadDepth,
+}) {
+  final frozen = _freezeJsonValue(payload, 0, maxDepth);
+  return frozen! as Map<String, Object?>;
+}
+
+Object? _freezeJsonValue(Object? value, int depth, int maxDepth) {
+  if (depth > maxDepth) {
+    throw FormatException(
+      'JSON payload exceeds maximum nesting depth of $maxDepth.',
+    );
+  }
+  if (value == null || value is bool || value is int || value is String) {
+    return value;
+  }
+  if (value is double) {
+    if (!value.isFinite) {
+      throw const FormatException(
+        'JSON payload must not contain NaN or Infinity.',
+      );
+    }
+    return value;
+  }
+  if (value is List<Object?>) {
+    final items = <Object?>[
+      for (final item in value) _freezeJsonValue(item, depth + 1, maxDepth),
+    ];
+    return List<Object?>.unmodifiable(items);
+  }
+  if (value is Map<Object?, Object?>) {
+    final result = <String, Object?>{};
+    for (final entry in value.entries) {
+      final key = entry.key;
+      if (key is! String) {
+        throw FormatException(
+          'JSON payload map keys must be String, got ${key.runtimeType}.',
+        );
+      }
+      result[key] = _freezeJsonValue(entry.value, depth + 1, maxDepth);
+    }
+    return Map<String, Object?>.unmodifiable(result);
+  }
+  throw FormatException(
+    'Unsupported JSON payload value type: ${value.runtimeType}.',
+  );
+}
+
+bool listEquals<T>(List<T> a, List<T> b) {
+  if (identical(a, b)) {
+    return true;
+  }
+  if (a.length != b.length) {
+    return false;
+  }
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool mapEquals<K, V>(Map<K, V> a, Map<K, V> b) {
+  if (identical(a, b)) {
+    return true;
+  }
+  if (a.length != b.length) {
+    return false;
+  }
+  for (final entry in a.entries) {
+    if (!b.containsKey(entry.key) || b[entry.key] != entry.value) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool deepJsonEquals(Object? a, Object? b) {
+  if (identical(a, b)) {
+    return true;
+  }
+  if (a is List<Object?> && b is List<Object?>) {
+    if (a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (!deepJsonEquals(a[i], b[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a is Map<String, Object?> && b is Map<String, Object?>) {
+    if (a.length != b.length) {
+      return false;
+    }
+    for (final entry in a.entries) {
+      if (!b.containsKey(entry.key) ||
+          !deepJsonEquals(entry.value, b[entry.key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return a == b;
+}
+
+int deepJsonHash(Object? value) {
+  if (value is List<Object?>) {
+    return Object.hashAll(value.map(deepJsonHash));
+  }
+  if (value is Map<String, Object?>) {
+    final sortedKeys = value.keys.toList()..sort();
+    return Object.hashAll(
+      sortedKeys.map((key) => Object.hash(key, deepJsonHash(value[key]))),
+    );
+  }
+  return value.hashCode;
+}
