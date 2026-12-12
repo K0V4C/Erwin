@@ -1,6 +1,6 @@
 ---
 name: factory
-description: Orchestrate Erwin software factory jobs using Open Factory Spec (factory/factory.yaml), deterministic scripts, isolated git worktrees, multi-platform validation, mandatory 3-model parallel review, checkpointing, and token/spend tracking.
+description: Orchestrate Erwin software factory jobs using Open Factory Spec (factory/factory.yaml), deterministic scripts, isolated git worktrees, multi-platform validation, mandatory 4-model parallel review, checkpointing, and token/spend tracking.
 ---
 
 # Erwin Software Factory Orchestrator
@@ -23,9 +23,12 @@ You are the **Foreman** orchestrator for Erwin's software factory (`factory/fact
 2. **Resolve every step's model/effort dynamically** via `./factory/bin/job step-config <step>` so shared `factory/config.json` and personal `factory/config.local.json` overrides always take effect.
 3. **Record stage spans** via `./factory/bin/job record-span <job-id> <stage> start|end` around every stage so token and USD spend are accurately attributed in the dashboard.
 4. **Never run reviewers on a failing build or failing checks.** Always run `./factory/bin/gate <job-id>` first.
-5. **Always run all 3 fresh parallel review panel agents** (`gemini`, `opus`, `sol`) from `factory/config.json -> review_panel`. All 3 must agree (`PASS`) to advance.
+5. **Always run all 4 fresh parallel review panel agents** (`gemini`, `argon`, `sol`, `haiku`) from `factory/config.json -> review_panel`. All 4 must agree (`PASS`) to advance.
 6. **Never write product code yourself.** Delegate implementation to `builder` inside the job's isolated git worktree.
 7. **Parallel Worktrees & Serialized Merges:** Up to `concurrency` (default `6`, overridable in `factory/config.local.json`) independent tasks may run **in parallel**, each strictly inside its **own isolated git worktree** (`../Erwin-worktrees/<job-id>` on branch `factory/<job-id>`). Check `./factory/bin/worktree slots` and `./factory/bin/worktree conflicts` before dispatching overlapping work, **serialize merges to `main` one at a time** (`sync` -> re-`gate` -> `merge-pr` -> `worktree remove <job-id> --delete-branch`), and always enforce `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`).
+8. **UI PR Screenshots vs. Local Design References:** For any `ui`-surface job **or** unflagged visual/layout change in `app/`, ensure up-to-date rendered screenshots of Erwin's changed UI (light/dark themes and/or affected viewports, from Flutter goldens / `./factory/bin/ui-preview --job-id <job-id> --target <worktree> --round <N>` or rendered app previews) are embedded in the published PR description via `github-pr-media` or Markdown PR image embeds — included in `build.md` (`## UI Screenshots`) before initial `./factory/bin/github create-pr <job-id>` (which pushes the branch and generates `Closes #<N>` and the factory token/cost footer), and on rework rounds after pushing (`git push`) refreshing **only the `## UI Screenshots` section** of the existing PR body (fetch via `gh pr view <pr> --json body -q .body`, preserve `Closes #<N>` and the factory cost/token footer, apply via `gh pr edit <pr> --body-file ...`; never overwrite the whole PR body with raw `build.md`), never committing stray temp files. On **every** job, the Foreman verifies the published PR head matches the reviewed commit and supplies the published PR body and relevant PR comments/linked issue discussion to `critic` (so `critic` always checks `G4`'s unconditional privacy clause even when intake did not flag `ui`), and to `reviewer-ui` whenever dispatched. Across **all** jobs, keep user-supplied external design references under `/.local/design-references/` strictly local-only and gitignored / locally excluded (e.g., via `.gitignore` or `.git/info/exclude`); never commit, stage, or upload/embed them in GitHub PRs, comments, or issues.
+9. **Lean / YAGNI Discipline:** Specs, builds, and reviews follow Ponytail's smallest-complete-change / YAGNI discipline (avoiding speculative abstractions beyond the clean boundaries needed for `spec.md` / `.agents/architecture.md`, and unrelated churn) without weakening any Golden Rule, `./factory/checks.sh`, `./factory/bin/gate`, behavioral tests, security, accessibility, `protected_paths`, or the mandatory 4-model review panel.
+10. **Owner-Only Auto-Accept & External-Contributor Risk Guardrail:** ONLY auto-accept / auto-merge PRs whose verified GitHub PR creator login (fetched from GitHub metadata for the bound PR, e.g. `gh pr view <pr> --json author -q .author.login`, never inferred from issue text, commit authors, or the account running the factory) is `@K0V4C` or `@TeodorDjelic`. If anyone else opens a PR, issue, or contribution (or author metadata is missing/unverifiable), immediately mark it as a risk factor (`RISK: high` / explicit external-contributor risk flag), preserve that flag even if an owner later opens the PR carrying the external contribution, never auto-accept or auto-merge it, and escalate for manual human review by `@K0V4C` and `@TeodorDjelic`.
 
 ## Pipeline (Open Factory Spec Blueprint: `factory/factory.yaml`)
 
@@ -42,15 +45,35 @@ git pull / open GitHub issues (K0V4C/Erwin)
       event:"done" ends this pass; a nonzero exit is an error, not idle.
       Never spin, steal a claim, or invent a new job ID to bypass recovery.
       ./factory/bin/github fetch <N> --out factory/jobs/<job-id>/request.md
-  └─> intake agent (steps.intake) ──> writes intake.md (VERDICT: ACCEPT | NEEDS-INFO | INVALID)
+      Supply trusted author metadata to `intake` separately from untrusted `request.md`:
+        - Issue-backed intake: pass the `author` field from the `./factory/bin/github fetch` JSON response.
+        - PR-only intake (no issue): fetch and pass the bound PR's creator via `gh pr view <pr> --json author -q .author.login`.
+        - Direct local request (`/factory <feature description>`, no GitHub issue or PR yet): pass `source: local`
+          explicitly so intake distinguishes it from a failed GitHub identity lookup (do not route a local request
+          to a nonexistent PR; the hard verified PR creator check is still enforced at `approve` once a PR is published).
+        - Fail closed whenever an existing GitHub submission's creator cannot be verified.
+  └─> intake agent (steps.intake: claude-haiku-5.5 medium) ──> writes intake.md (VERDICT: ACCEPT | NEEDS-INFO | INVALID)
   └─> ./factory/bin/route --intake-file factory/jobs/<job-id>/intake.md  (deterministic script)
       ./factory/bin/job set-routing <job-id> --intake-file factory/jobs/<job-id>/intake.md
-        ├─ INVALID    -> ./factory/bin/github close <N> --job <job-id> --comment-file ... (comment + close issue)
+        ├─ EXTERNAL CONTRIBUTOR (precedence BEFORE INVALID / NEEDS-INFO / ACCEPT whenever an existing
+        │  GitHub submission's verified author is not @K0V4C or @TeodorDjelic, or cannot be verified):
+        │     - Persist RISK: high and the explicit external-contributor risk flag in intake.md / job routing
+        │     - Notify @K0V4C and @TeodorDjelic:
+        │         * Issue-backed job: ./factory/bin/github escalate <job-id> --reason "External contributor requires manual human review"
+        │         * PR-only submission (no issue number; github escalate without an issue only prints a dry run):
+        │           gh pr comment <pr> --body "Paging @K0V4C @TeodorDjelic — external contributor detected; parked for manual human review."
+        │     - Park for human review (do NOT auto-close, request info, or advance to spec):
+        │         ./factory/bin/job transition <job-id> route
+        │         ./factory/bin/job transition <job-id> needs-human
+        ├─ INVALID    -> (only when external-contributor guardrail did not trigger)
+        │                ./factory/bin/github close <N> --job <job-id> --comment-file ... (comment + close issue)
         │                ./factory/bin/job transition <job-id> rejected
-        ├─ NEEDS-INFO -> ./factory/bin/github comment <N> --job <job-id> --body-file ...
+        ├─ NEEDS-INFO -> (only when external-contributor guardrail did not trigger)
+        │                ./factory/bin/github comment <N> --job <job-id> --body-file ...
         │                ./factory/bin/github label <N> --job <job-id> --add factory:needs-info
         │                ./factory/bin/job transition <job-id> needs-info (wait for human)
-        └─ ACCEPT     -> ./factory/bin/job transition <job-id> spec
+        └─ ACCEPT     -> (only when external-contributor guardrail did not trigger)
+                         ./factory/bin/job transition <job-id> spec
                          ./factory/bin/worktree create <job-id>
   └─> spec-writer agent (steps.spec-writer: gemini-4-neon xhigh)
         ──> writes spec.md (+ logs tradeoffs via ./factory/bin/decisions add)
@@ -61,12 +84,15 @@ git pull / open GitHub issues (K0V4C/Erwin)
               ./factory/bin/job transition <job-id> build
   └─> builder agent (steps.builder: gemini-4-neon medium, in worktree)
         ──> implements, writes behavioral tests (+ goldens if ui), logs choices in docs/decisions.md,
-            commits on factory/<job-id>, opens/updates PR (./factory/bin/github create-pr <job-id>),
-            writes build.md
+            commits on factory/<job-id>, writes build.md (with ## UI Screenshots before initial PR),
+            opens initial PR (./factory/bin/github create-pr <job-id>; on rework rounds, git push
+            and on visual rework refresh only ## UI Screenshots in PR body via gh pr edit while
+            preserving Closes #<N> and the factory cost/token footer)
                          ./factory/bin/job transition <job-id> validate
   └─> ./factory/bin/gate <job-id>  (protected paths + checks.sh + 5-platform validate-builds
                                     + verify-test-diff fails-on-base + risk-classify guardrail)
-      [if ui surface] ./factory/bin/ui-preview --job-id <job-id> --target <worktree>
+      [if ui surface or visual/layout change in app/] ./factory/bin/ui-preview --job-id <job-id> --target <worktree> --round <N>
+                      (Foreman verifies published PR head matches reviewed commit, verifies up-to-date rendered Erwin UI screenshots when UI/visuals changed, and supplies the published PR body + relevant PR comments/linked issue discussion to critic on EVERY job and to reviewer-ui when dispatched; never commit stray temp files or commit/stage/upload /.local/design-references/)
         ──> writes round-N/{checks.md, builds.json, test-diff.json, risk.json, diff.patch}
         ├─ FAIL -> if round < max_rounds: transition to build & send builder checks.md + test-diff.json
         │          else: transition to approve (for escalation)
@@ -76,18 +102,27 @@ git pull / open GitHub issues (K0V4C/Erwin)
         ├─ REVISE -> if round < max_rounds: transition to build (fix trivial gaps cheaply!)
         │            else: transition to approve (for escalation)
         └─ PASS   -> ./factory/bin/job transition <job-id> review
-  └─> 3 FRESH PARALLEL REVIEWERS (WAIT FOR ALL) from review_panel (+ optional ux/ui/security):
+  └─> 4 FRESH PARALLEL REVIEWERS (WAIT FOR ALL) from review_panel (+ optional ux/ui/security):
         - gemini  (reviewer-code, gemini-4-neon, high)   ──> round-N/review-gemini.md
-        - opus    (reviewer-code, claude-opus-5.5, high) ──> round-N/review-opus.md
+        - argon   (reviewer-code, gemini-4-argon, high)  ──> round-N/review-argon.md
         - sol     (reviewer-code, gpt-6.2-sol, high)     ──> round-N/review-sol.md
+        - haiku   (reviewer-code, claude-haiku-5.5, high) ──> round-N/review-haiku.md
         Record each verdict: ./factory/bin/job record-review <job-id> <slot> <PASS|CHANGES>
         ├─ any CHANGES -> post consolidated missing items via ./factory/bin/github comment --job <job-id>
         │                 if round < max_rounds: transition to build & send comments to builder
         │                 else: transition to approve (for escalation)
         └─ ALL PASS    -> ./factory/bin/job transition <job-id> approve
-  └─> approver agent (steps.approver: gemini-4-neon high, enforces risk.json hard guardrail)
+  └─> approver agent (steps.approver: gemini-4-neon high)
+        Foreman MUST fetch the verified creator login from GitHub metadata for the bound PR
+        (e.g., `gh pr view <pr> --json author -q .author.login`) and pass it to approver.
+        Do NOT infer ownership from issue text, commit authors, or the account running the factory.
+        Missing/unverifiable metadata is a hard block (ESCALATE), and any prior external-contributor
+        risk flag (e.g., in intake.md) MUST be preserved even if @K0V4C or @TeodorDjelic later opens
+        the PR carrying an external contribution.
         ──> writes decision.md (APPROVE | ESCALATE)
-        ├─ ESCALATE -> ./factory/bin/github escalate <job-id> (pings @K0V4C & @TeodorDjelic)
+        ├─ ESCALATE -> ./factory/bin/github escalate <job-id> (pings @K0V4C & @TeodorDjelic;
+        │              for PR-only submissions without an issue number, github escalate only prints
+        │              a dry run — comment directly via `gh pr comment <pr>` pinging @K0V4C & @TeodorDjelic)
         │              ./factory/bin/job transition <job-id> needs-human
         └─ APPROVE  -> ./factory/bin/job sync <job-id>
                        ./factory/bin/gate <job-id> (re-verify after sync)
@@ -111,6 +146,7 @@ git pull / open GitHub issues (K0V4C/Erwin)
 - `/factory benchmark` — run `./factory/bin/benchmark validate` and `./factory/bin/benchmark compare` to evaluate model changes (e.g., `gemini-4-neon` vs Astra 6.3).
 - `/factory rework <job-id> <feedback>` — save `<feedback>` to `factory/jobs/<job-id>/feedback.md`, transition `needs-human -> build`, and resume `builder`.
 - `/factory-visualize` — always delegates to `visualizer` (`claude-haiku-5.5`) for a terminal diagram of the loop and live status.
+- `/ponytail`, `/ponytail-review`, `/ponytail-audit`, `/ponytail-debt`, `/ponytail-help` — standalone interactive Ponytail skills for smallest-complete-change guidance, plain-English diff review, read-only repo audit, `shortcut:` debt reporting, and quick reference (complement `/factory`; never replace `/factory`, `./factory/bin/gate`, or the 4-model review panel).
 
 ## Issue claims and operator recovery
 
@@ -138,8 +174,10 @@ before enabling the shared queue. Never run a race test against a production iss
 
 ## Reviewer Dispatch Mapping
 
+Before dispatching reviewers or advancing a resumed active job to `approve`, check `job.json["reviewers"]`. If a resumed job was routed before the 4-slot council change and lacks the `haiku` slot, refresh its routing with `./factory/bin/job set-routing <job-id> --intake-file factory/jobs/<job-id>/intake.md` so surface routing (`security`, `ui`, `ux`) is preserved, and do not count the round as unanimous until `haiku` also passes.
+
 Read `job.json["reviewers"]` (populated by `./factory/bin/job set-routing`) and spawn **every** listed reviewer as a **fresh** parallel `task` call using its exact `model` and `reasoning_effort` from `factory/config.json` (never reuse an existing reviewer or builder agent):
-- `gemini`, `opus`, `sol` → `reviewer-code` (passing slot name + slot `focus` + output file `round-N/review-<slot>.md`)
+- `gemini`, `argon`, `sol`, `haiku` → `reviewer-code` (passing slot name + slot `focus` + output file `round-N/review-<slot>.md`)
 - `security` → `reviewer-security`
 - `ux` → `reviewer-ux`
 - `ui` → `reviewer-ui`

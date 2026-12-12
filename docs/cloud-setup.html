@@ -1,0 +1,1284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Erwin Cloud Setup Guide (Provider-Neutral: Supabase or Firebase)</title>
+  <style>
+    :root {
+      --bg: #fcfaf7;
+      --surface: #ffffff;
+      --surface-alt: #f4efe8;
+      --text: #1c1917;
+      --text-muted: #57534e;
+      --border: #d6cfc7;
+      --accent: #b45309;
+      --accent-strong: #92400e;
+      --accent-soft: #fef3c7;
+      --info-bg: #eff6ff;
+      --info-border: #1d4ed8;
+      --warn-bg: #fff7ed;
+      --warn-border: #c2410c;
+      --danger-bg: #fef2f2;
+      --danger-border: #b91c1c;
+      --ok-bg: #ecfdf5;
+      --ok-border: #047857;
+      --code-bg: #f5f2ed;
+      --focus: #1d4ed8;
+      --radius: 10px;
+      --max-w: 66rem;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #141210;
+        --surface: #1e1b18;
+        --surface-alt: #27231f;
+        --text: #f5f2ed;
+        --text-muted: #c2bab0;
+        --border: #443d36;
+        --accent: #f59e0b;
+        --accent-strong: #fbbf24;
+        --accent-soft: #3a2a0d;
+        --info-bg: #172554;
+        --info-border: #60a5fa;
+        --warn-bg: #3b1d0c;
+        --warn-border: #fb923c;
+        --danger-bg: #3f1315;
+        --danger-border: #f87171;
+        --ok-bg: #0c2e22;
+        --ok-border: #34d399;
+        --code-bg: #26221e;
+        --focus: #93c5fd;
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      font-size: 100%;
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.65;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-text-size-adjust: 100%;
+    }
+
+    a {
+      color: var(--accent-strong);
+      text-underline-offset: 0.2em;
+    }
+
+    a:hover {
+      text-decoration-thickness: 2px;
+    }
+
+    :focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: 0.75rem;
+      top: -3.5rem;
+      background: var(--surface);
+      color: var(--text);
+      border: 2px solid var(--focus);
+      padding: 0.6rem 1rem;
+      border-radius: 6px;
+      font-weight: 600;
+      z-index: 1000;
+      text-decoration: none;
+    }
+
+    .skip-link:focus {
+      top: 0.75rem;
+    }
+
+    .container {
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 1.25rem;
+    }
+
+    header.site-header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .eyebrow {
+      font-size: 0.85rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--accent-strong);
+      margin: 0 0 0.4rem;
+    }
+
+    h1 {
+      font-size: clamp(1.65rem, 3vw, 2.3rem);
+      line-height: 1.2;
+      margin: 0 0 0.6rem;
+    }
+
+    .subtitle {
+      margin: 0 0 1rem;
+      color: var(--text-muted);
+      max-width: 54rem;
+    }
+
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      margin: 0 0 1.25rem;
+      font-size: 0.875rem;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      font-weight: 600;
+    }
+
+    .badge-status {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+    }
+
+    .callout {
+      padding: 1rem 1.15rem;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      border-left: 5px solid var(--info-border);
+      background: var(--info-bg);
+      margin: 1rem 0;
+    }
+
+    .callout-warn {
+      background: var(--warn-bg);
+      border-left-color: var(--warn-border);
+    }
+
+    .callout-danger {
+      background: var(--danger-bg);
+      border-left-color: var(--danger-border);
+    }
+
+    .callout-ok {
+      background: var(--ok-bg);
+      border-left-color: var(--ok-border);
+    }
+
+    .callout strong:first-child {
+      display: block;
+      margin-bottom: 0.25rem;
+    }
+
+    nav.toc {
+      margin-top: 1.25rem;
+      padding: 1rem 1.15rem;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    nav.toc h2 {
+      font-size: 1rem;
+      margin: 0 0 0.6rem;
+      border: 0;
+      padding: 0;
+    }
+
+    nav.toc ol {
+      margin: 0;
+      padding-left: 1.25rem;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+      gap: 0.35rem 1.5rem;
+    }
+
+    main {
+      padding-top: 0.5rem;
+    }
+
+    section.guide-section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.35rem 1.4rem;
+      margin: 1.25rem 0;
+    }
+
+    h2 {
+      font-size: clamp(1.25rem, 2.2vw, 1.55rem);
+      line-height: 1.3;
+      margin: 0 0 0.85rem;
+      padding-bottom: 0.45rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h3 {
+      font-size: 1.08rem;
+      line-height: 1.35;
+      margin: 1.25rem 0 0.5rem;
+    }
+
+    p {
+      margin: 0 0 0.85rem;
+    }
+
+    ul, ol {
+      margin: 0 0 0.9rem;
+      padding-left: 1.4rem;
+    }
+
+    li + li {
+      margin-top: 0.35rem;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      margin: 1rem 0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 34rem;
+      font-size: 0.94rem;
+    }
+
+    caption {
+      text-align: left;
+      font-weight: 700;
+      padding: 0.7rem 0.9rem;
+      background: var(--surface-alt);
+      border-bottom: 1px solid var(--border);
+    }
+
+    th, td {
+      text-align: left;
+      vertical-align: top;
+      padding: 0.65rem 0.85rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    thead th {
+      background: var(--surface-alt);
+      font-weight: 700;
+    }
+
+    tbody tr:last-child th,
+    tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      font-size: 0.9em;
+      background: var(--code-bg);
+      padding: 0.12rem 0.35rem;
+      border-radius: 4px;
+    }
+
+    pre {
+      margin: 0.85rem 0;
+      padding: 0.95rem 1rem;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+      line-height: 1.5;
+      font-size: 0.88rem;
+    }
+
+    pre code {
+      background: transparent;
+      padding: 0;
+      font-size: inherit;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr));
+      gap: 1rem;
+      margin: 0.75rem 0;
+    }
+
+    .card {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem;
+    }
+
+    .card h3 {
+      margin-top: 0;
+    }
+
+    .checklist {
+      list-style: none;
+      padding-left: 0;
+    }
+
+    .checklist li {
+      display: flex;
+      gap: 0.6rem;
+      align-items: flex-start;
+      padding: 0.35rem 0;
+    }
+
+    .checklist input[type="checkbox"] {
+      width: 1.15rem;
+      height: 1.15rem;
+      margin-top: 0.2rem;
+      flex: 0 0 auto;
+      accent-color: var(--accent);
+    }
+
+    .actions-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.75rem;
+      margin: 0.75rem 0;
+    }
+
+    button.btn {
+      appearance: none;
+      border: 1px solid var(--accent-strong);
+      background: var(--accent-strong);
+      color: #ffffff;
+      font-weight: 700;
+      font-size: 0.95rem;
+      min-height: 48px;
+      padding: 0.55rem 1.1rem;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    button.btn[hidden] {
+      display: none;
+    }
+
+    button.btn:hover {
+      filter: brightness(1.08);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      button.btn {
+        color: #141210;
+      }
+    }
+
+    .copy-status {
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    footer.site-footer {
+      margin-top: 2rem;
+      padding: 1.25rem 0 2.5rem;
+      border-top: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 0.9rem;
+    }
+
+    @media (max-width: 600px) {
+      .container {
+        padding: 0.85rem;
+      }
+
+      section.guide-section {
+        padding: 1rem;
+      }
+    }
+
+    @media print {
+      :root {
+        --bg: #ffffff;
+        --surface: #ffffff;
+        --surface-alt: #f7f7f7;
+        --text: #000000;
+        --text-muted: #333333;
+        --border: #999999;
+        --accent: #1c1917;
+        --accent-strong: #111111;
+        --code-bg: #f3f3f3;
+        --info-bg: #ffffff;
+        --info-border: #333333;
+        --warn-bg: #ffffff;
+        --warn-border: #333333;
+        --danger-bg: #ffffff;
+        --danger-border: #111111;
+        --ok-bg: #ffffff;
+        --ok-border: #333333;
+      }
+
+      body {
+        font-size: 10.5pt;
+        line-height: 1.45;
+      }
+
+      a,
+      a:visited {
+        color: #111111;
+      }
+
+      .skip-link,
+      .actions-bar {
+        display: none !important;
+      }
+
+      .callout,
+      .card,
+      tr {
+        break-inside: avoid;
+      }
+
+      section.guide-section {
+        border: 1px solid #bbb;
+        margin: 0.75rem 0;
+        padding: 0.85rem;
+      }
+
+      .table-wrap {
+        overflow: visible;
+      }
+
+      pre {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        overflow: visible;
+      }
+
+      pre code {
+        white-space: inherit;
+        overflow-wrap: inherit;
+      }
+
+      a[href^="https://"]::after {
+        content: " (" attr(href) ")";
+        font-size: 8.5pt;
+        word-break: break-all;
+      }
+
+      nav.toc ol {
+        display: block;
+      }
+
+      table {
+        min-width: 0;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container">
+      <p class="eyebrow">Erwin Documentation &middot; Offline Teaching Guide</p>
+      <h1>Cloud Setup Guide: Supabase or Firebase (Provider-Neutral)</h1>
+      <p class="subtitle">
+        A self-contained, offline-readable handbook for choosing, configuring, securing, and verifying
+        an optional cloud backend for Erwin without locking into a provider or incurring charges prematurely.
+      </p>
+      <div class="meta-row">
+        <span class="badge badge-status">Cloud Status: Disabled Until Owner Confirmation</span>
+        <span class="badge">App SDKs Added: None</span>
+        <span class="badge">Official Links Verified: 2026-12-12</span>
+      </div>
+
+      <aside class="callout callout-warn" aria-label="Cloud status notice">
+        <strong>Current Posture: Offline-First Architecture — No Cloud Services Provisioned</strong>
+        Erwin's current <code>app/</code> baseline is a Flutter theme and component-catalog scaffold; the full
+        offline personal-finance workflow is Erwin's target architecture (delivered incrementally via
+        <code>docs/roadmap.md</code>) and will never require a cloud account. This guide does <strong>not</strong>
+        select a provider, provision cloud resources, or add any cloud SDK to <code>app/pubspec.yaml</code>. All
+        cloud-dependent GitHub issues (<code>#40</code>&ndash;<code>#45</code>) remain blocked until the owner
+        completes setup and provides explicit manual confirmation.
+      </aside>
+
+      <nav class="toc" aria-label="Guide sections">
+        <h2>Contents</h2>
+        <ol>
+          <li><a href="#status-and-scope">Status, Scope &amp; Offline-First Guarantee</a></li>
+          <li><a href="#comparison">Neutral Comparison: Supabase vs. Firebase</a></li>
+          <li><a href="#platform-caveats">Flutter Platform &amp; Apple Sign-In Caveats</a></li>
+          <li><a href="#supabase-setup">Option A: Supabase Numbered Setup</a></li>
+          <li><a href="#firebase-setup">Option B: Firebase Numbered Setup</a></li>
+          <li><a href="#authorization-tests">Account Lifecycle &amp; Two-User Access-Denial Tests</a></li>
+          <li><a href="#keys-and-billing">Keys, Secrets, Quotas &amp; Billing Controls</a></li>
+          <li><a href="#future-integrations">Optional Future Integrations &amp; Research Boundaries</a></li>
+          <li><a href="#readiness-handoff">Non-Secret Readiness Handoff Template</a></li>
+          <li><a href="#official-sources">Verified Official Sources (2026-12-12)</a></li>
+        </ol>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="container">
+    <section id="status-and-scope" class="guide-section">
+      <h2>1. Status, Scope &amp; Offline-First Guarantee</h2>
+      <p>
+        Erwin's target architecture is an <strong>offline-first personal-finance application</strong> (the current
+        <code>app/</code> baseline is a Flutter theme and component-catalog scaffold, with product slices shipping
+        incrementally per <code>docs/roadmap.md</code>). Target local workflows — expenses, budgets, savings goals,
+        manual investments, shared-expense calculations, QR scanning, analytics, global search, and CSV import/export
+        — are designed to never require a cloud account.
+      </p>
+      <ul>
+        <li><strong>Accounts add capabilities, never lockouts:</strong> Cloud sign-in unlocks optional cross-device backup/sync, shared budgets, and opt-in push alerts.</li>
+        <li><strong>Zero premature dependencies:</strong> No Supabase, Firebase, OAuth, or external API packages are added to <code>app/pubspec.yaml</code> until you explicitly confirm a provider.</li>
+        <li><strong>Dev-first workflow:</strong> Always start with a dedicated development project and local emulators before creating a production environment.</li>
+        <li><strong>Manual confirmation gate:</strong> Ticking local checkboxes in this document is for your own notes only; it does not unblock any GitHub issue or trigger code changes.</li>
+      </ul>
+    </section>
+
+    <section id="comparison" class="guide-section">
+      <h2>2. Neutral Comparison: Supabase vs. Firebase</h2>
+      <p>
+        Neither provider is pre-selected. Compare the architectural and operational tradeoffs below against
+        Erwin's relational personal-finance data model (transactions, budgets, savings, shared-budget memberships)
+        and your target platforms.
+      </p>
+
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Side-by-side comparison of Supabase and Firebase for Erwin">
+        <table>
+          <caption>Side-by-side comparison of Supabase and Firebase for Erwin</caption>
+          <thead>
+            <tr>
+              <th scope="col">Dimension</th>
+              <th scope="col">Supabase</th>
+              <th scope="col">Firebase (Google Cloud)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Database &amp; Data Model</th>
+              <td>Managed PostgreSQL (relational tables, foreign keys, SQL constraints, transactions, views).</td>
+              <td>Cloud Firestore (NoSQL document/collection store with composite indexes and denormalized patterns).</td>
+            </tr>
+            <tr>
+              <th scope="row">Authorization Model</th>
+              <td>PostgreSQL <strong>Row Level Security (RLS)</strong> policies evaluated directly inside the database using <code>auth.uid()</code> and SQL joins.</td>
+              <td><strong>Firestore Security Rules</strong> (CEL-like rule expressions) checking <code>request.auth.uid</code> and document/membership lookups.</td>
+            </tr>
+            <tr>
+              <th scope="row">Flutter Multi-Platform Support</th>
+              <td>Pure-Dart <code>supabase_flutter</code> SDK works across Android, iOS, macOS, Linux, Windows, and Web (desktop OAuth uses browser/loopback/deep-link flows).</td>
+              <td>First-class Android, iOS, and Web plugins; macOS/Windows support varies by plugin and <strong>Linux is not broadly supported</strong> by official FlutterFire plugins.</td>
+            </tr>
+            <tr>
+              <th scope="row">Authentication</th>
+              <td>Supabase Auth (GoTrue): Email/password, magic links, Google, Apple, account linking, JWT sessions.</td>
+              <td>Firebase Auth: Email/password, Google, Apple, account linking, built-in identity management and FCM integration.</td>
+            </tr>
+            <tr>
+              <th scope="row">Realtime &amp; Offline Sync</th>
+              <td>Postgres Changes / Realtime channels; offline-first local cache and conflict reconciliation are owned by the app layer.</td>
+              <td>Built-in Firestore client offline cache on supported platforms; conflict/shared-budget semantics still require explicit app rules.</td>
+            </tr>
+            <tr>
+              <th scope="row">Portability &amp; Lock-In</th>
+              <td>Standard PostgreSQL schema and SQL dumps; self-hostable open-source stack.</td>
+              <td>Proprietary Firestore query/rule model tightly integrated with Google Cloud services.</td>
+            </tr>
+            <tr>
+              <th scope="row">Free Tier &amp; Pricing Shape</th>
+              <td>Free tier suitable for dev, but inactive free-tier projects are paused after inactivity; predictable Pro base + usage overages.</td>
+              <td>Spark (no-cost) tier for prototyping; Blaze pay-as-you-go required for Cloud Functions and higher quotas.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>When Supabase tends to fit better</h3>
+          <ul>
+            <li>You want full 6-platform parity (including native Linux and Windows desktop) using one pure-Dart client.</li>
+            <li>You prefer relational SQL schemas, foreign keys, and SQL RLS policies for shared budgets.</li>
+            <li>You value standard PostgreSQL portability and local Docker development.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>When Firebase tends to fit better</h3>
+          <ul>
+            <li>Your primary cloud focus is Android, iOS, and Web, and you want native FCM push notifications in the same console.</li>
+            <li>You prefer Firestore's built-in mobile offline persistence and Google Cloud IAM ecosystem.</li>
+            <li>You accept that Linux desktop (and some desktop plugins) will remain offline-only or require a custom REST/proxy layer.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="platform-caveats" class="guide-section">
+      <h2>3. Flutter Platform Support &amp; Apple Sign-In Caveats</h2>
+      <p>
+        Erwin targets <strong>offline personal-finance parity</strong> across <strong>Android, iOS, macOS, Linux,
+        Windows, and Web</strong> (starting from the current theme/catalog scaffold). Optional cloud auth and
+        database SDKs do <strong>not</strong> offer equal coverage across all six targets — plan explicitly for
+        provider-specific plugin differences before committing.
+      </p>
+
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Honest Flutter multi-platform cloud and auth behavior matrix">
+        <table>
+          <caption>Honest Flutter multi-platform cloud &amp; auth behavior matrix</caption>
+          <thead>
+            <tr>
+              <th scope="col">Platform</th>
+              <th scope="col">Erwin Offline Local Mode (Target)</th>
+              <th scope="col">Supabase Flutter Notes</th>
+              <th scope="col">Firebase FlutterFire Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Android</th>
+              <td>Target: full offline parity</td>
+              <td>Supported; custom URI scheme or verified HTTPS App Links for OAuth return.</td>
+              <td>Full official plugin support (Auth, Firestore, FCM).</td>
+            </tr>
+            <tr>
+              <th scope="row">iOS</th>
+              <td>Target: full offline parity</td>
+              <td>Supported; native Sign in with Apple + custom URI scheme or verified HTTPS Universal Links.</td>
+              <td>Full official plugin support (Auth, Firestore, APNs/FCM).</td>
+            </tr>
+            <tr>
+              <th scope="row">macOS</th>
+              <td>Target: full offline parity</td>
+              <td>Supported; native Sign in with Apple or system browser OAuth return.</td>
+              <td>Supported for core plugins, but verify plugin maturity per package; requires Apple entitlements.</td>
+            </tr>
+            <tr>
+              <th scope="row">Windows</th>
+              <td>Target: full offline parity</td>
+              <td>Supported via pure-Dart SDK; OAuth requires loopback HTTP listener or registered custom URI protocol.</td>
+              <td>Uneven/beta C++ SDK coverage across plugins; verify Auth/Firestore status before promising desktop cloud parity.</td>
+            </tr>
+            <tr>
+              <th scope="row">Linux</th>
+              <td>Target: full offline parity</td>
+              <td>Supported via pure-Dart SDK; OAuth requires local loopback redirect or desktop URI handler.</td>
+              <td><strong>Not broadly supported</strong> by official FlutterFire plugins; Linux desktop cannot rely on official Firebase Auth/Firestore plugins without a separate backend/REST layer.</td>
+            </tr>
+            <tr>
+              <th scope="row">Web</th>
+              <td>Target: full offline parity (browser storage limits apply)</td>
+              <td>Supported; exact HTTPS OAuth redirect URLs.</td>
+              <td>Full official JS-backed plugin support; exact HTTPS OAuth redirects &amp; Authorized Domains.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <aside class="callout callout-danger" aria-label="Apple Sign-In operational caveats">
+        <strong>Critical Apple Sign-In Caveats</strong>
+        <ul>
+          <li><strong>Paid Apple Developer Program required:</strong> Configuring Sign in with Apple (App ID, Services ID, Key ID, Team ID, and private <code>.p8</code> signing key) requires an active paid Apple Developer account.</li>
+          <li><strong>&le; 6-month client-secret JWT rotation (pre-minted JWT flows, e.g. Supabase):</strong> For web/REST OAuth flows where you upload a pre-minted Apple client-secret JWT (such as Supabase Auth), Apple caps the JWT lifetime at <strong>6 months (180 days)</strong>. Schedule a recurring calendar reminder and assign an owner to regenerate and rotate the secret before expiry, or Sign in with Apple will fail on non-Apple platforms. By contrast, <strong>Firebase Auth</strong> mints the client secret dynamically from the uploaded <code>.p8</code> key, Key ID, and Team ID, so manual 6-month rotation is not normally required there unless you also run a separate pre-minted JWT integration.</li>
+          <li><strong>Native vs. Web OAuth flow difference:</strong> Native Sign in with Apple on iOS/macOS exchanges an Apple identity token directly with the backend (no browser redirect), whereas Android, Windows, Linux, and Web rely on a browser OAuth redirect through a registered Apple Services ID.</li>
+          <li><strong>Bundle / Application ID alignment:</strong> Keep Erwin's bundle identifier consistent (<code>com.k0v4c.erwin</code>) across Apple App IDs, Android OAuth clients, and redirect URI registrations.</li>
+        </ul>
+      </aside>
+    </section>
+
+    <section id="supabase-setup" class="guide-section">
+      <h2>4. Option A: Supabase Numbered Setup (Dev-First)</h2>
+      <p>Follow these steps only if you choose <strong>Supabase</strong>. Start with a development project and local stack.</p>
+
+      <ol>
+        <li><strong>Create a dev project:</strong> Sign in to the Supabase Dashboard, create an organization and a dedicated <code>erwin-dev</code> project, and select a region close to your primary users (e.g., an EU region for Balkan/European data residency).</li>
+        <li><strong>Record non-secret identifiers only:</strong> Note the Project Reference ID and Project URL (<code>https://&lt;project-ref&gt;.supabase.co</code>). Keep the database password and <code>service_role</code> / secret API key strictly in a password manager — never in the Flutter app or git.</li>
+        <li><strong>Configure Email Authentication:</strong> Enable Email auth, enforce email confirmation before full access, configure password minimum length, and set custom SMTP before production (default built-in SMTP is strictly rate-limited for dev).</li>
+        <li><strong>Configure Google OAuth:</strong>
+          <ul>
+            <li>In Google Cloud Console, configure the OAuth Consent Screen (External, testing mode during dev).</li>
+            <li>Create OAuth Client IDs for Web (callback: <code>https://&lt;project-ref&gt;.supabase.co/auth/v1/callback</code>), Android (package <code>com.k0v4c.erwin</code> + SHA-1/SHA-256), and iOS/macOS (bundle ID <code>com.k0v4c.erwin</code>).</li>
+            <li>Enter the Google Web Client ID and Client Secret in Supabase Dashboard &rarr; Authentication &rarr; Providers &rarr; Google.</li>
+          </ul>
+        </li>
+        <li><strong>Configure Apple Sign-In:</strong>
+          <ul>
+            <li>In Apple Developer Portal, enable Sign in with Apple on App ID <code>com.k0v4c.erwin</code> (for native iOS/macOS).</li>
+            <li>Create a Services ID (e.g., <code>com.k0v4c.erwin.auth</code>) with return URL <code>https://&lt;project-ref&gt;.supabase.co/auth/v1/callback</code> for Web/Android/desktop OAuth.</li>
+            <li>Generate a Sign in with Apple key (<code>.p8</code>), record Key ID and Team ID, mint a client-secret JWT (valid &le; 6 months), and set a rotation reminder before expiry.</li>
+            <li>In <strong>Supabase Dashboard &rarr; Authentication &rarr; Providers &rarr; Apple</strong>, enable the Apple provider, enter the Services ID and pre-minted client-secret JWT for web/browser OAuth, and configure the iOS/macOS Bundle ID (<code>com.k0v4c.erwin</code>) for native Sign in with Apple ID-token exchange.</li>
+          </ul>
+        </li>
+        <li><strong>Distinguish OAuth Provider Callbacks from App Return URLs:</strong>
+          <ul>
+            <li><strong>OAuth provider callback (registered in Google Cloud &amp; Apple Services ID):</strong> Always <code>https://&lt;project-ref&gt;.supabase.co/auth/v1/callback</code>. This is where Google/Apple send the authorization code to Supabase.</li>
+            <li><strong>App return URLs (allowlisted in Supabase &rarr; Authentication &rarr; URL Configuration):</strong> Where Supabase redirects the user back into Erwin after completing auth. Register exact destinations per supported target:
+              <ul>
+                <li><strong>Android:</strong> Custom URI scheme (<code>com.k0v4c.erwin://login-callback/</code>) <em>or</em> a verified HTTPS Android App Link (<code>https://&lt;your-domain&gt;/auth/callback</code> backed by <code>assetlinks.json</code> — distinct from custom schemes).</li>
+                <li><strong>iOS / macOS:</strong> Native Sign in with Apple (direct ID-token exchange, no browser redirect), custom URI scheme (<code>com.k0v4c.erwin://login-callback/</code>), or a verified HTTPS Universal Link (<code>https://&lt;your-domain&gt;/auth/callback</code> backed by <code>apple-app-site-association</code>).</li>
+                <li><strong>Windows / Linux desktop:</strong> Exact loopback HTTP callback (e.g., <code>http://127.0.0.1:&lt;port&gt;/callback</code> in production; <code>http://127.0.0.1:*/callback</code> only for local development) or an OS-registered custom URI protocol.</li>
+                <li><strong>Web:</strong> Exact dev and production HTTPS origin callback URLs (e.g., <code>https://app.example.com/auth/callback</code>) — never wildcard open redirects.</li>
+              </ul>
+            </li>
+          </ul>
+        </li>
+        <li><strong>Enable Deny-by-Default Row Level Security (RLS):</strong> Enable RLS on <em>every</em> table in the <code>public</code> schema so no row is readable or writable without an explicit policy. Remember that subqueries inside an RLS policy run as the invoking user, so <code>shared_budget_members</code> needs a narrow <code>SELECT</code> policy for the caller's own active membership row (without querying <code>shared_budgets</code> back, which would cause RLS recursion). Writes on <code>shared_budgets</code> are restricted to the owner, member contributions live in <code>public.shared_budget_contributions</code> with caller-owned attribution, and direct client writes on <code>shared_budget_members</code> remain <strong>denied by default</strong> — owner-side membership listing, granting, and revoking belong in an owner-checked <code>security definer</code> RPC (or local SQL/Studio seed during dev testing):
+          <pre tabindex="0" role="region" aria-label="Supabase PostgreSQL Row Level Security SQL example"><code>-- Schema prerequisites for the policies and Section 6 two-user exercise:
+--   public.transactions(id, user_id, ...)
+--   public.shared_budgets(id, owner_id, ...)
+--   public.shared_budget_members(budget_id, user_id, revoked_at)
+--   public.shared_budget_contributions(id, budget_id, contributor_id, amount_cents, note, created_at)
+
+-- Example: user-owned private transactions table
+alter table public.transactions enable row level security;
+
+create policy "Users can manage own transactions"
+  on public.transactions
+  for all
+  to authenticated
+  using ((select auth.uid()) = user_id)
+  with check ((select auth.uid()) = user_id);
+
+-- Example: shared budgets governed by explicit membership table
+alter table public.shared_budgets enable row level security;
+alter table public.shared_budget_members enable row level security;
+alter table public.shared_budget_contributions enable row level security;
+
+-- Narrow SELECT policy so members can read ONLY their own active membership row
+-- (allows the EXISTS checks below to succeed without recursive table lookups)
+create policy "Members can read own active membership"
+  on public.shared_budget_members
+  for select
+  to authenticated
+  using (
+    user_id = (select auth.uid())
+    and revoked_at is null
+  );
+
+-- No client INSERT/UPDATE/DELETE policies on public.shared_budget_members:
+-- direct client writes remain denied; owner-side membership listing, granting,
+-- and revoking belong in an owner-checked security definer RPC.
+
+-- Owners and active members can read the shared budget
+create policy "Owners and active members can read shared budgets"
+  on public.shared_budgets
+  for select
+  to authenticated
+  using (
+    owner_id = (select auth.uid())
+    or exists (
+      select 1 from public.shared_budget_members m
+      where m.budget_id = shared_budgets.id
+        and m.user_id = (select auth.uid())
+        and m.revoked_at is null
+    )
+  );
+
+-- Only the budget owner can create, modify, or delete the shared budget record
+create policy "Owners can create shared budgets"
+  on public.shared_budgets
+  for insert
+  to authenticated
+  with check (owner_id = (select auth.uid()));
+
+create policy "Owners can update own shared budgets"
+  on public.shared_budgets
+  for update
+  to authenticated
+  using (owner_id = (select auth.uid()))
+  with check (owner_id = (select auth.uid()));
+
+create policy "Owners can delete own shared budgets"
+  on public.shared_budgets
+  for delete
+  to authenticated
+  using (owner_id = (select auth.uid()));
+
+-- Shared budget contributions: readable by owner or active members;
+-- writable/deletable only by the contributor while still owner or active member
+create policy "Owners and active members can read contributions"
+  on public.shared_budget_contributions
+  for select
+  to authenticated
+  using (
+    exists (
+      select 1 from public.shared_budgets b
+      where b.id = shared_budget_contributions.budget_id
+        and b.owner_id = (select auth.uid())
+    )
+    or exists (
+      select 1 from public.shared_budget_members m
+      where m.budget_id = shared_budget_contributions.budget_id
+        and m.user_id = (select auth.uid())
+        and m.revoked_at is null
+    )
+  );
+
+create policy "Active members and owners can insert own contributions"
+  on public.shared_budget_contributions
+  for insert
+  to authenticated
+  with check (
+    contributor_id = (select auth.uid())
+    and (
+      exists (
+        select 1 from public.shared_budgets b
+        where b.id = shared_budget_contributions.budget_id
+          and b.owner_id = (select auth.uid())
+      )
+      or exists (
+        select 1 from public.shared_budget_members m
+        where m.budget_id = shared_budget_contributions.budget_id
+          and m.user_id = (select auth.uid())
+          and m.revoked_at is null
+      )
+    )
+  );
+
+-- Both USING and WITH CHECK enforce caller attribution and active membership/ownership
+-- so contributor_id cannot be reassigned and budget_id cannot move to an unauthorized budget
+create policy "Contributors can update own contributions while active"
+  on public.shared_budget_contributions
+  for update
+  to authenticated
+  using (
+    contributor_id = (select auth.uid())
+    and (
+      exists (
+        select 1 from public.shared_budgets b
+        where b.id = shared_budget_contributions.budget_id
+          and b.owner_id = (select auth.uid())
+      )
+      or exists (
+        select 1 from public.shared_budget_members m
+        where m.budget_id = shared_budget_contributions.budget_id
+          and m.user_id = (select auth.uid())
+          and m.revoked_at is null
+      )
+    )
+  )
+  with check (
+    contributor_id = (select auth.uid())
+    and (
+      exists (
+        select 1 from public.shared_budgets b
+        where b.id = shared_budget_contributions.budget_id
+          and b.owner_id = (select auth.uid())
+      )
+      or exists (
+        select 1 from public.shared_budget_members m
+        where m.budget_id = shared_budget_contributions.budget_id
+          and m.user_id = (select auth.uid())
+          and m.revoked_at is null
+      )
+    )
+  );
+
+create policy "Contributors can delete own contributions while active"
+  on public.shared_budget_contributions
+  for delete
+  to authenticated
+  using (
+    contributor_id = (select auth.uid())
+    and (
+      exists (
+        select 1 from public.shared_budgets b
+        where b.id = shared_budget_contributions.budget_id
+          and b.owner_id = (select auth.uid())
+      )
+      or exists (
+        select 1 from public.shared_budget_members m
+        where m.budget_id = shared_budget_contributions.budget_id
+          and m.user_id = (select auth.uid())
+          and m.revoked_at is null
+      )
+    )
+  );</code></pre>
+        </li>
+        <li><strong>Run the Local Stack First:</strong> Install the Supabase CLI and test schema migrations, RLS policies, and auth flows locally with Docker before touching cloud quotas:
+          <pre tabindex="0" role="region" aria-label="Supabase local development CLI commands"><code>supabase init
+supabase start
+supabase db reset   # applies local migrations including RLS policies
+# Local Studio, Postgres, Auth, and Mailpit run offline on 127.0.0.1</code></pre>
+        </li>
+      </ol>
+    </section>
+
+    <section id="firebase-setup" class="guide-section">
+      <h2>5. Option B: Firebase Numbered Setup (Dev-First)</h2>
+      <p>Follow these steps only if you choose <strong>Firebase</strong>. Remember the desktop/Linux plugin caveats from <a href="#platform-caveats">Section 3</a>.</p>
+
+      <ol>
+        <li><strong>Create a dev project:</strong> In the Firebase Console, create a dedicated <code>erwin-dev</code> project on the Spark (no-cost) plan first. Choose a Cloud Firestore location matching your desired data residency (e.g., <code>eur3</code> / an EU region) — note that Firestore default database region cannot be changed later.</li>
+        <li><strong>Register Flutter apps safely:</strong> Later (after owner confirmation), use the FlutterFire CLI (<code>flutterfire configure</code>) to register Android (<code>com.k0v4c.erwin</code>), iOS/macOS (<code>com.k0v4c.erwin</code>), and Web apps. Do not commit Admin service-account JSON files.</li>
+        <li><strong>Configure Email/Password Authentication:</strong> In Firebase Authentication &rarr; Sign-in method, enable Email/Password, enable Email enumeration protection, and require email verification in app flows and security rules where appropriate.</li>
+        <li><strong>Configure Google Sign-In:</strong> Enable Google as a sign-in provider, configure the OAuth consent screen in Google Cloud, and register Android SHA-1/SHA-256 signing fingerprints plus iOS reversed client ID URL schemes.</li>
+        <li><strong>Configure Apple Sign-In:</strong>
+          <ul>
+            <li>Enable Sign in with Apple on App ID <code>com.k0v4c.erwin</code> for native iOS/macOS.</li>
+            <li>Create an Apple Services ID with provider handler callback <code>https://&lt;project-id&gt;.firebaseapp.com/__/auth/handler</code> for Web/Android OAuth.</li>
+            <li>Provide Services ID, Team ID, Key ID, and private <code>.p8</code> key in Firebase Auth settings — Firebase mints the Apple client secret from these credentials (manual 6-month JWT rotation is not normally needed in Firebase, unlike pre-minted JWT setups such as Supabase).</li>
+          </ul>
+        </li>
+        <li><strong>Configure App Return URLs &amp; Authorized Domains per Supported Target:</strong> Keep the provider-side redirect URI distinct from Firebase Authorized Domains and app return targets:
+          <ul>
+            <li><strong>OAuth provider-side redirect URI (registered in Google Cloud &amp; Apple Services ID):</strong> <code>https://&lt;project-id&gt;.firebaseapp.com/__/auth/handler</code>.</li>
+            <li><strong>Web Authorized Domains (Firebase Authentication &rarr; Settings &rarr; Authorized domains):</strong> Accepts <strong>hostnames only</strong> (e.g., <code>localhost</code>, <code>127.0.0.1</code>, <code>app.example.com</code>) — <strong>not</strong> full URL origins (<code>https://...</code>) or paths.</li>
+            <li><strong>Android:</strong> Register SHA-1/SHA-256 signing fingerprints in Firebase Console; native Google Sign-In and Chrome Custom Tabs OAuth return to package <code>com.k0v4c.erwin</code>.</li>
+            <li><strong>iOS / macOS:</strong> Register bundle ID <code>com.k0v4c.erwin</code>, reversed client ID URL scheme (for Google), and Apple Sign-In entitlements (native token exchange on Apple platforms).</li>
+            <li><strong>Windows / Linux desktop:</strong> Official FlutterFire Auth plugins are <strong>unsupported on Linux</strong> and <strong>uneven/beta on Windows</strong>; do not register fake desktop callbacks for unsupported Firebase plugin flows (keep desktop offline-only or use a separate backend/REST flow if Firebase is chosen).</li>
+          </ul>
+        </li>
+        <li><strong>Write Deny-by-Default Firestore Security Rules:</strong> Never start in open "test mode" in a cloud project. Note that Firestore rules are <strong>OR-combined across matching blocks and deny-by-default when no rule matches</strong> (the <code>/{document=**}</code> block below is an explicit baseline reminder, not an override). Split <code>read</code>, <code>create</code>, <code>update</code>, and <code>delete</code> so active members can never rewrite <code>ownerUid</code> or <code>activeMemberUids</code>, keep <code>contributorUid</code> immutable on contribution updates, and deny direct client deletion of <code>/sharedBudgets/{budgetId}</code> (deleting a Firestore document does <strong>not</strong> delete its subcollections, so reusing a <code>budgetId</code> could expose orphaned contributions under a new budget's membership — perform budget deletion through a trusted backend/Cloud Function that deletes subcollections recursively, or soft-delete and reserve unguessable auto-IDs):
+          <pre tabindex="0" role="region" aria-label="Cloud Firestore Security Rules example"><code>rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Explicit baseline reminder (unmatched paths are denied by default; rules OR-combine)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Private per-user data
+    match /users/{userId}/{subcollection=**} {
+      allow read, write: if request.auth != null
+        && request.auth.uid == userId;
+    }
+
+    // Shared budgets: split read, create, update, and delete
+    match /sharedBudgets/{budgetId} {
+      function budgetData() {
+        return get(/databases/$(database)/documents/sharedBudgets/$(budgetId)).data;
+      }
+
+      allow read: if request.auth != null
+        && (request.auth.uid == resource.data.ownerUid
+            || request.auth.uid in resource.data.activeMemberUids);
+
+      allow create: if request.auth != null
+        && request.auth.uid == request.resource.data.ownerUid
+        && request.auth.uid in request.resource.data.activeMemberUids;
+
+      // Only the owner may alter membership; active members may edit only non-membership fields
+      allow update: if request.auth != null && (
+        (request.auth.uid == resource.data.ownerUid
+          && request.resource.data.ownerUid == resource.data.ownerUid)
+        || (request.auth.uid in resource.data.activeMemberUids
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['note', 'updatedAt']))
+      );
+
+      // Direct client delete is disabled: deleting a Firestore document does NOT delete
+      // its subcollections, so reusing budgetId could expose orphaned contributions under
+      // a new budget's membership. Delete via a trusted backend/Cloud Function that cleans
+      // up subcollections recursively (or soft-delete / reserve unguessable auto-IDs).
+      allow delete: if false;
+
+      // Member contributions scoped separately from budget ownership/membership
+      match /contributions/{contributionId} {
+        allow read: if request.auth != null
+          && (request.auth.uid == budgetData().ownerUid
+              || request.auth.uid in budgetData().activeMemberUids);
+
+        allow create: if request.auth != null
+          && request.auth.uid in budgetData().activeMemberUids
+          && request.resource.data.contributorUid == request.auth.uid;
+
+        // Split update from delete so contributorUid attribution stays immutable on update
+        allow update: if request.auth != null
+          && request.auth.uid == resource.data.contributorUid
+          && request.resource.data.contributorUid == resource.data.contributorUid
+          && request.resource.data.contributorUid == request.auth.uid
+          && request.auth.uid in budgetData().activeMemberUids;
+
+        allow delete: if request.auth != null
+          && request.auth.uid == resource.data.contributorUid
+          && request.auth.uid in budgetData().activeMemberUids;
+      }
+    }
+  }
+}</code></pre>
+        </li>
+        <li><strong>Run Firebase Local Emulator Suite First (Loading &amp; Routing to These Exact Rules):</strong> Save the rules above to <code>firestore.rules</code>, reference <code>"firestore": { "rules": "firestore.rules" }</code> in <code>firebase.json</code>, start the emulators against a <code>demo-*</code> project ID (e.g., <code>demo-erwin-local</code>), and route your client SDKs to the emulators <strong>before any Auth or Firestore call</strong> (or run <code>@firebase/rules-unit-testing</code> with ordinary User A, User B, and unauthenticated contexts):
+          <pre tabindex="0" role="region" aria-label="Firebase Local Emulator Suite CLI and SDK routing commands"><code>firebase init emulators
+# Ensure firebase.json points "firestore.rules" to the rules file above
+firebase emulators:start --project demo-erwin-local --only auth,firestore
+
+# In your local test client, route SDKs BEFORE any Auth/Firestore calls:
+#   FirebaseAuth.instance.useAuthEmulator('127.0.0.1', 9099);
+#   FirebaseFirestore.instance.useFirestoreEmulator('127.0.0.1', 8080);
+# Or run @firebase/rules-unit-testing with projectId: 'demo-erwin-local'
+# using ordinary User A, User B, and unauthenticated contexts.</code></pre>
+        </li>
+      </ol>
+    </section>
+
+    <section id="authorization-tests" class="guide-section">
+      <h2>6. Account Lifecycle &amp; Two-User Access-Denial Verification</h2>
+      <p>
+        Before any cloud sync or shared-budget feature is considered ready, verify both full account lifecycle
+        hygiene and strict cross-user isolation.
+      </p>
+
+      <h3>Account Lifecycle Checklist</h3>
+      <ul>
+        <li><strong>Email verification &amp; recovery:</strong> Verify confirmation emails, password reset links, and expired-token error handling.</li>
+        <li><strong>Safe provider linking:</strong> Linking Email, Google, and Apple to the same account must never create silent duplicate accounts or orphan local financial data.</li>
+        <li><strong>Session revocation &amp; token expiry:</strong> Distinguish <strong>Firebase client sign-out</strong> (which only clears client-side credentials; by contrast, Supabase's <code>signOut({ scope: 'local' })</code> revokes the current session server-side rather than all sessions) from <strong>all-session server-side refresh-token revocation</strong> (e.g., Supabase global sign-out or Firebase Admin <code>revokeRefreshTokens(uid)</code>). Already-issued short-lived JWT/ID tokens may remain valid until expiry unless checked against revocation timestamps; always preserve local offline data if the user chooses to keep a local copy.</li>
+        <li><strong>Full account &amp; data deletion:</strong> Provide an explicit in-app account deletion flow (also required by Apple App Store guidelines whenever account creation is offered) that removes cloud rows/documents, confirms what happens to local device data, and — when Sign in with Apple is offered — revokes Apple tokens server-side via Apple's REST revoke endpoint (<code>https://appleid.apple.com/auth/revoke</code>).</li>
+      </ul>
+
+      <h3>Mandatory Two-User Access-Denial Test Procedure</h3>
+      <p>
+        Load your exact RLS migrations (<code>supabase db reset</code>) or <code>firestore.rules</code> (via
+        <code>firebase.json</code> in the Firebase Local Emulator Suite with <code>--project demo-erwin-local</code>
+        and explicit <code>useAuthEmulator('127.0.0.1', 9099)</code> /
+        <code>useFirestoreEmulator('127.0.0.1', 8080)</code> calls before any SDK operation, or
+        <code>@firebase/rules-unit-testing</code>) first so the test exercises real rules. Execute these checks
+        against your local stack/emulator and your dev project using two separate test accounts (<strong>User A</strong>
+        and <strong>User B</strong>) plus an unauthenticated client. Run <strong>all</strong> client assertions using
+        standard authenticated or unauthenticated client contexts (never <code>service_role</code> or Firebase Admin SDK):
+      </p>
+      <ol>
+        <li><strong>Seed User A's private row &amp; shared budget first (User A):</strong> Sign in as User A, create a private user-owned row (e.g., a <code>transactions</code> row — any private budget reuses the same user-owned <code>transactions</code> / <code>/users/{userId}</code> pattern), <strong>and</strong> create a shared budget before running step 2 so the anonymous probe tests an existing budget rather than a nonexistent ID. Confirm User A can read and update both via confirmed writes and server-backed reads.</li>
+        <li><strong>Unauthenticated denial (unauthenticated client):</strong> Using an explicitly unauthenticated client (no auth token), attempt to read and write User A's existing private row and shared budget. Confirm the backend rejects with <code>401/403</code> or an empty denied result (and confirm as User A that neither record changed).</li>
+        <li><strong>Cross-user private denial (User B &rarr; User A):</strong> Sign in as User B and attempt to <code>SELECT/GET</code>, <code>UPDATE</code>, and <code>DELETE</code> User A's private row by exact ID. Confirm every operation is denied. <em>Supabase note:</em> RLS filters out unauthorized rows on <code>UPDATE</code>/<code>DELETE</code> and returns HTTP 200 with <strong>0 affected rows</strong> rather than a <code>42501</code> error (which is raised on <code>INSERT ... with check</code> violations); assert an error <strong>or</strong> 0 affected rows (via <code>.select()</code>/<code>returning</code>) <strong>and</strong> verify as User A that the target row is unchanged.</li>
+        <li><strong>Shared-budget membership grant &amp; anti-tampering check:</strong> User A grants User B active membership on the shared budget created in step 1 (for Supabase, seed/grant the <code>shared_budget_members</code> row via local SQL/Studio or an owner-checked <code>security definer</code> RPC — never by giving clients <code>service_role</code>; for Firestore, User A updates <code>activeMemberUids</code> as <code>ownerUid</code>). Confirm via server-backed reads and confirmed writes (not local cache) that:
+          <ul>
+            <li>User B <strong>can</strong> read the shared budget and create a scoped contribution in <code>shared_budget_contributions</code> / <code>contributions</code>;</li>
+            <li>User B is <strong>denied</strong> (error or 0 affected rows, verified unchanged as User A) when attempting to alter <code>ownerUid</code>, <code>activeMemberUids</code>, or <code>shared_budget_members</code>, or to delete the shared budget;</li>
+            <li>User B <strong>cannot reassign <code>contributorUid</code> / <code>contributor_id</code></strong> on their own contribution;</li>
+            <li>User A's private user-owned rows remain inaccessible to User B.</li>
+          </ul>
+        </li>
+        <li><strong>Membership revocation (server-backed verification):</strong> User A revokes User B's membership (setting <code>revoked_at</code> in Supabase via local SQL/owner RPC, or removing User B from <code>activeMemberUids</code> in Firestore). Immediately retry User B's <strong>server-backed</strong> reads (e.g., <code>Source.server</code> in Firestore, bypassing offline cache) and confirmed writes against the shared budget and contributions, confirming every request is denied (or returns 0 affected rows in Supabase, verified unchanged as User A).</li>
+      </ol>
+    </section>
+
+    <section id="keys-and-billing" class="guide-section">
+      <h2>7. Keys, Secrets, Quotas &amp; Billing Controls</h2>
+
+      <h3>Client vs. Server Secret Boundary</h3>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Strict boundary between client-safe identifiers and server-only secrets">
+        <table>
+          <caption>Strict boundary between client-safe identifiers and server-only secrets</caption>
+          <thead>
+            <tr>
+              <th scope="col">Credential / Artifact</th>
+              <th scope="col">Safe in Flutter Client?</th>
+              <th scope="col">Security Rule</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Supabase Project URL &amp; <code>anon</code> / publishable key</th>
+              <td>Yes (public by design)</td>
+              <td><strong>Not an admin secret</strong> and <strong>never replaces RLS</strong>. Assume every user can inspect it.</td>
+            </tr>
+            <tr>
+              <th scope="row">Firebase Web/Android/iOS <code>apiKey</code> &amp; <code>appId</code></th>
+              <td>Yes (public identifiers)</td>
+              <td><strong>Not a secret</strong> and <strong>never replaces Firestore Security Rules</strong> or App Check.</td>
+            </tr>
+            <tr>
+              <th scope="row">Supabase <code>service_role</code> / secret key &amp; DB password</th>
+              <td><strong>NEVER</strong></td>
+              <td>Bypasses RLS completely. Server-side / secret manager only; never commit to git or ship in clients.</td>
+            </tr>
+            <tr>
+              <th scope="row">Firebase Admin SDK service-account JSON</th>
+              <td><strong>NEVER</strong></td>
+              <td>Full privileged project access. Server-side only; never commit to git or ship in clients.</td>
+            </tr>
+            <tr>
+              <th scope="row">Apple <code>.p8</code> private signing key &amp; OAuth client secrets</th>
+              <td><strong>NEVER</strong></td>
+              <td>Store only in password manager / provider secret vault; rotate client-secret JWT &le; every 6 months for pre-minted JWT flows (e.g., Supabase; Firebase mints from the <code>.p8</code> key).</td>
+            </tr>
+            <tr>
+              <th scope="row">Paid market-data or Open Banking API keys</th>
+              <td><strong>NEVER</strong> (unless explicit user-owned BYOK)</td>
+              <td>Privileged or commercial API keys must live behind a server-side proxy, never embedded in app binaries.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Quotas, Free-Tier Limits &amp; Spend Controls</h3>
+      <ul>
+        <li><strong>Supabase free-tier caveat:</strong> Free projects pause automatically after periods of inactivity and have database/egress caps; Pro adds predictable base pricing plus usage overages.</li>
+        <li><strong>Firebase Spark vs. Blaze caveat:</strong> Spark (no-cost) has hard daily limits and <strong>cannot deploy Cloud Functions</strong>; upgrading to Blaze enables Cloud Functions and pay-as-you-go billing.</li>
+      </ul>
+
+      <aside class="callout callout-danger" aria-label="Budget alerts warning">
+        <strong>Warning: Budget Alerts Are Notifications Only — NOT a Hard Spend Cap</strong>
+        In Google Cloud / Firebase (and standard cloud billing dashboards), budget alerts only send emails or
+        Pub/Sub notifications after spend crosses a threshold. <strong>They do not automatically stop traffic or
+        cap your bill</strong>, and billing telemetry can lag behind real-time usage.
+      </aside>
+
+      <p><strong>Practical spend-protection mitigations:</strong></p>
+      <ul>
+        <li>Keep development projects on free/no-cost tiers and use local emulators for automated tests.</li>
+        <li>Set multi-tier budget alerts (e.g., 25%, 50%, 80%, 100%) routed to an actively monitored email.</li>
+        <li>Enforce query pagination, rate limits, max payload sizes, and abuse protection (e.g., Supabase spend cap toggle on Pro where available, or Firebase App Check + Cloud Function max-instance limits).</li>
+        <li>Review billing dashboards before opening beta access to external testers.</li>
+      </ul>
+    </section>
+
+    <section id="future-integrations" class="guide-section">
+      <h2>8. Optional Future Capabilities &amp; Research Boundaries</h2>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Shared Budgets &amp; Cloud Sync (<code>#41</code>, <code>#42</code>, <code>#43</code>)</h3>
+          <p>
+            Strictly optional, account-only capabilities built on top of offline-first local storage. Require explicit
+            membership authorization, clear conflict resolution, and opt-in push notification consent.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Live Stock/Crypto Market Data (<code>#44</code>)</h3>
+          <p>
+            Manual holdings work offline first. Live prices are gated until you choose a data provider, confirm
+            licensing/rate-limit terms, and decide between a server-side proxy or user-supplied BYOK key. Always show
+            last-updated timestamps and stale indicators. <strong>No trading execution or investment advice.</strong>
+          </p>
+        </div>
+        <div class="card">
+          <h3>Bank Integrations — Research Only (<code>#14</code> &rarr; <code>#45</code>)</h3>
+          <p>
+            Consented, read-only PSD2 / Open Banking access must be researched for regional coverage, licensing, and
+            commercial cost first. <strong>Never use screen scraping or unlicensed bank access.</strong> Runtime
+            implementation remains cloud-blocked.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Post-Quantum Cloud Security — Research Track (<code>#15</code>)</h3>
+          <p>
+            Strictly a research item evaluating standardized post-quantum algorithms (e.g., NIST PQC standards) and
+            maintained library/provider roadmaps against an explicit threat model. <strong>No custom cryptography</strong>
+            and <strong>no false claims</strong> that standard provider TLS or E2EE is already post-quantum.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section id="readiness-handoff" class="guide-section">
+      <h2>9. Non-Secret Readiness Handoff Template</h2>
+
+      <aside class="callout callout-ok" aria-label="Manual owner confirmation distinction">
+        <strong>Checkpoints vs. Manual Owner Confirmation &amp; Queue Requeue Gates</strong>
+        The local checklist below is purely for your personal preparation while reading this file offline (nothing is
+        saved or transmitted). Ticking these boxes does <strong>not</strong> enable cloud features. Because the factory
+        queue picks up any open issue once <code>factory:needs-info</code> is removed, <strong>keep
+        <code>factory:needs-info</code> on each issue until ALL per-issue code/research dependencies AND owner
+        prerequisites are satisfied</strong>. Only after both gates are met should you post the filled non-secret
+        handoff summary in the target issue (<code>#40</code>&ndash;<code>#45</code>) and remove
+        <code>factory:needs-info</code> together with the applicable <code>blocked:cloud</code>,
+        <code>blocked:dependency</code>, and <code>blocked:research</code> (for <code>#45</code>) labels.
+      </aside>
+
+      <h3>Personal Pre-Handoff Checklist (Local Only — Not Saved)</h3>
+      <ul class="checklist">
+        <li><input type="checkbox" id="chk-provider"><label for="chk-provider">Selected provider (Supabase or Firebase) and created a dedicated dev project in the target region.</label></li>
+        <li><input type="checkbox" id="chk-auth"><label for="chk-auth">Configured desired auth methods (Email, Google, Apple) and verified bundle ID <code>com.k0v4c.erwin</code> + redirect URLs.</label></li>
+        <li><input type="checkbox" id="chk-apple"><label for="chk-apple">If Apple Sign-In uses a pre-minted client-secret JWT (e.g., Supabase web/browser OAuth): assigned an owner and recurring &le; 6-month calendar reminder for JWT rotation (not normally needed when Firebase mints from the <code>.p8</code> key).</label></li>
+        <li><input type="checkbox" id="chk-rls"><label for="chk-rls">Enabled deny-by-default RLS / Firestore Security Rules and passed the two-user access-denial test (Section 6).</label></li>
+        <li><input type="checkbox" id="chk-billing"><label for="chk-billing">Configured billing alerts and mitigations (acknowledging budget alerts are not a hard spend cap).</label></li>
+        <li><input type="checkbox" id="chk-secrets"><label for="chk-secrets">Confirmed zero admin secrets (<code>service_role</code>, Admin JSON, DB passwords, <code>.p8</code> keys) are included in the handoff below.</label></li>
+      </ul>
+
+      <h3>Copyable Non-Secret Readiness Handoff Summary</h3>
+      <p>Select and copy the template below (or use the copy button when available in your browser), fill in only <strong>non-secret</strong> metadata, and share it when you are ready to unblock cloud implementation:</p>
+
+      <div class="actions-bar">
+        <button type="button" class="btn" id="copy-handoff-btn" hidden>Copy readiness handoff template</button>
+        <span class="copy-status" id="copy-status" role="status" aria-live="polite"></span>
+      </div>
+
+      <pre tabindex="0" role="region" aria-label="Non-secret readiness handoff template"><code id="handoff-template"># Erwin Cloud Readiness Handoff (NON-SECRET — DO NOT PASTE KEYS, PASSWORDS, OR .p8 FILES)
+
+- Owner confirmation: I explicitly authorize starting cloud-gated issue #[40/41/42/43/44/45].
+- Chosen provider: [Supabase | Firebase]
+- Dev project identifier (non-secret name/ref/id only): [e.g., erwin-dev]
+- Data residency / region: [e.g., eu-central-1 / eur3]
+- Supported cloud platforms for this phase: [Android, iOS, macOS, Windows, Linux, Web]
+- OAuth provider callback URL (registered in Google Cloud / Apple Services ID):
+  - [e.g., https://&lt;project-ref&gt;.supabase.co/auth/v1/callback | https://&lt;project-id&gt;.firebaseapp.com/__/auth/handler]
+- Per-target app return URLs / authorized hostnames (non-secret):
+  - Mobile (Android / iOS): [e.g., custom scheme / verified App or Universal Link / Firebase bundle &amp; SHA fingerprints]
+  - Desktop (macOS / Windows / Linux): [exact loopback callback or N/A if offline-only on target]
+  - Web: [exact callback URLs (Supabase) or Authorized Domain hostnames only (Firebase, e.g., localhost, app.example.com)]
+- Enabled auth methods: [Email, Google, Apple]
+- Apple Sign-In &le;6-month JWT rotation owner &amp; reminder (pre-minted JWT flows, e.g. Supabase only): [Owner / N/A (Firebase .p8 or Apple disabled)]
+- Local emulator / stack verified: [Yes — supabase start / firebase emulators:start]
+- Two-user access-denial test result (User A vs User B + unauthenticated + revoked member): [PASS — date]
+- Billing tier &amp; spend mitigations configured (alerts are NOT a hard cap): [Free/Spark | Pro/Blaze + limits]
+- Optional future market-data provider / licensing note: [Deferred / Provider name + proxy or BYOK]
+- Secrets confirmation: No service_role keys, Admin JSON, DB passwords, .p8 keys, or API secrets are pasted here.</code></pre>
+    </section>
+
+    <section id="official-sources" class="guide-section">
+      <h2>10. Verified Official Documentation Links</h2>
+      <p>
+        All links below point directly to official vendor documentation. This file makes zero background network
+        requests; links only open if you intentionally click them. <strong>Verification date: 2026-12-12.</strong>
+      </p>
+      <ul>
+        <li><a href="https://supabase.com/docs/guides/getting-started/quickstarts/flutter" rel="noopener noreferrer">Supabase Flutter Quickstart</a> &mdash; Official setup and <code>supabase_flutter</code> overview.</li>
+        <li><a href="https://supabase.com/docs/guides/auth/social-sign-in/auth-apple" rel="noopener noreferrer">Supabase Login with Apple</a> &mdash; Native vs. OAuth flows, Services ID, and 6-month client-secret JWT rotation.</li>
+        <li><a href="https://supabase.com/docs/guides/database/postgres/row-level-security" rel="noopener noreferrer">Supabase PostgreSQL Row Level Security (RLS)</a> &mdash; Deny-by-default authorization patterns.</li>
+        <li><a href="https://supabase.com/docs/guides/local-development" rel="noopener noreferrer">Supabase Local Development CLI</a> &mdash; Offline Docker stack (<code>supabase start</code>).</li>
+        <li><a href="https://firebase.google.com/docs/flutter/setup" rel="noopener noreferrer">Firebase Setup for Flutter</a> &mdash; FlutterFire CLI and platform support matrix.</li>
+        <li><a href="https://firebase.google.com/docs/firestore/security/get-started" rel="noopener noreferrer">Cloud Firestore Security Rules</a> &mdash; Deny-by-default rules and authentication checks.</li>
+        <li><a href="https://firebase.google.com/docs/emulator-suite" rel="noopener noreferrer">Firebase Local Emulator Suite</a> &mdash; Local Auth &amp; Firestore emulator testing.</li>
+        <li><a href="https://cloud.google.com/billing/docs/how-to/budgets" rel="noopener noreferrer">Google Cloud Billing Budgets &amp; Alerts</a> &mdash; Budget notifications and spend-control caveats.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p>
+        <strong>Erwin</strong> &mdash; Offline-first personal-finance super-app. Self-contained static guide
+        (zero external assets, zero trackers, zero storage). Last verified: <code>2026-12-12</code>.
+      </p>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var btn = document.getElementById("copy-handoff-btn");
+      var tpl = document.getElementById("handoff-template");
+      var status = document.getElementById("copy-status");
+      if (!btn || !tpl || !status) return;
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") return;
+
+      btn.hidden = false;
+      btn.addEventListener("click", function () {
+        var text = tpl.textContent || "";
+        navigator.clipboard.writeText(text).then(function () {
+          status.textContent = "Template copied to clipboard (contains no secrets).";
+        }).catch(function () {
+          status.textContent = "Clipboard access blocked by browser; select and copy the text block manually.";
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

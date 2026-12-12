@@ -2,7 +2,7 @@
 """Deterministic risk + surface router for Erwin software factory reviews.
 
 Always includes the mandatory 3-agent review panel from factory/config.json
-(gemini, opus, sol) and optionally adds specialized surface reviewers.
+(gemini, argon, sol) and optionally adds specialized surface reviewers.
 """
 
 from __future__ import annotations

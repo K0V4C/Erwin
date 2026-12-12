@@ -28,7 +28,7 @@ factory/
   factory.yaml                    Open Factory Spec (v0.1) declarative blueprint
   stages/*.md                     Blueprint stage prompt contracts + GOALS.md (pre-review critic checklist)
   benchmarks/erwin-core/          OFS reproducible mini-benchmark suite pinned to commit SHAs
-  config.json                     Shared factory config (steps, 3-agent review_panel, spec_gate, risk_policy, pricing, budgets)
+  config.json                     Shared factory config (steps, 4-agent review_panel, spec_gate, risk_policy, pricing, budgets)
   config.local.example.json       Template for gitignored personal overrides (factory/config.local.json)
   dashboard.html                  Live Kanban + artifact viewer + token/spend dashboard UI
   checks.sh                       Deterministic quality gate (format, analyze, flutter test, factory tests)
@@ -43,6 +43,8 @@ factory/
 .github/
   skills/factory/SKILL.md         Orchestrator skill (/factory)
   skills/factory-visualize/       Terminal loop visualizer skill (/factory-visualize -> claude-haiku-5.5)
+  skills/ponytail*/SKILL.md       Vendored Ponytail lean/YAGNI skills (/ponytail, /ponytail-review,
+                                  /ponytail-audit, /ponytail-debt, /ponytail-help)
   agents/*.md                     Role-specific custom agents (feature-planner, intake, spec-writer, builder,
                                   critic, reviewer-*, approver, visualizer)
 docs/                             Product spec and structured autonomous decision log (docs/decisions.md)
@@ -86,12 +88,21 @@ cd app && flutter run -d linux   # or -d chrome / -d macos / -d windows
 ## Engineering Rules
 
 - Keep changes focused on the current task; do not edit unrelated files.
+- Apply Ponytail smallest-complete-change / YAGNI discipline (see `/ponytail`, `/ponytail-review`, `/ponytail-audit`, `/ponytail-debt`, `/ponytail-help`): prefer the smallest complete diff and reuse existing codebase patterns without speculative abstractions, while never cutting `./factory/checks.sh`, behavioral tests, security, accessibility, isolated worktrees, `protected_paths`, or the mandatory 4-model review panel.
+- **Simple, straightforward changes:** Keep changes simple and straightforward; do not overcomplicate implementations.
+- **Human-readable code & naming:** Write easily human-readable code with clear, simple, non-verbose variable names; refactor touched code cleanly when it is not yet easy to read (without unrelated edits outside task scope).
+- **Minimal, high-signal comments:** Add comments only when the code itself does not already explain what it does very thoroughly (and never leave `TODO` or `FIXME` comments).
+- **Early returns over nested `if`s:** Prioritize guard clauses and early returns instead of deeply nested `if` blocks.
+- **No unnecessary duplication & cross-platform Flutter sharing:** Treat unnecessary code duplication as an anti-pattern — avoid duplicating code without a clear reason, and share as much Flutter logic as possible across `android`, `ios`, `macos`, `linux`, `windows`, and `web` (isolating platform-specific code to minimal thin boundaries only when required).
+- **Separate test files:** Keep test cases strictly in dedicated test files (`app/test/`, `factory/tests/`); never place tests in the same files as application logic (`app/lib/`, `factory/bin/`).
 - Never weaken, skip, or delete tests to make checks pass.
 - Do not modify `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`) during feature jobs.
 - Follow strict Dart analysis (`flutter analyze --fatal-infos`) and `dart format`.
 - Add unit tests for business logic and widget tests for UI components and interactions.
 - Use conventional commits (`feat`, `fix`, `refactor`, `test`, `docs`, `chore`).
 - Never leave `TODO` comments in committed code; track follow-ups in `factory/backlog.md` or GitHub Issues.
+- **Owner-only PR auto-accept & external-contributor governance:** ONLY auto-accept / auto-merge PRs authored by `@K0V4C` or `@TeodorDjelic`. If anyone else opens a PR, issue, or contribution, immediately mark it as a risk factor (`RISK: high` / explicit external-contributor risk flag), never auto-accept or auto-merge it, and escalate for manual human review by `@K0V4C` and `@TeodorDjelic`.
+- **UI PR screenshots:** For any `ui`-surface or visual/layout change in `app/`, embed up-to-date rendered screenshots of Erwin's changed UI (covering light/dark themes and/or affected viewports, generated from Flutter goldens / `./factory/bin/ui-preview` or rendered app previews) in the PR description via `github-pr-media` or Markdown PR image embeds, refresh them on visual rework rounds, and never commit stray temporary capture files (canonical golden baselines under `app/test/golden/` remain managed by golden tests). Keep user-supplied external design references under `/.local/design-references/` strictly local-only and gitignored / locally excluded (e.g., via `.gitignore` or `.git/info/exclude`) — never commit or upload/embed them in GitHub PRs, comments, or issues.
 
 ## Knowledge Base
 

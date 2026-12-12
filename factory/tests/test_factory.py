@@ -10,6 +10,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BIN_DIR = REPO_ROOT / "factory" / "bin"
@@ -149,7 +150,7 @@ def create_mock_copilot_db(db_path: Path, cwd: str) -> None:
     )
     conn.execute(
         "INSERT INTO assistant_usage_events (session_id, turn_index, agent_id, model, reasoning_effort, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, request_multiplier, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ("sess-1", 2, "reviewer-code", "claude-opus-5.5", "high", 5000, 1000, 3000, 0, 100, 3.0, 2000, "2026-12-10T10:04:00Z"),
+        ("sess-1", 2, "reviewer-code", "claude-haiku-5.5", "high", 5000, 1000, 3000, 0, 100, 3.0, 2000, "2026-12-10T10:04:00Z"),
     )
     conn.commit()
     conn.close()
@@ -178,13 +179,18 @@ def issue_service_env(tools: Path, origin: Path) -> dict[str, str]:
     }
 
 
-def init_fixture_issue(repo: Path, job: str, title: str, issue: int) -> subprocess.CompletedProcess[str]:
+def setup_issue_remote(repo: Path, issue: int) -> dict[str, str]:
     origin = repo.parent / "origin.git"
-    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+    env = clean_git_env()
+    subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True, env=env)
     subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
-                    "https://github.com/K0V4C/Erwin.git"], check=True)
+                    "https://github.com/K0V4C/Erwin.git"], check=True, env=env)
+    return mock_issue_service(repo.parent, origin, issue)
+
+
+def init_fixture_issue(repo: Path, job: str, title: str, issue: int) -> subprocess.CompletedProcess[str]:
     return run_script("job", "--repo", str(repo), "init", job, "--title", title, "--issue", str(issue),
-                      env=mock_issue_service(repo.parent, origin, issue))
+                      env=setup_issue_remote(repo, issue))
 
 
 class IssueAdmissionTests(unittest.TestCase):
@@ -206,7 +212,7 @@ class IssueAdmissionTests(unittest.TestCase):
             self.assertIn("test code gate rejected push", publication.stderr)
             refs = subprocess.check_output(
                 ["git", "--git-dir", str(origin), "for-each-ref", "--format=%(refname)", "refs/heads"],
-                text=True).splitlines()
+                text=True, env=clean_git_env()).splitlines()
             self.assertEqual(refs, ["refs/heads/factory-claims/issue-42"])
 
     def test_restart_after_remote_accepts_claim_before_worker_sees_reply(self) -> None:
@@ -214,10 +220,7 @@ class IssueAdmissionTests(unittest.TestCase):
             root = Path(tmp)
             repo = init_temp_repo(root)
             origin = root / "origin.git"
-            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
-                            "https://github.com/K0V4C/Erwin.git"], check=True)
-            env = mock_issue_service(root, origin, 42)
+            env = setup_issue_remote(repo, 42)
             args = ["init", "shared", "--title", "Shared", "--issue", "42"]
             # Exit the worker after a real push, before its caller can inspect the result.
             crash_worker = """
@@ -241,7 +244,7 @@ runpy.run_path('factory/bin/job', run_name='__main__')
             self.assertFalse(record.exists())
             claimed_sha = subprocess.check_output(
                 ["git", "--git-dir", str(origin), "rev-parse", "--verify",
-                 "refs/heads/factory-claims/issue-42"], text=True).strip()
+                 "refs/heads/factory-claims/issue-42"], text=True, env=clean_git_env()).strip()
             recovered = run_script("job", "--repo", str(repo), *args, env=env)
             self.assertEqual(recovered.returncode, 0, recovered.stderr)
             job = json.loads(record.read_text(encoding="utf-8"))
@@ -260,7 +263,7 @@ runpy.run_path('factory/bin/job', run_name='__main__')
             owner = init_temp_repo(root)
             linked = root / "linked"
             subprocess.run(["git", "-C", str(owner), "worktree", "add", "--detach", str(linked)],
-                           check=True, capture_output=True)
+                           check=True, capture_output=True, env=clean_git_env())
             first = init_fixture_issue(owner, "shared", "Shared", 42)
             self.assertEqual(first.returncode, 0, first.stderr)
             env = mock_issue_service(linked, root / "origin.git", 42)
@@ -277,10 +280,7 @@ runpy.run_path('factory/bin/job', run_name='__main__')
             root = Path(tmp)
             repo = init_temp_repo(root)
             origin = root / "origin.git"
-            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
-                            "https://github.com/K0V4C/Erwin.git"], check=True)
-            env = mock_issue_service(root, origin, 42)
+            env = setup_issue_remote(repo, 42)
             response = root / "mock-gh" / "issue.json"
             response.write_text("invalid response", encoding="utf-8")
             args = ("job", "--repo", str(repo), "init", "shared", "--title", "Shared", "--issue", "42")
@@ -291,19 +291,25 @@ runpy.run_path('factory/bin/job', run_name='__main__')
             self.assertFalse(record.exists())
             ref = "refs/heads/factory-claims/issue-42"
             probe = ["git", "--git-dir", str(origin), "show-ref", "--verify", "--quiet", ref]
-            self.assertEqual(subprocess.run(probe).returncode, 0)
+            self.assertEqual(subprocess.run(probe, env=clean_git_env()).returncode, 0)
 
             response.write_text(json.dumps({"number": 42, "state": "closed", "labels": []}), encoding="utf-8")
             stale = run_script(*args, env=env)
             self.assertNotEqual(stale.returncode, 0)
             self.assertIn("no longer eligible", stale.stderr)
             self.assertFalse(record.exists())
-            self.assertEqual(subprocess.run(probe).returncode, 1)
+            self.assertEqual(subprocess.run(probe, env=clean_git_env()).returncode, 1)
 
     def test_only_one_clone_enters_intake_for_a_shared_issue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             seed = init_temp_repo(root)
+            sentinel = (root / "caller-origin.git").as_uri()
+            subprocess.run(["git", "-C", str(seed), "remote", "add", "origin", sentinel],
+                           check=True, env=clean_git_env())
+            hook_env = patch.dict(os.environ, {"GIT_DIR": str(seed / ".git")})
+            hook_env.start()
+            self.addCleanup(hook_env.stop)
             origin = root / "origin.git"
             env = clean_git_env({"GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0"})
 
@@ -319,8 +325,11 @@ runpy.run_path('factory/bin/job', run_name='__main__')
                 worker.parent.mkdir()
                 clone(origin, worker)
                 subprocess.run(["git", "-C", str(worker), "remote", "set-url", "origin",
-                                "https://github.com/K0V4C/Erwin.git"], check=True)
+                                "https://github.com/K0V4C/Erwin.git"], check=True, env=env)
             env.update(mock_issue_service(root, origin, 42))
+            caller_origin = subprocess.check_output(["git", "-C", str(seed), "remote", "get-url", "origin"],
+                                                    text=True, env=clean_git_env()).strip()
+            self.assertEqual(caller_origin, sentinel, "worker setup modified the calling repository")
 
             # Both workers have selected the same eligible issue before either starts.
             issue = {"number": 42, "title": "Shared request"}
@@ -352,7 +361,7 @@ runpy.run_path('factory/bin/job', run_name='__main__')
 
 
 class FactoryRouteTests(unittest.TestCase):
-    def test_low_risk_no_surfaces_always_includes_3_agent_review_panel(self) -> None:
+    def test_low_risk_no_surfaces_always_includes_4_agent_review_panel(self) -> None:
         res = run_script("route", "--repo", str(REPO_ROOT), "--risk", "low")
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
@@ -365,8 +374,9 @@ class FactoryRouteTests(unittest.TestCase):
             models_by_slot,
             {
                 "gemini": "gemini-4-neon",
-                "opus": "claude-opus-5.5",
+                "argon": "gemini-4-argon",
                 "sol": "gpt-6.2-sol",
+                "haiku": "claude-haiku-5.5",
             },
         )
 
@@ -384,11 +394,12 @@ class FactoryRouteTests(unittest.TestCase):
             models_by_slot,
             {
                 "gemini": "gemini-4-neon",
-                "opus": "claude-opus-5.5",
+                "argon": "gemini-4-argon",
                 "sol": "gpt-6.2-sol",
+                "haiku": "claude-haiku-5.5",
                 "ux": "claude-sonnet-5.5",
                 "ui": "claude-haiku-5.5",
-                "security": "claude-opus-5.5",
+                "security": "gemini-4-argon",
             },
         )
 
@@ -405,8 +416,9 @@ class FactoryRouteTests(unittest.TestCase):
             self.assertEqual(data["risk"], "high")
             self.assertEqual(data["next_action"], "run_pipeline")
             self.assertIn("gemini", data["reviewers"])
-            self.assertIn("opus", data["reviewers"])
+            self.assertIn("argon", data["reviewers"])
             self.assertIn("sol", data["reviewers"])
+            self.assertIn("haiku", data["reviewers"])
             self.assertIn("ux", data["reviewers"])
             self.assertNotIn("security", data["reviewers"])
 
@@ -459,7 +471,7 @@ class FactoryConfigAndUpgradeTests(unittest.TestCase):
                 "--repo",
                 str(repo),
                 "--available",
-                "gemini-4-neon,claude-opus-5.5,gpt-6.2-astra",
+                "gemini-4-neon,claude-haiku-5.5,gpt-6.2-astra",
             )
             self.assertEqual(res_none.returncode, 0, res_none.stderr)
             self.assertFalse(json.loads(res_none.stdout)["upgrade_available"])
@@ -470,7 +482,7 @@ class FactoryConfigAndUpgradeTests(unittest.TestCase):
                 "--repo",
                 str(repo),
                 "--available-models",
-                "gemini-4-neon,gpt-6.3-astra,claude-opus-5.5",
+                "gemini-4-neon,gpt-6.3-astra,claude-haiku-5.5",
                 "--apply",
             )
             self.assertEqual(res_apply.returncode, 0, res_apply.stderr)
@@ -481,6 +493,9 @@ class FactoryConfigAndUpgradeTests(unittest.TestCase):
             self.assertEqual(updated_cfg["steps"]["spec-writer"]["model"], "gpt-6.3-astra")
             self.assertEqual(updated_cfg["steps"]["prompt-guard"]["model"], "gpt-6.3-astra")
             self.assertEqual(updated_cfg["review_panel"]["gemini"]["model"], "gpt-6.3-astra")
+            # Classification and Haiku council slots remain pinned to claude-haiku-5.5
+            self.assertEqual(updated_cfg["steps"]["intake"]["model"], "claude-haiku-5.5")
+            self.assertEqual(updated_cfg["review_panel"]["haiku"]["model"], "claude-haiku-5.5")
             # Rule definition itself must stay intact
             self.assertEqual(updated_cfg["model_upgrade_rules"][0]["from"], "gemini-4-neon")
 
@@ -493,9 +508,97 @@ class FactoryConfigAndUpgradeTests(unittest.TestCase):
             self.assertIn("model: gpt-6.3-astra", updated_yaml)
             self.assertIn("from: gemini-4-neon", updated_yaml)
 
+    def test_intake_classification_haiku_council_and_pricing_allowlist(self) -> None:
+        # 1. Verify intake classification uses claude-haiku-5.5 (medium)
+        intake_res = run_script("job", "--repo", str(REPO_ROOT), "step-config", "intake")
+        self.assertEqual(intake_res.returncode, 0, intake_res.stderr)
+        intake_cfg = json.loads(intake_res.stdout)
+        self.assertEqual(intake_cfg["agent"], "intake")
+        self.assertEqual(intake_cfg["model"], "claude-haiku-5.5")
+        self.assertEqual(intake_cfg["reasoning_effort"], "medium")
+
+        # 2. Verify review_panel haiku slot resolves via both `haiku` and `review:haiku`
+        for selector in ("haiku", "review:haiku"):
+            haiku_res = run_script("job", "--repo", str(REPO_ROOT), "step-config", selector)
+            self.assertEqual(haiku_res.returncode, 0, haiku_res.stderr)
+            haiku_cfg = json.loads(haiku_res.stdout)
+            self.assertEqual(haiku_cfg["agent"], "reviewer-code")
+            self.assertEqual(haiku_cfg["model"], "claude-haiku-5.5")
+            self.assertEqual(haiku_cfg["reasoning_effort"], "high")
+            self.assertTrue(haiku_cfg.get("focus"))
+
+        # 3. Verify primary reasoning/security steps remain on gemini-4-neon
+        all_res = run_script("job", "--repo", str(REPO_ROOT), "step-config", "all")
+        self.assertEqual(all_res.returncode, 0, all_res.stderr)
+        all_cfg = json.loads(all_res.stdout)
+        for step_name in ("feature-planner", "spec-writer", "builder", "approver", "prompt-guard"):
+            self.assertEqual(all_cfg["steps"][step_name]["model"], "gemini-4-neon")
+        self.assertEqual(set(all_cfg["review_panel"].keys()), {"gemini", "argon", "sol", "haiku"})
+
+        # 4. Verify pricing.models allowlist excludes removed legacy model and usage falls back cleanly
+        cfg = json.loads((REPO_ROOT / "factory" / "config.json").read_text(encoding="utf-8"))
+        expected_pricing_models = {
+            "gemini-4-neon",
+            "gemini-4-argon",
+            "gpt-6.3-astra",
+            "claude-sonnet-5.5",
+            "claude-haiku-5.5",
+            "gpt-6.2-sol",
+            "default",
+        }
+        self.assertEqual(set(cfg["pricing"]["models"].keys()), expected_pricing_models)
+
+        legacy_token = "".join(("op", "us"))
+        legacy_model = f"claude-{legacy_token}-5.5"
+        self.assertNotIn(legacy_model, cfg["pricing"]["models"])
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(Path(td))
+            db_path = Path(td) / "legacy-session-store.db"
+            create_mock_copilot_db(db_path, str(repo))
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "INSERT INTO assistant_usage_events (session_id, turn_index, agent_id, model, reasoning_effort, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, request_multiplier, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("sess-1", 3, "reviewer-code", legacy_model, "high", 1000, 500, 0, 0, 0, 1.0, 500, "2026-12-10T10:05:00Z"),
+            )
+            conn.commit()
+            conn.close()
+            usage_res = run_script("usage", "--repo", str(repo), "--db", str(db_path), "--handle", "K0V4C", "summary")
+            self.assertEqual(usage_res.returncode, 0, usage_res.stderr)
+            usage_data = json.loads(usage_res.stdout)
+            self.assertIn(legacy_model, usage_data["by_model"])
+            # Default fallback rate: 1000 input @ $3.00/1M ($0.0030) + 500 output @ $15.00/1M ($0.0075) = $0.0105
+            self.assertEqual(usage_data["by_model"][legacy_model]["estimated_usd"], 0.0105)
+            self.assertEqual(usage_data["totals"]["estimated_usd"], 0.0415)
+
+        # 5. Verify .github/agents/intake.md frontmatter declares claude-haiku-5.5
+        intake_md = (REPO_ROOT / ".github" / "agents" / "intake.md").read_text(encoding="utf-8")
+        self.assertIn("\nmodel: claude-haiku-5.5\n", intake_md)
+
+        # 6. Verify zero case-insensitive matches for removed legacy model token across tracked factory files
+        scan_targets = [
+            REPO_ROOT / "factory" / "config.json",
+            REPO_ROOT / "factory" / "factory.yaml",
+            REPO_ROOT / "AGENTS.md",
+            REPO_ROOT / "factory" / "stages",
+            REPO_ROOT / "factory" / "tests",
+            REPO_ROOT / ".github" / "skills",
+            REPO_ROOT / ".github" / "agents",
+        ]
+        offending: list[str] = []
+        for target in scan_targets:
+            files = [target] if target.is_file() else [p for p in target.rglob("*") if p.is_file()]
+            for path in files:
+                if "__pycache__" in path.parts:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                if legacy_token in text.lower():
+                    offending.append(str(path.relative_to(REPO_ROOT)))
+        self.assertEqual(offending, [], f"Found removed legacy model token in: {offending}")
+
 
 class FactoryLifecycleTests(unittest.TestCase):
-    def test_job_transitions_unanimous_3_panel_and_checkpoints(self) -> None:
+    def test_job_transitions_unanimous_4_panel_and_checkpoints(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(Path(td))
 
@@ -512,20 +615,35 @@ class FactoryLifecycleTests(unittest.TestCase):
             rt = run_script("job", "--repo", str(repo), "set-routing", "001-hello", "--risk", "low")
             self.assertEqual(rt.returncode, 0, rt.stderr)
 
-            # 1 of 3 reviewers is NOT complete
+            # 1, 2, and 3 of 4 reviewers are NOT complete
             r1 = run_script("job", "--repo", str(repo), "record-review", "001-hello", "gemini", "PASS")
             self.assertEqual(r1.returncode, 0, r1.stderr)
             self.assertFalse(json.loads(r1.stdout)["complete"])
 
-            r2 = run_script("job", "--repo", str(repo), "record-review", "001-hello", "opus", "PASS")
+            r2 = run_script("job", "--repo", str(repo), "record-review", "001-hello", "argon", "PASS")
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertFalse(json.loads(r2.stdout)["complete"])
 
             r3 = run_script("job", "--repo", str(repo), "record-review", "001-hello", "sol", "PASS")
             self.assertEqual(r3.returncode, 0, r3.stderr)
-            final_state = json.loads(r3.stdout)
+            self.assertFalse(json.loads(r3.stdout)["complete"])
+
+            r4 = run_script("job", "--repo", str(repo), "record-review", "001-hello", "haiku", "PASS")
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            final_state = json.loads(r4.stdout)
             self.assertTrue(final_state["complete"])
             self.assertTrue(final_state["all_pass"])
+            self.assertEqual(final_state["expected_reviewers"], ["argon", "gemini", "haiku", "sol"])
+
+            # Verify haiku CHANGES blocks unanimity on a review round
+            for slot, verdict in (("gemini", "PASS"), ("argon", "PASS"), ("sol", "PASS"), ("haiku", "CHANGES")):
+                rr = run_script(
+                    "job", "--repo", str(repo), "record-review", "001-hello", slot, verdict, "--round", "2"
+                )
+                self.assertEqual(rr.returncode, 0, rr.stderr)
+            changes_state = json.loads(rr.stdout)
+            self.assertTrue(changes_state["complete"])
+            self.assertFalse(changes_state["all_pass"])
 
             # Record stage span + checkpoint + restore
             sp = run_script(
@@ -556,7 +674,7 @@ class FactoryLifecycleTests(unittest.TestCase):
                 "checkpoint",
                 "001-hello",
                 "--summary",
-                "All 3 reviewers passed",
+                "All 4 reviewers passed",
                 "--next-step",
                 "Run approver",
                 "--trigger",
@@ -568,11 +686,11 @@ class FactoryLifecycleTests(unittest.TestCase):
             self.assertEqual(rs.returncode, 0, rs.stderr)
             restored = json.loads(rs.stdout)
             self.assertTrue(restored["has_checkpoint"])
-            self.assertIn("All 3 reviewers passed", restored["checkpoint"])
+            self.assertIn("All 4 reviewers passed", restored["checkpoint"])
             self.assertIn("Run approver", restored["checkpoint"])
 
     def test_worktree_and_gate_pass_and_protected_path_fail(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix="gate with spaces ") as td:
             repo = init_temp_repo(Path(td), with_platforms=True)
             run_script("job", "--repo", str(repo), "init", "002-wt", "--title", "Worktree test")
 
@@ -595,6 +713,15 @@ class FactoryLifecycleTests(unittest.TestCase):
             self.assertTrue(checks_md.startswith("VERDICT: PASS"))
             self.assertTrue((repo / "factory" / "jobs" / "002-wt" / "round-1" / "diff.patch").is_file())
             self.assertTrue((repo / "factory" / "jobs" / "002-wt" / "round-1" / "builds.json").is_file())
+
+            # Use main's script, pass exactly one path, and retain its failure in the report.
+            (repo / "factory" / "checks.sh").write_bytes(
+                b'#!/usr/bin/env bash\n[[ $# == 1 && -d "$1/app" ]] || exit 99\nexit 37\n'
+            )
+            failed_checks = run_script("gate", "--repo", str(repo), "002-wt", "--skip-builds")
+            self.assertNotEqual(failed_checks.returncode, 0)
+            self.assertFalse(json.loads(failed_checks.stdout)["checks_ok"])
+            self.assertIn("exit code `37`", (repo / "factory/jobs/002-wt/round-1/checks.md").read_text())
 
             # Modifying a protected path must fail the gate
             (wt_path / "factory" / "checks.sh").write_text("#!/usr/bin/env bash\nexit 0\n# tampered\n", encoding="utf-8")
@@ -622,6 +749,63 @@ class FactoryLifecycleTests(unittest.TestCase):
 
 
 class FactoryBuildsGithubUsageDashboardTests(unittest.TestCase):
+    def test_checks_isolate_git_paths_from_tools_and_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app").mkdir()
+            tests = root / "factory" / "tests"
+            tests.mkdir(parents=True)
+            tools = root / "tools"
+            tools.mkdir()
+            for name in ("dart", "flutter"):
+                stub = tools / name
+                stub.write_bytes((
+                    "#!/usr/bin/env bash\nset -eu\n"
+                    "for key in " + " ".join(GIT_ENV_KEYS) + "; do\n"
+                    '  if printenv "$key" >/dev/null; then echo "leaked $key" >&2; exit 1; fi\n'
+                    'done\necho "${0##*/} $1" >> ../calls\n'
+                ).encode())
+                stub.chmod(0o755)
+            (tests / "test_env.py").write_text(
+                "import os, unittest\nclass HookEnvironment(unittest.TestCase):\n"
+                "    def test_isolation(self):\n"
+                f"        self.assertFalse(set({GIT_ENV_KEYS!r}).intersection(os.environ))\n",
+                encoding="utf-8",
+            )
+            bash = "bash"
+            if os.name == "nt":
+                exec_path = subprocess.check_output(["git", "--exec-path"], text=True).strip()
+                bash = str((Path(exec_path) / "../../../bin/bash.exe").resolve())
+            env = clean_git_env({key: "inherited-hook-path" for key in GIT_ENV_KEYS})
+            env.pop("BASH_ENV", None)
+            env["PATH"] = str(tools) + os.pathsep + env["PATH"]
+            result = subprocess.run(
+                [bash, "--", (REPO_ROOT / "factory/checks.sh").as_posix(), root.as_posix()],
+                cwd=root, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((root / "calls").read_text().splitlines(),
+                             ["dart format", "flutter analyze", "flutter test"])
+            self.assertIn("test_isolation", result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "Windows batch launcher")
+    def test_validate_builds_launches_flutter_batch_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = init_temp_repo(root, with_platforms=True)
+            tools = root / "SDK tools"
+            tools.mkdir()
+            (tools / "flutter.bat").write_text(
+                '@echo off\nif "%*"=="build windows --debug" exit /b 31\nexit /b 32\n',
+                encoding="ascii",
+            )
+            result = run_script(
+                "validate-builds", "--repo", str(repo), "--platforms", "windows",
+                env={"PATH": str(tools) + os.pathsep + os.environ["PATH"]},
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["platforms"][0]["exit_code"], 31)
+
     def test_validate_builds_5_platforms_and_missing_scaffold(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(Path(td), with_platforms=True)
@@ -676,9 +860,10 @@ class FactoryBuildsGithubUsageDashboardTests(unittest.TestCase):
             self.assertEqual(summary["totals"]["input_tokens"], 15000)
             self.assertEqual(summary["totals"]["cache_read_tokens"], 11000)
             self.assertAlmostEqual(summary["totals"]["cache_hit_ratio"], 11000 / 15000, places=3)
-            # Verify uncached USD calculation is lower than naive double-counted input billing
-            self.assertGreater(summary["totals"]["estimated_usd"], 0)
-            self.assertLess(summary["totals"]["estimated_usd"], 0.15)
+            # Verify exact uncached USD billing (double-billing cached tokens would yield $0.0440)
+            self.assertEqual(summary["by_model"]["gemini-4-neon"]["estimated_usd"], 0.0251)
+            self.assertEqual(summary["by_model"]["claude-haiku-5.5"]["estimated_usd"], 0.0058)
+            self.assertEqual(summary["totals"]["estimated_usd"], 0.031)
 
             exp_res = run_script("usage", "--repo", str(repo), "--db", str(db_path), "--handle", "K0V4C", "export")
             self.assertEqual(exp_res.returncode, 0, exp_res.stderr)

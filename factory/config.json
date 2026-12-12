@@ -65,7 +65,7 @@
     },
     "intake": {
       "agent": "intake",
-      "model": "gemini-4-neon",
+      "model": "claude-haiku-5.5",
       "reasoning_effort": "medium"
     },
     "route": {
@@ -112,9 +112,9 @@
       "reasoning_effort": "high",
       "focus": "spec compliance, architecture, cross-platform compatibility, and test integrity"
     },
-    "opus": {
+    "argon": {
       "agent": "reviewer-code",
-      "model": "claude-opus-5.5",
+      "model": "gemini-4-argon",
       "reasoning_effort": "high",
       "focus": "correctness, edge cases, security, and maintainability"
     },
@@ -123,6 +123,12 @@
       "model": "gpt-6.2-sol",
       "reasoning_effort": "high",
       "focus": "logic bugs, regressions, UX/UI quality, and test coverage"
+    },
+    "haiku": {
+      "agent": "reviewer-code",
+      "model": "claude-haiku-5.5",
+      "reasoning_effort": "high",
+      "focus": "Claude council opinion: API clarity, spec edge cases, regressions, and lean YAGNI discipline"
     }
   },
   "routing": {
@@ -136,7 +142,7 @@
       "ui": "claude-haiku-5.5"
     },
     "security": {
-      "security": "claude-opus-5.5"
+      "security": "gemini-4-argon"
     }
   },
   "model_upgrade_rules": [
@@ -159,17 +165,17 @@
         "cache_read_per_1m": 0.31,
         "cache_write_per_1m": 1.56
       },
+      "gemini-4-argon": {
+        "input_per_1m": 0.3,
+        "output_per_1m": 2.5,
+        "cache_read_per_1m": 0.08,
+        "cache_write_per_1m": 0.38
+      },
       "gpt-6.3-astra": {
         "input_per_1m": 2.5,
         "output_per_1m": 15.0,
         "cache_read_per_1m": 0.62,
         "cache_write_per_1m": 3.12
-      },
-      "claude-opus-5.5": {
-        "input_per_1m": 15.0,
-        "output_per_1m": 75.0,
-        "cache_read_per_1m": 1.5,
-        "cache_write_per_1m": 18.75
       },
       "claude-sonnet-5.5": {
         "input_per_1m": 3.0,
