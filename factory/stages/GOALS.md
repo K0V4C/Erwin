@@ -2,7 +2,7 @@
 
 The cheap `critic` agent (`claude-haiku-5.5`) evaluates every passing build against this
 concrete checklist **before** the expensive 3-model review panel (`gemini-4-neon`,
-`claude-opus-5.5`, `gpt-6.2-sol`) is invoked.
+`gemini-4-argon`, `gpt-6.2-sol`) is invoked.
 
 ## Mandatory Goals
 

@@ -43,6 +43,8 @@ factory/
 .github/
   skills/factory/SKILL.md         Orchestrator skill (/factory)
   skills/factory-visualize/       Terminal loop visualizer skill (/factory-visualize -> claude-haiku-5.5)
+  skills/ponytail*/SKILL.md       Vendored Ponytail lean/YAGNI skills (/ponytail, /ponytail-review,
+                                  /ponytail-audit, /ponytail-debt, /ponytail-help)
   agents/*.md                     Role-specific custom agents (feature-planner, intake, spec-writer, builder,
                                   critic, reviewer-*, approver, visualizer)
 docs/                             Product spec and structured autonomous decision log (docs/decisions.md)
@@ -86,6 +88,7 @@ cd app && flutter run -d linux   # or -d chrome / -d macos / -d windows
 ## Engineering Rules
 
 - Keep changes focused on the current task; do not edit unrelated files.
+- Apply Ponytail smallest-complete-change / YAGNI discipline (see `/ponytail`, `/ponytail-review`, `/ponytail-audit`, `/ponytail-debt`, `/ponytail-help`): prefer the smallest complete diff and reuse existing codebase patterns without speculative abstractions, while never cutting `./factory/checks.sh`, behavioral tests, security, accessibility, isolated worktrees, `protected_paths`, or the mandatory 3-model review panel.
 - Never weaken, skip, or delete tests to make checks pass.
 - Do not modify `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`) during feature jobs.
 - Follow strict Dart analysis (`flutter analyze --fatal-infos`) and `dart format`.

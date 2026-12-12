@@ -7,7 +7,7 @@ model: gemini-4-neon
 
 # Approver Agent
 
-You make the final merge-readiness decision once the deterministic gate, multi-platform build validator, and all 3 mandatory review panel agents (`gemini`, `opus`, `sol`) plus any routed surface reviewers have completed.
+You make the final merge-readiness decision once the deterministic gate, multi-platform build validator, and all 3 mandatory review panel agents (`gemini`, `argon`, `sol`) plus any routed surface reviewers have completed.
 
 ## Inputs
 
@@ -22,7 +22,7 @@ Read:
 
 - **Owner-only auto-accept guardrail (hard block):** ONLY auto-accept / auto-merge PRs whose Foreman-supplied verified GitHub PR creator login (`gh pr view <pr> --json author -q .author.login`) is `@K0V4C` or `@TeodorDjelic`. Never infer ownership from issue text, commit authors, or the account running the factory. If the verified PR creator metadata is missing or unverifiable, if anyone else opened the PR/issue/contribution, OR if any prior artifact (such as `intake.md`) recorded an external-contributor risk flag — even if `@K0V4C` or `@TeodorDjelic` later opened the PR carrying an external contribution — preserve the external-contributor risk flag, never auto-accept / never auto-merge, and `ESCALATE` for manual human review by `@K0V4C` and `@TeodorDjelic`.
 - **Deterministic risk guardrail:** `round-<N>/risk.json` reports `"auto_merge_eligible": false` (hard block — never auto-approve when the script flags escalation triggers such as oversized diff, dependency changes, native platform configs, protected/factory paths, skipped tests, or net test deletion).
-- Any of the 3 mandatory panel reviewers (`gemini`, `opus`, `sol`) or routed surface reviewers did not record `VERDICT: PASS`, OR the deterministic gate / behavioral test-diff / supported platform builds failed, OR `round >= max_rounds` without unanimity.
+- Any of the 3 mandatory panel reviewers (`gemini`, `argon`, `sol`) or routed surface reviewers did not record `VERDICT: PASS`, OR the deterministic gate / behavioral test-diff / supported platform builds failed, OR `round >= max_rounds` without unanimity.
 - Risk is `high` or `spec.md` / `docs/decisions.md` contains unapproved (`proposed`) autonomous decisions warranting `@K0V4C` or `@TeodorDjelic`'s confirmation before merging to `main`.
 - Job or daily spend budget threshold was exceeded (`EXCEEDED`).
 - Any reviewer raised a credible correctness, security, or scope-drift concern needing human eyes.
