@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:erwin/core/navigation/erwin_destination.dart';
 import 'package:erwin/core/navigation/erwin_destination_placeholder.dart';
 import 'package:erwin/core/theme/app_theme.dart';
@@ -99,12 +101,14 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
+      useSafeArea: true,
       builder: (BuildContext sheetContext) {
         final ErwinTokens tokens = ErwinTokens.of(sheetContext);
         final TextTheme text = Theme.of(sheetContext).textTheme;
         final ColorScheme colors = Theme.of(sheetContext).colorScheme;
         return SafeArea(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: EdgeInsets.fromLTRB(
               tokens.spacingLg,
               tokens.spacingSm,
@@ -156,18 +160,53 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
     );
   }
 
-  Widget _buildDestinationBody(
-    BuildContext context, {
-    required bool isDesktop,
-  }) {
+  Widget _buildDestinationBody({required bool isDesktop}) {
     final WidgetBuilder? builder =
         widget.destinationBuilders?[_selectedDestination];
     if (builder != null) {
-      return builder(context);
+      return Builder(builder: builder);
     }
     return ErwinDestinationPlaceholder(
       destination: _selectedDestination,
       onQuickAdd: () => _handleQuickAdd(isDesktop: isDesktop),
+    );
+  }
+
+  double? _mobileNavigationBarHeight(
+    BuildContext context,
+    double availableWidth,
+  ) {
+    final TextScaler rawScaler = MediaQuery.textScalerOf(context);
+    if (rawScaler.scale(12.0) <= 12.0) {
+      return null;
+    }
+
+    final ThemeData theme = Theme.of(context);
+    final double baseHeight = theme.navigationBarTheme.height ?? 68.0;
+    final TextStyle labelStyle =
+        theme.textTheme.labelMedium ?? const TextStyle(fontSize: 12.0);
+    final TextScaler effectiveScaler = rawScaler.clamp(maxScaleFactor: 1.3);
+    final TextDirection textDirection = Directionality.of(context);
+    final double itemWidth = math.max(
+      48.0,
+      (availableWidth / ErwinDestination.values.length) - 8.0,
+    );
+
+    double maxLabelHeight = 0.0;
+    for (final ErwinDestination destination in ErwinDestination.values) {
+      final TextPainter painter = TextPainter(
+        text: TextSpan(text: destination.label, style: labelStyle),
+        textDirection: textDirection,
+        textScaler: effectiveScaler,
+      )..layout(maxWidth: itemWidth);
+      maxLabelHeight = math.max(maxLabelHeight, painter.height);
+    }
+
+    // Account for top padding (12), 32dp indicator, 4dp gap, and bottom padding (16).
+    const double nonLabelVerticalChrome = 64.0;
+    return math.max(
+      baseHeight,
+      (nonLabelVerticalChrome + maxLabelHeight).ceilToDouble(),
     );
   }
 
@@ -186,7 +225,7 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
     };
   }
 
-  Widget _buildMobileLayout(BuildContext context) {
+  Widget _buildMobileLayout(BuildContext context, double maxWidth) {
     final ErwinTokens tokens = ErwinTokens.of(context);
     return Scaffold(
       appBar: AppBar(
@@ -198,7 +237,7 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
         bottom: false,
         child: Padding(
           padding: EdgeInsets.all(tokens.spacingMd),
-          child: _buildDestinationBody(context, isDesktop: false),
+          child: _buildDestinationBody(isDesktop: false),
         ),
       ),
       floatingActionButton: FloatingActionButton(
@@ -209,6 +248,7 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
       ),
       floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
       bottomNavigationBar: NavigationBar(
+        height: _mobileNavigationBarHeight(context, maxWidth),
         selectedIndex: _selectedDestination.index,
         onDestinationSelected: (int index) =>
             _selectDestination(ErwinDestination.values[index]),
@@ -271,10 +311,7 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
                           color: colors.surface,
                           child: Padding(
                             padding: EdgeInsets.all(tokens.spacingLg),
-                            child: _buildDestinationBody(
-                              context,
-                              isDesktop: true,
-                            ),
+                            child: _buildDestinationBody(isDesktop: true),
                           ),
                         ),
                       ),
@@ -300,7 +337,7 @@ class _ErwinNavigationShellState extends State<ErwinNavigationShell> {
             if (constraints.maxWidth >= kErwinDesktopBreakpoint) {
               return _buildDesktopLayout(context);
             }
-            return _buildMobileLayout(context);
+            return _buildMobileLayout(context, constraints.maxWidth);
           },
         ),
       ),
@@ -341,10 +378,25 @@ class _ErwinDesktopSidebarState extends State<_ErwinDesktopSidebar> {
     super.dispose();
   }
 
+  void _focusIndex(
+    int targetIndex, {
+    required ScrollPositionAlignmentPolicy alignmentPolicy,
+  }) {
+    final FocusNode targetNode = _itemFocusNodes[targetIndex];
+    targetNode.requestFocus();
+    final BuildContext? targetContext = targetNode.context;
+    if (targetContext != null && targetContext.mounted) {
+      Scrollable.ensureVisible(targetContext, alignmentPolicy: alignmentPolicy);
+    }
+  }
+
   void _moveFocus(int currentIndex, int delta) {
     final int count = _itemFocusNodes.length;
     final int nextIndex = (currentIndex + delta + count) % count;
-    _itemFocusNodes[nextIndex].requestFocus();
+    final ScrollPositionAlignmentPolicy policy = nextIndex < currentIndex
+        ? ScrollPositionAlignmentPolicy.keepVisibleAtStart
+        : ScrollPositionAlignmentPolicy.keepVisibleAtEnd;
+    _focusIndex(nextIndex, alignmentPolicy: policy);
   }
 
   @override
@@ -415,26 +467,45 @@ class _ErwinDesktopSidebarState extends State<_ErwinDesktopSidebar> {
             ),
             Expanded(
               child: FocusTraversalGroup(
-                child: ListView.separated(
+                child: SingleChildScrollView(
                   padding: EdgeInsets.symmetric(
                     horizontal: tokens.spacingSm,
                     vertical: tokens.spacingMd,
                   ),
-                  itemCount: ErwinDestination.values.length,
-                  separatorBuilder: (BuildContext context, int index) =>
-                      SizedBox(height: tokens.spacingXs),
-                  itemBuilder: (BuildContext context, int index) {
-                    final ErwinDestination destination =
-                        ErwinDestination.values[index];
-                    return _ErwinSidebarDestinationTile(
-                      destination: destination,
-                      selected: destination == widget.selectedDestination,
-                      focusNode: _itemFocusNodes[index],
-                      onTap: () => widget.onDestinationSelected(destination),
-                      onMoveUp: () => _moveFocus(index, -1),
-                      onMoveDown: () => _moveFocus(index, 1),
-                    );
-                  },
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      for (
+                        int index = 0;
+                        index < ErwinDestination.values.length;
+                        index++
+                      ) ...<Widget>[
+                        if (index > 0) SizedBox(height: tokens.spacingXs),
+                        _ErwinSidebarDestinationTile(
+                          destination: ErwinDestination.values[index],
+                          selected:
+                              ErwinDestination.values[index] ==
+                              widget.selectedDestination,
+                          focusNode: _itemFocusNodes[index],
+                          onTap: () => widget.onDestinationSelected(
+                            ErwinDestination.values[index],
+                          ),
+                          onMoveUp: () => _moveFocus(index, -1),
+                          onMoveDown: () => _moveFocus(index, 1),
+                          onMoveHome: () => _focusIndex(
+                            0,
+                            alignmentPolicy: ScrollPositionAlignmentPolicy
+                                .keepVisibleAtStart,
+                          ),
+                          onMoveEnd: () => _focusIndex(
+                            ErwinDestination.values.length - 1,
+                            alignmentPolicy:
+                                ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -481,6 +552,8 @@ class _ErwinSidebarDestinationTile extends StatelessWidget {
     required this.onTap,
     required this.onMoveUp,
     required this.onMoveDown,
+    required this.onMoveHome,
+    required this.onMoveEnd,
   });
 
   final ErwinDestination destination;
@@ -489,6 +562,8 @@ class _ErwinSidebarDestinationTile extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback onMoveUp;
   final VoidCallback onMoveDown;
+  final VoidCallback onMoveHome;
+  final VoidCallback onMoveEnd;
 
   @override
   Widget build(BuildContext context) {
@@ -506,6 +581,8 @@ class _ErwinSidebarDestinationTile extends StatelessWidget {
       bindings: <ShortcutActivator, VoidCallback>{
         const SingleActivator(LogicalKeyboardKey.arrowUp): onMoveUp,
         const SingleActivator(LogicalKeyboardKey.arrowDown): onMoveDown,
+        const SingleActivator(LogicalKeyboardKey.home): onMoveHome,
+        const SingleActivator(LogicalKeyboardKey.end): onMoveEnd,
       },
       child: Semantics(
         selected: selected,
@@ -594,44 +671,48 @@ class _ErwinDesktopHeader extends StatelessWidget {
           ),
           child: Row(
             children: <Widget>[
-              Expanded(
-                child: Semantics(
-                  header: true,
-                  child: Text(
-                    destination.label,
-                    style: text.headlineSmall,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+              Semantics(
+                header: true,
+                child: Text(
+                  destination.label,
+                  style: text.headlineSmall,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
               SizedBox(width: tokens.spacingMd),
-              SizedBox(
-                width: 260,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(minHeight: tokens.minTapTarget),
-                  child: OutlinedButton(
-                    key: ErwinNavigationShell.desktopSearchKey,
-                    onPressed: onSearchPressed,
-                    child: Row(
-                      children: <Widget>[
-                        Icon(
-                          Icons.search,
-                          size: 20,
-                          color: colors.onSurfaceVariant,
-                        ),
-                        SizedBox(width: tokens.spacingSm),
-                        Expanded(
-                          child: Text(
-                            'Search Erwin',
-                            style: text.bodyMedium?.copyWith(
-                              color: colors.onSurfaceVariant,
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+              Expanded(
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minWidth: tokens.minTapTarget,
+                      maxWidth: 260,
+                      minHeight: tokens.minTapTarget,
+                    ),
+                    child: OutlinedButton(
+                      key: ErwinNavigationShell.desktopSearchKey,
+                      onPressed: onSearchPressed,
+                      child: Row(
+                        children: <Widget>[
+                          Icon(
+                            Icons.search,
+                            size: 20,
+                            color: colors.onSurfaceVariant,
                           ),
-                        ),
-                      ],
+                          SizedBox(width: tokens.spacingSm),
+                          Expanded(
+                            child: Text(
+                              'Search Erwin',
+                              style: text.bodyMedium?.copyWith(
+                                color: colors.onSurfaceVariant,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),

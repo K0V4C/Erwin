@@ -1,10 +1,17 @@
 import 'package:erwin/core/navigation/navigation.dart';
 import 'package:erwin/core/theme/app_theme.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../golden/golden_test_helpers.dart';
+
 void main() {
+  setUpAll(() async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await loadGoldenMaterialFonts();
+  });
   Future<void> setViewport(WidgetTester tester, Size size) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
@@ -333,31 +340,68 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'invokes custom destinationBuilders with a context inside the shell Scaffold in mobile and desktop modes',
+      (WidgetTester tester) async {
+        for (final Size viewport in <Size>[
+          const Size(390, 844),
+          const Size(1280, 800),
+        ]) {
+          ScaffoldState? resolvedScaffold;
+          await pumpShell(
+            tester,
+            size: viewport,
+            destinationBuilders: <ErwinDestination, WidgetBuilder>{
+              ErwinDestination.home: (BuildContext context) {
+                resolvedScaffold = Scaffold.maybeOf(context);
+                return const Center(child: Text('Scaffold-aware home'));
+              },
+            },
+          );
+
+          expect(find.text('Scaffold-aware home'), findsOneWidget);
+          expect(
+            resolvedScaffold,
+            isNotNull,
+            reason:
+                'Custom destination builder should resolve shell Scaffold at $viewport',
+          );
+        }
+      },
+    );
   });
 
   group('Keyboard navigation, semantics, platform targets & theme tokens', () {
     testWidgets(
-      'supports Alt+1..Alt+5 shortcuts and sidebar ArrowUp/ArrowDown + Enter',
+      'supports Alt+1..Alt+5 shortcuts, sidebar ArrowUp/ArrowDown/Home/End + Enter/Space, and Tab/Shift+Tab activation of Search and Quick add',
       (WidgetTester tester) async {
-        await pumpShell(tester, size: const Size(1280, 800));
-
-        await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
-        await tester.sendKeyEvent(LogicalKeyboardKey.digit4);
-        await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
-        await tester.pumpAndSettle();
-        expect(
-          find.text(ErwinDestination.investments.placeholderTitle),
-          findsOneWidget,
+        int searchCount = 0;
+        int quickAddCount = 0;
+        await pumpShell(
+          tester,
+          size: const Size(1280, 800),
+          onSearchPressed: () => searchCount++,
+          onQuickAddPressed: () => quickAddCount++,
         );
 
-        await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
-        await tester.sendKeyEvent(LogicalKeyboardKey.digit1);
-        await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
-        await tester.pumpAndSettle();
-        expect(
-          find.text(ErwinDestination.home.placeholderTitle),
-          findsOneWidget,
-        );
+        final List<(LogicalKeyboardKey, ErwinDestination)> shortcuts =
+            <(LogicalKeyboardKey, ErwinDestination)>[
+              (LogicalKeyboardKey.digit2, ErwinDestination.savings),
+              (LogicalKeyboardKey.digit3, ErwinDestination.budgets),
+              (LogicalKeyboardKey.digit4, ErwinDestination.investments),
+              (LogicalKeyboardKey.digit5, ErwinDestination.profile),
+              (LogicalKeyboardKey.digit1, ErwinDestination.home),
+            ];
+
+        for (final (LogicalKeyboardKey key, ErwinDestination expected)
+            in shortcuts) {
+          await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+          await tester.sendKeyEvent(key);
+          await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+          await tester.pumpAndSettle();
+          expect(find.text(expected.placeholderTitle), findsOneWidget);
+        }
 
         // Move focus into sidebar via Tab and navigate with ArrowDown + Enter.
         await tester.sendKeyEvent(LogicalKeyboardKey.tab);
@@ -371,8 +415,176 @@ void main() {
           findsOneWidget,
         );
 
-        // ArrowUp returns focus to Home, Space activates it.
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        // End jumps to Profile; Space activates it.
+        await tester.sendKeyEvent(LogicalKeyboardKey.end);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pumpAndSettle();
+        expect(
+          find.text(ErwinDestination.profile.placeholderTitle),
+          findsOneWidget,
+        );
+
+        // Home jumps back to Home; ArrowUp wraps or returns cleanly.
+        await tester.sendKeyEvent(LogicalKeyboardKey.home);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(
+          find.text(ErwinDestination.home.placeholderTitle),
+          findsOneWidget,
+        );
+
+        // Tab past remaining 4 sidebar items to reach desktop Search.
+        for (int i = 0; i < 5; i++) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pumpAndSettle();
+        }
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(searchCount, 1);
+
+        // Tab to Quick add and activate with Space.
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pumpAndSettle();
+        expect(quickAddCount, 1);
+
+        // Shift+Tab back to Search and activate with Enter.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(searchCount, 2);
+      },
+    );
+
+    testWidgets(
+      'scrolls focused sidebar destination into view on ArrowDown/ArrowUp/Home/End in a short desktop window',
+      (WidgetTester tester) async {
+        await pumpShell(tester, size: const Size(1024, 260));
+
+        final Finder sidebarScrollFinder = find.descendant(
+          of: find.byKey(ErwinNavigationShell.desktopSidebarKey),
+          matching: find.byType(SingleChildScrollView),
+        );
+        expect(sidebarScrollFinder, findsOneWidget);
+        final Rect viewportRect = tester.getRect(sidebarScrollFinder);
+
+        Finder sidebarTile(ErwinDestination destination) {
+          return find
+              .ancestor(
+                of: find.descendant(
+                  of: find.byKey(ErwinNavigationShell.desktopSidebarKey),
+                  matching: find.text(destination.label),
+                ),
+                matching: find.byType(InkWell),
+              )
+              .first;
+        }
+
+        // Tab into sidebar (focuses Home).
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+
+        // Move down 4 times to Profile (initially offscreen at 260px height).
+        for (int i = 0; i < 4; i++) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+          await tester.pumpAndSettle();
+        }
+
+        final Rect profileRect = tester.getRect(
+          sidebarTile(ErwinDestination.profile),
+        );
+        expect(profileRect.top, greaterThanOrEqualTo(viewportRect.top - 0.5));
+        expect(
+          profileRect.bottom,
+          lessThanOrEqualTo(viewportRect.bottom + 0.5),
+        );
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(
+          find.text(ErwinDestination.profile.placeholderTitle),
+          findsOneWidget,
+        );
+
+        // Move back up 4 times to Home and verify Home is revealed before Space activation.
+        for (int i = 0; i < 4; i++) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+          await tester.pumpAndSettle();
+        }
+
+        final Rect homeRect = tester.getRect(
+          sidebarTile(ErwinDestination.home),
+        );
+        expect(homeRect.top, greaterThanOrEqualTo(viewportRect.top - 0.5));
+        expect(homeRect.bottom, lessThanOrEqualTo(viewportRect.bottom + 0.5));
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.space);
+        await tester.pumpAndSettle();
+        expect(
+          find.text(ErwinDestination.home.placeholderTitle),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'supports mobile keyboard traversal (Tab/Shift+Tab) and activation for FAB and bottom bar destinations',
+      (WidgetTester tester) async {
+        int quickAddCount = 0;
+        await pumpShell(
+          tester,
+          size: const Size(390, 844),
+          onQuickAddPressed: () => quickAddCount++,
+        );
+
+        // Tab until mobile FAB has primary focus, then activate with Enter.
+        final Finder fabFinder = find.byKey(
+          ErwinNavigationShell.mobileQuickAddKey,
+        );
+        bool fabFocused = false;
+        for (int i = 0; i < 10; i++) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pumpAndSettle();
+          final FocusNode? primary = FocusManager.instance.primaryFocus;
+          if (primary?.context != null &&
+              find
+                  .ancestor(
+                    of: find.byWidget(primary!.context!.widget),
+                    matching: fabFinder,
+                  )
+                  .evaluate()
+                  .isNotEmpty) {
+            fabFocused = true;
+            break;
+          }
+        }
+        expect(fabFocused, isTrue);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(quickAddCount, 1);
+
+        // Continue Tabbing into NavigationBar: Home -> Savings, then activate with Enter.
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+        expect(
+          find.text(ErwinDestination.savings.placeholderTitle),
+          findsOneWidget,
+        );
+
+        // Shift+Tab back to Home and activate with Space.
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
         await tester.pumpAndSettle();
         await tester.sendKeyEvent(LogicalKeyboardKey.space);
         await tester.pumpAndSettle();
@@ -437,9 +649,10 @@ void main() {
         final Size quickAddSize = tester.getSize(
           find.byKey(ErwinNavigationShell.desktopQuickAddKey),
         );
+        expect(searchSize.width, greaterThanOrEqualTo(48.0));
         expect(searchSize.height, greaterThanOrEqualTo(48.0));
-        expect(quickAddSize.height, greaterThanOrEqualTo(48.0));
         expect(quickAddSize.width, greaterThanOrEqualTo(48.0));
+        expect(quickAddSize.height, greaterThanOrEqualTo(48.0));
 
         for (final ErwinDestination destination in ErwinDestination.values) {
           final Finder itemInkWell = find.ancestor(
@@ -450,6 +663,7 @@ void main() {
             matching: find.byType(InkWell),
           );
           final Size itemSize = tester.getSize(itemInkWell.first);
+          expect(itemSize.width, greaterThanOrEqualTo(48.0));
           expect(itemSize.height, greaterThanOrEqualTo(48.0));
         }
       },
@@ -458,6 +672,177 @@ void main() {
         TargetPlatform.macOS,
         TargetPlatform.windows,
       }),
+    );
+
+    testWidgets(
+      'enforces >= 48x48dp interactive targets across mobile platforms',
+      (WidgetTester tester) async {
+        await pumpShell(tester, size: const Size(390, 844));
+
+        final Size fabSize = tester.getSize(
+          find.byKey(ErwinNavigationShell.mobileQuickAddKey),
+        );
+        expect(fabSize.width, greaterThanOrEqualTo(48.0));
+        expect(fabSize.height, greaterThanOrEqualTo(48.0));
+
+        final Finder navBarFinder = find.byType(NavigationBar);
+        for (final ErwinDestination destination in ErwinDestination.values) {
+          final Finder destinationTarget = find.ancestor(
+            of: find.descendant(
+              of: navBarFinder,
+              matching: find.text(destination.label),
+            ),
+            matching: find.byType(NavigationDestination),
+          );
+          final Size targetSize = tester.getSize(destinationTarget.first);
+          expect(
+            targetSize.width,
+            greaterThanOrEqualTo(48.0),
+            reason: 'Mobile nav target width for ${destination.label}',
+          );
+          expect(
+            targetSize.height,
+            greaterThanOrEqualTo(48.0),
+            reason: 'Mobile nav target height for ${destination.label}',
+          );
+        }
+      },
+      variant: const TargetPlatformVariant(<TargetPlatform>{
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
+    );
+
+    testWidgets(
+      'keeps Investments desktop heading untruncated at 840x800 and 1.5x text scale',
+      (WidgetTester tester) async {
+        await pumpShell(
+          tester,
+          size: const Size(840, 800),
+          textScale: 1.5,
+          initialDestination: ErwinDestination.investments,
+        );
+        expect(tester.takeException(), isNull);
+
+        final Finder headingFinder = find.descendant(
+          of: find.byKey(ErwinNavigationShell.desktopHeaderKey),
+          matching: find.text('Investments'),
+        );
+        expect(headingFinder, findsOneWidget);
+
+        final RenderParagraph headingParagraph = tester
+            .renderObject<RenderParagraph>(headingFinder);
+        expect(
+          headingParagraph.didExceedMaxLines,
+          isFalse,
+          reason: 'Investments heading must not truncate with ellipsis at 840x800 and 1.5x scale',
+        );
+
+        final Size searchSize = tester.getSize(
+          find.byKey(ErwinNavigationShell.desktopSearchKey),
+        );
+        final Size quickAddSize = tester.getSize(
+          find.byKey(ErwinNavigationShell.desktopQuickAddKey),
+        );
+        expect(searchSize.width, greaterThanOrEqualTo(48.0));
+        expect(searchSize.height, greaterThanOrEqualTo(48.0));
+        expect(quickAddSize.width, greaterThanOrEqualTo(48.0));
+        expect(quickAddSize.height, greaterThanOrEqualTo(48.0));
+      },
+    );
+
+    testWidgets(
+      'keeps all mobile NavigationBar icons and wrapped labels inside bar bounds and below FAB at 390x844 and 1.5x scale',
+      (WidgetTester tester) async {
+        await pumpShell(tester, size: const Size(390, 844), textScale: 1.5);
+        expect(tester.takeException(), isNull);
+
+        final Finder navBarFinder = find.byType(NavigationBar);
+        final Rect navBarRect = tester.getRect(navBarFinder);
+        final Rect fabRect = tester.getRect(
+          find.byKey(ErwinNavigationShell.mobileQuickAddKey),
+        );
+
+        expect(fabRect.bottom, lessThanOrEqualTo(navBarRect.top));
+
+        for (final ErwinDestination destination in ErwinDestination.values) {
+          final Finder labelFinder = find.descendant(
+            of: navBarFinder,
+            matching: find.text(destination.label),
+          );
+          expect(labelFinder, findsOneWidget);
+          final Rect labelRect = tester.getRect(labelFinder);
+          expect(
+            labelRect.top,
+            greaterThanOrEqualTo(navBarRect.top),
+            reason: '${destination.label} label top clipped above bar',
+          );
+          expect(
+            labelRect.bottom,
+            lessThanOrEqualTo(navBarRect.bottom),
+            reason: '${destination.label} label bottom clipped below bar',
+          );
+          expect(
+            labelRect.left,
+            greaterThanOrEqualTo(navBarRect.left),
+            reason: '${destination.label} label left clipped',
+          );
+          expect(
+            labelRect.right,
+            lessThanOrEqualTo(navBarRect.right),
+            reason: '${destination.label} label right clipped',
+          );
+          expect(labelRect.overlaps(fabRect), isFalse);
+
+          final IconData expectedIcon = destination == ErwinDestination.home
+              ? destination.selectedIcon
+              : destination.icon;
+          final Finder iconFinder = find.descendant(
+            of: navBarFinder,
+            matching: find.byIcon(expectedIcon),
+          );
+          expect(iconFinder, findsOneWidget);
+          final Rect iconRect = tester.getRect(iconFinder);
+          expect(
+            iconRect.top,
+            greaterThanOrEqualTo(navBarRect.top),
+            reason: '${destination.label} icon top clipped above bar',
+          );
+          expect(
+            iconRect.bottom,
+            lessThanOrEqualTo(navBarRect.bottom),
+            reason: '${destination.label} icon bottom clipped below bar',
+          );
+          expect(iconRect.overlaps(fabRect), isFalse);
+        }
+      },
+    );
+
+    testWidgets(
+      'keeps compact quick-entry sheet scrollable and Close button reachable at 640x360 landscape and 1.5x scale',
+      (WidgetTester tester) async {
+        await pumpShell(tester, size: const Size(640, 360), textScale: 1.5);
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.byKey(ErwinNavigationShell.mobileQuickAddKey));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        expect(find.text('Quick entry'), findsOneWidget);
+        final Finder closeButton = find.widgetWithText(FilledButton, 'Close');
+        expect(closeButton, findsOneWidget);
+
+        await tester.ensureVisible(closeButton);
+        await tester.pumpAndSettle();
+
+        final Size closeSize = tester.getSize(closeButton);
+        expect(closeSize.width, greaterThanOrEqualTo(48.0));
+        expect(closeSize.height, greaterThanOrEqualTo(48.0));
+
+        await tester.tap(closeButton);
+        await tester.pumpAndSettle();
+        expect(find.text('Quick entry'), findsNothing);
+      },
     );
 
     testWidgets(
