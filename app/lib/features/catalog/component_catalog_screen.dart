@@ -1,3 +1,4 @@
+import 'package:erwin/core/navigation/navigation.dart';
 import 'package:erwin/core/theme/app_theme.dart';
 import 'package:erwin/core/widgets/widgets.dart';
 import 'package:material_ui/material_ui.dart';
@@ -171,6 +172,25 @@ class ComponentCatalogScreen extends StatelessWidget {
               title: 'Refreshing portfolio',
               message: 'Fetching latest market prices…',
               progress: 0.65,
+            ),
+          ),
+          SizedBox(height: tokens.spacingLg),
+          const ErwinSectionHeader(title: 'Master / Detail Layout'),
+          SizedBox(height: tokens.spacingSm),
+          const ErwinMasterDetailPane(
+            master: ErwinPanelCard(
+              padding: EdgeInsets.zero,
+              child: ErwinStateView.empty(
+                title: 'Master pane',
+                message: 'Primary list or summary workspace content.',
+              ),
+            ),
+            emptyDetail: ErwinPanelCard(
+              padding: EdgeInsets.zero,
+              child: ErwinStateView.empty(
+                title: 'Detail inspector',
+                message: 'Displays side by side on wide canvases.',
+              ),
             ),
           ),
         ],
