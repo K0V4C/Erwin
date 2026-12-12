@@ -9,6 +9,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from test_factory import BIN_DIR, clean_git_env, init_temp_repo
 
@@ -18,8 +19,8 @@ from factory_lib import capacity_lock, capacity_snapshot, load_config
 
 PRE_RECEIVE_HOOK = (
     b"#!/bin/sh\n"
-    b"while IFS= read -r old new ref; do\n"
-    b"  printf '%s %s %s\\n' \"$old\" \"$new\" \"$ref\" >> claim-writes.log\n"
+    b"while IFS= read -r line; do\n"
+    b"  printf '%s\\n' \"$line\" >> claim-writes.log\n"
     b"done\n"
 )
 
@@ -103,7 +104,8 @@ class OfflineClaimFixture:
             "GIT_ALLOW_PROTOCOL": "file",
             "GIT_TERMINAL_PROMPT": "0",
         }
-        self.repo = init_temp_repo(self.root)
+        with patch.dict(os.environ, self.env, clear=True):
+            self.repo = init_temp_repo(self.root)
         shutil.copy2(BIN_DIR / "dispatch", self.repo / "factory" / "bin" / "dispatch")
         (self.repo / "factory" / "bin" / "github").write_text(SERVICE, encoding="utf-8")
         self.git(self.repo, "add", "factory/bin")
@@ -217,7 +219,7 @@ class OfflineClaimFixture:
         return len(calls.read_text(encoding="utf-8").splitlines()) if calls.is_file() else 0
 
     def slots(self, repo: Path) -> dict:
-        with capacity_lock(repo):
+        with patch.dict(os.environ, self.env, clear=True), capacity_lock(repo):
             return capacity_snapshot(repo, load_config(repo))
 
     def run_job(self, repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -260,7 +262,7 @@ class OfflineClaimFixture:
 
 class CapacityClaimTests(unittest.TestCase):
     def make_fixture(self) -> OfflineClaimFixture:
-        area = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        area = tempfile.TemporaryDirectory(prefix="erwin-cap-claims-")
         self.addCleanup(area.cleanup)
         return OfflineClaimFixture(Path(area.name))
 
@@ -525,58 +527,64 @@ class CapacityClaimTests(unittest.TestCase):
         ready = fx.root / "queue-ready"
         release = fx.root / "queue-release"
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=1) as pool:
             dispatch_future = pool.submit(
                 fx.run_dispatch,
                 fx.repo,
                 AFTER_QUEUE_READY=str(ready),
                 AFTER_QUEUE_RELEASE=str(release),
             )
-            deadline = time.monotonic() + 15
-            while not ready.exists():
-                if dispatch_future.done():
-                    proc, evs = dispatch_future.result()
-                    self.fail(f"dispatch exited before queue barrier: rc={proc.returncode} err={proc.stderr} events={evs}")
-                if time.monotonic() >= deadline:
-                    self.fail("dispatch did not reach after-queue barrier")
-                time.sleep(0.02)
-            release.touch()
-            direct_future = pool.submit(
-                fx.run_job,
-                fx.repo,
-                "init",
-                "direct-11",
-                "--title",
-                "task 11",
-                "--issue",
-                "11",
-            )
+            try:
+                deadline = time.monotonic() + 15
+                while not ready.exists():
+                    if dispatch_future.done():
+                        proc, evs = dispatch_future.result()
+                        self.fail(
+                            f"dispatch exited before queue barrier: rc={proc.returncode} err={proc.stderr} events={evs}"
+                        )
+                    if time.monotonic() >= deadline:
+                        self.fail("dispatch did not reach after-queue barrier")
+                    time.sleep(0.02)
+                direct_proc = fx.run_job(
+                    fx.repo,
+                    "init",
+                    "direct-11",
+                    "--title",
+                    "task 11",
+                    "--issue",
+                    "11",
+                )
+                self.assertEqual(direct_proc.returncode, 0, direct_proc.stderr)
+                self.assertEqual(len(fx.claim_writes()), 1)
+                self.assertEqual(fx.claim_creates()[0][2], "refs/heads/factory-claims/issue-11")
+            finally:
+                release.touch()
             dispatch_proc, events = dispatch_future.result()
-            direct_proc = direct_future.result()
 
         self.assertEqual(dispatch_proc.returncode, 0, dispatch_proc.stderr)
         intakes = [e for e in events if e["event"] == "intake"]
-        done = events[-1]
+        self.assertEqual(intakes, [])
+        self.assertEqual(
+            events[-1],
+            {
+                "event": "done",
+                "status": "idle",
+                "reason": "no-slot",
+                "started": 0,
+                "busy": 0,
+                "stale": 0,
+            },
+        )
         writes = fx.claim_writes()
         self.assertEqual(len(writes), 1, writes)
         self.assertEqual(len(fx.claim_creates()), 1)
         self.assertEqual(fx.claim_deletes(), [])
-        self.assertEqual(len(fx.job_ids(fx.repo)), 1)
-
-        if intakes:
-            self.assertEqual(len(intakes), 1)
-            self.assertEqual(intakes[0]["issue"], 10)
-            self.assertEqual(direct_proc.returncode, 22, direct_proc.stderr)
-            self.assertIn("no-slot:", direct_proc.stderr)
-            self.assertEqual(writes[0][2], "refs/heads/factory-claims/issue-10")
-            self.assertFalse(any(w[2].endswith("issue-11") for w in writes))
-        else:
-            self.assertEqual(direct_proc.returncode, 0, direct_proc.stderr)
-            self.assertEqual(done["status"], "idle")
-            self.assertEqual(done["reason"], "no-slot")
-            self.assertEqual(done["started"], 0)
-            self.assertEqual(writes[0][2], "refs/heads/factory-claims/issue-11")
-            self.assertFalse(any(w[2].endswith("issue-10") for w in writes))
+        self.assertEqual(writes[0][2], "refs/heads/factory-claims/issue-11")
+        self.assertFalse(any(w[2].endswith("issue-10") for w in writes))
+        self.assertEqual(fx.job_ids(fx.repo), {"direct-11"})
+        self.assertEqual(len(fx.claim_wals(fx.repo)), 1)
+        self.assertEqual(len(fx.pending_pins(fx.repo)), 1)
+        self.assertEqual(fx.worktree_dirs(), set())
 
     def test_other_machine_takes_untouched_issue_and_local_admits_after_slot_freed(self):
         fx = self.make_fixture()
