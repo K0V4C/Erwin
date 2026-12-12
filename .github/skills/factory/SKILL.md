@@ -26,7 +26,7 @@ You are the **Foreman** orchestrator for Erwin's software factory (`factory/fact
 5. **Always run all 3 fresh parallel review panel agents** (`gemini`, `opus`, `sol`) from `factory/config.json -> review_panel`. All 3 must agree (`PASS`) to advance.
 6. **Never write product code yourself.** Delegate implementation to `builder` inside the job's isolated git worktree.
 7. **Parallel Worktrees & Serialized Merges:** Up to `concurrency` (default `6`, overridable in `factory/config.local.json`) independent tasks may run **in parallel**, each strictly inside its **own isolated git worktree** (`../Erwin-worktrees/<job-id>` on branch `factory/<job-id>`). Check `./factory/bin/worktree slots` and `./factory/bin/worktree conflicts` before dispatching overlapping work, **serialize merges to `main` one at a time** (`sync` -> re-`gate` -> `merge-pr` -> `worktree remove <job-id> --delete-branch`), and always enforce `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`).
-8. **UI PR Screenshots vs. Local Design References:** For any `ui`-surface job (or visual/layout change in `app/`), ensure up-to-date rendered screenshots of Erwin's changed UI (light/dark themes and/or affected viewports, from `./factory/bin/ui-preview` / Flutter goldens or rendered app previews) are embedded in the PR description via `github-pr-media` or Markdown PR image embeds — refreshed on visual rework rounds and never committed as stray temp files — before advancing to `critic` / `review`. Keep user-supplied external design references under `/.local/design-references/` strictly local-only and gitignored; never commit or upload/embed them in GitHub PRs, comments, or issues.
+8. **UI PR Screenshots vs. Local Design References:** For any `ui`-surface job **or** unflagged visual/layout change in `app/`, ensure up-to-date rendered screenshots of Erwin's changed UI (light/dark themes and/or affected viewports, from Flutter goldens / `./factory/bin/ui-preview --job-id <job-id> --target <worktree> --round <N>` or rendered app previews) are embedded in the published PR description via `github-pr-media` or Markdown PR image embeds — included in `build.md` before initial `./factory/bin/github create-pr <job-id>`, and refreshed directly in the existing PR body (e.g., via `gh pr edit <pr> --body-file ...`) on visual rework rounds, never committed as stray temp files — and verify/provide the published PR body (and relevant discussion) to `critic` and `reviewer-ui` before advancing. Across **all** jobs, keep user-supplied external design references under `/.local/design-references/` strictly local-only and gitignored / locally excluded (e.g., via `.gitignore` or `.git/info/exclude`); never commit or upload/embed them in GitHub PRs, comments, or issues.
 
 ## Pipeline (Open Factory Spec Blueprint: `factory/factory.yaml`)
 
@@ -58,13 +58,14 @@ git pull / open GitHub issues (K0V4C/Erwin)
               ./factory/bin/job transition <job-id> build
   └─> builder agent (steps.builder: gemini-4-neon medium, in worktree)
         ──> implements, writes behavioral tests (+ goldens if ui), logs choices in docs/decisions.md,
-            commits on factory/<job-id>, opens/updates PR (./factory/bin/github create-pr <job-id>),
-            writes build.md
+            commits on factory/<job-id>, writes build.md (with ## UI Screenshots before initial PR),
+            opens initial PR (./factory/bin/github create-pr <job-id>; on visual rework rounds,
+            refreshes the existing PR body directly via gh pr edit)
                          ./factory/bin/job transition <job-id> validate
   └─> ./factory/bin/gate <job-id>  (protected paths + checks.sh + 5-platform validate-builds
                                     + verify-test-diff fails-on-base + risk-classify guardrail)
-      [if ui surface] ./factory/bin/ui-preview --job-id <job-id> --target <worktree>
-                      (embed up-to-date rendered Erwin UI screenshots in PR description via github-pr-media / PR image embeds before critic/review; never commit stray temp files or upload/commit /.local/design-references/)
+      [if ui surface or visual/layout change in app/] ./factory/bin/ui-preview --job-id <job-id> --target <worktree> --round <N>
+                      (Foreman verifies published PR description embeds up-to-date rendered Erwin UI screenshots via github-pr-media / PR image embeds — refreshed via gh pr edit on rework — and provides the published PR body to critic & reviewer-ui before advancing; never commit stray temp files or commit/upload /.local/design-references/)
         ──> writes round-N/{checks.md, builds.json, test-diff.json, risk.json, diff.patch}
         ├─ FAIL -> if round < max_rounds: transition to build & send builder checks.md + test-diff.json
         │          else: transition to approve (for escalation)

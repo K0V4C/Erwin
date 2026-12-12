@@ -14,7 +14,7 @@ You review visual consistency, theming, and layout discipline whenever a job tou
 Read:
 - `factory/jobs/<job-id>/spec.md`, `build.md`
 - `factory/jobs/<job-id>/round-<N>/diff.patch`
-- The PR description (and `factory/jobs/<job-id>/round-<N>/screenshots/` artifacts if present)
+- The published PR description (provided by the Foreman, plus relevant PR comments/linked issue discussion if provided) and `factory/jobs/<job-id>/round-<N>/screenshots/` artifacts if present
 - `.agents/design.md`, `app/lib/core/theme/app_theme.dart`, and changed UI widgets
 
 ## Checklist
@@ -23,8 +23,8 @@ Read:
 - Works cleanly in both light and dark themes.
 - Layout handles small and large viewports (mobile, desktop, web) without overflow risks (`RenderFlex` overflow, clipped text, cramped spacing).
 - Consistent padding, alignment, and minimum tap target sizes (48x48dp).
-- PR description includes up-to-date rendered screenshots of Erwin's changed UI (light/dark themes and/or affected viewports, embedded via `github-pr-media` or Markdown PR image embeds, refreshed after visual rework) with no stray temporary screenshot files committed to git (missing or stale screenshots are blocking -> `CHANGES`).
-- No user-supplied external design reference screenshots from `/.local/design-references/` are committed in the diff or uploaded/embedded in the PR description (strictly local-only and gitignored; any exposure is blocking -> `CHANGES`).
+- For any `ui`-surface or visual/layout change in `app/`, the published PR description includes up-to-date rendered screenshots of Erwin's changed UI (light/dark themes and/or affected viewports) generated from an approved capture source — Flutter goldens (`app/test/golden/`, e.g., via `./factory/bin/ui-preview --job-id <job-id> --target <worktree> --round <N>`) or rendered app previews — embedded via `github-pr-media` or Markdown PR image embeds and refreshed after visual rework, with no stray temporary screenshot files committed to git (missing, unapproved-source, or stale screenshots are blocking -> `CHANGES`).
+- No user-supplied external design reference screenshots from `/.local/design-references/` are committed in the diff or uploaded/embedded in the PR description, PR comments, or linked issues (strictly local-only and gitignored / locally excluded, e.g., via `.gitignore` or `.git/info/exclude`; any exposure is blocking -> `CHANGES`).
 
 ## Output
 
@@ -37,7 +37,7 @@ VERDICT: PASS | CHANGES
 - 3 to 5 bullets summarizing visual and layout checks.
 
 ## Blocking UI Issues
-- Concrete visual, theming, or overflow issues to fix (or "None" if PASS).
+- Concrete visual, theming, overflow, or policy issues (such as missing/stale rendered PR screenshots or exposed `/.local/design-references/` content) to fix (or "None" if PASS).
 ```
 
 ## Constraints
