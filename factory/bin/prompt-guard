@@ -237,8 +237,7 @@ def run_llm_audit(
         model,
         "--output-format",
         "text",
-        "-p",
-        prompt,
+        "--silent",
     ]
     if effort:
         cmd.extend(["--reasoning-effort", effort])
@@ -246,8 +245,10 @@ def run_llm_audit(
     try:
         proc = subprocess.run(
             cmd,
+            input=prompt,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=timeout,
             check=False,
         )
@@ -256,6 +257,13 @@ def run_llm_audit(
             "executed": False,
             "verdict": "WARN",
             "summary": f"copilot prompt-guard timed out after {timeout}s.",
+            "findings": [],
+        }
+    except OSError as exc:
+        return {
+            "executed": False,
+            "verdict": "WARN",
+            "summary": f"Could not run copilot prompt-guard: {exc}",
             "findings": [],
         }
 
