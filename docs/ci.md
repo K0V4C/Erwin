@@ -20,7 +20,7 @@ All 6 matrix entries run with `fail-fast: false`, `timeout-minutes: 45`, and Flu
 | Web (release) | `ubuntu-latest` | `flutter build web --release` | `build/web/index.html`, `build/web/flutter_bootstrap.js` | Flutter SDK |
 | iOS (release, no-codesign) | `macos-latest` | `flutter build ios --release --no-codesign` | `build/ios/iphoneos/Runner.app` | Xcode (runner-preinstalled) |
 | macOS (release) | `macos-latest` | `flutter build macos --release` | `build/macos/Build/Products/Release/erwin.app` | Xcode (runner-preinstalled) |
-| Windows (release) | `windows-latest` | `flutter build windows --release` | `build/windows/x64/runner/Release/erwin.exe` | Visual Studio C++ toolchain (runner-preinstalled) |
+| Windows (release) | `windows-latest` | `flutter build windows --release` | `build/windows/x64/runner/Release/erwin.exe` | Visual Studio C++ toolchain (runner-preinstalled); `choco install unzip` (works around missing `unzip` on `windows-latest` for `subosito/flutter-action`, see `subosito/flutter-action#408`) |
 
 ## Aggregate Required Status Check (`All platform builds`)
 
