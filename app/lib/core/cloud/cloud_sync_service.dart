@@ -132,7 +132,7 @@ final class SyncRecordDto {
       id: id,
       collection: collection,
       version: version,
-      updatedAtUtc: updatedAtUtc.toUtc(),
+      updatedAtUtc: validateUtcDateTime(updatedAtUtc, 'updatedAtUtc'),
       deleted: deleted,
       envelope: envelope,
       payload: frozenPayload,

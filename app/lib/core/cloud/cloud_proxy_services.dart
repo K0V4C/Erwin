@@ -35,7 +35,7 @@ final class MarketQuoteDto {
       assetClass: assetClass,
       priceDecimal: priceDecimal,
       quoteCurrency: quoteCurrency,
-      asOfUtc: asOfUtc.toUtc(),
+      asOfUtc: validateUtcDateTime(asOfUtc, 'asOfUtc'),
       sourceName: sourceName,
     );
   }
@@ -126,7 +126,7 @@ final class MarketQuoteBatchResponse {
     }
     return MarketQuoteBatchResponse._(
       quotes: List<MarketQuoteDto>.unmodifiable(quotes),
-      fetchedAtUtc: fetchedAtUtc.toUtc(),
+      fetchedAtUtc: validateUtcDateTime(fetchedAtUtc, 'fetchedAtUtc'),
       unavailableSymbols: List<String>.unmodifiable(normalizedUnavailable),
     );
   }
@@ -230,7 +230,7 @@ final class OpenBankingLinkAttemptDto {
       attemptId: attemptId,
       connectionId: connectionId,
       authorizationUri: validatedUri,
-      expiresAtUtc: expiresAtUtc.toUtc(),
+      expiresAtUtc: validateUtcDateTime(expiresAtUtc, 'expiresAtUtc'),
     );
   }
 
@@ -316,10 +316,21 @@ final class OpenBankingConnectionDto {
       countryCode: countryCode,
       consentStatus: consentStatus,
       syncStatus: syncStatus,
-      scaDueAtUtc: scaDueAtUtc?.toUtc(),
-      reconfirmationDueAtUtc: reconfirmationDueAtUtc?.toUtc(),
-      consentExpiresAtUtc: consentExpiresAtUtc?.toUtc(),
-      lastSyncedAtUtc: lastSyncedAtUtc?.toUtc(),
+      scaDueAtUtc: scaDueAtUtc == null
+          ? null
+          : validateUtcDateTime(scaDueAtUtc, 'scaDueAtUtc'),
+      reconfirmationDueAtUtc: reconfirmationDueAtUtc == null
+          ? null
+          : validateUtcDateTime(
+              reconfirmationDueAtUtc,
+              'reconfirmationDueAtUtc',
+            ),
+      consentExpiresAtUtc: consentExpiresAtUtc == null
+          ? null
+          : validateUtcDateTime(consentExpiresAtUtc, 'consentExpiresAtUtc'),
+      lastSyncedAtUtc: lastSyncedAtUtc == null
+          ? null
+          : validateUtcDateTime(lastSyncedAtUtc, 'lastSyncedAtUtc'),
     );
   }
 
@@ -445,7 +456,7 @@ final class OpenBankingAccountDto {
       displayName: displayName,
       maskedIban: maskedIban,
       balance: balance,
-      asOfUtc: asOfUtc.toUtc(),
+      asOfUtc: validateUtcDateTime(asOfUtc, 'asOfUtc'),
     );
   }
 
@@ -622,7 +633,7 @@ final class OpenBankingSyncResultDto {
       connectionId: connectionId,
       syncStatus: syncStatus,
       transactions: List<OpenBankingTransactionDto>.unmodifiable(transactions),
-      syncedAtUtc: syncedAtUtc.toUtc(),
+      syncedAtUtc: validateUtcDateTime(syncedAtUtc, 'syncedAtUtc'),
     );
   }
 

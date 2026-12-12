@@ -3,6 +3,15 @@ import '../../domain/domain.dart';
 /// Maximum allowed nesting depth for JSON sync payloads.
 const int maxJsonPayloadDepth = 16;
 
+/// Maximum allowed nesting depth for serialized HTTP transport bodies.
+/// Accommodates envelope DTOs (such as [SyncPushRequest]) wrapping max-depth
+/// sync payloads while still bounding deeply nested JSON.
+const int maxTransportBodyDepth = 24;
+
+/// Four-digit ISO-8601 UTC year bounds shared by timestamp reader and writer.
+const int minUtcTimestampYear = 0;
+const int maxUtcTimestampYear = 9999;
+
 /// Cross-platform JavaScript safe integer bounds (`±(2^53 - 1)`).
 const int minSafeJsonInt = -9007199254740991;
 const int maxSafeJsonInt = 9007199254740991;
@@ -213,7 +222,19 @@ T requireEnum<T extends Enum>(
   throw FormatException('Unknown value "$raw" for field "$key".');
 }
 
-String formatUtcTimestamp(DateTime value) => value.toUtc().toIso8601String();
+DateTime validateUtcDateTime(DateTime value, String fieldName) {
+  final utc = value.toUtc();
+  if (utc.year < minUtcTimestampYear || utc.year > maxUtcTimestampYear) {
+    throw FormatException(
+      '$fieldName must have a 4-digit UTC year in '
+      '$minUtcTimestampYear..$maxUtcTimestampYear (got ${utc.year}).',
+    );
+  }
+  return utc;
+}
+
+String formatUtcTimestamp(DateTime value) =>
+    validateUtcDateTime(value, 'timestamp').toIso8601String();
 
 DateTime parseUtcTimestamp(Object? json, String fieldName) {
   if (json is! String) {
@@ -247,10 +268,10 @@ DateTime parseUtcTimestamp(Object? json, String fieldName) {
     );
   }
   try {
-    return DateTime.parse(json).toUtc();
+    return validateUtcDateTime(DateTime.parse(json), fieldName);
   } on FormatException {
     throw FormatException(
-      'Field "$fieldName" is not a valid ISO-8601 date-time.',
+      'Field "$fieldName" is not a valid 4-digit UTC ISO-8601 date-time.',
     );
   }
 }

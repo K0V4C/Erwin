@@ -125,6 +125,98 @@ void main() {
       );
     });
 
+    test('enforces 4-digit UTC year parity across reader, writer, and DTO constructors', () {
+      // Offset normalization crossing into extended year +010000 or negative year -000001
+      // must be rejected on read so accepted values always round-trip cleanly.
+      for (final boundaryCrossingTimestamp in const <String>[
+        '9999-12-31T23:30:00-01:00',
+        '0000-01-01T00:30:00+01:00',
+      ]) {
+        expect(
+          () => CloudSession.fromJson(<String, Object?>{
+            'userId': 'usr-01',
+            'accessToken': 'tok',
+            'expiresAtUtc': boundaryCrossingTimestamp,
+            'provider': 'email',
+          }),
+          throwsFormatException,
+          reason:
+              'Expected UTC year-boundary crossing "$boundaryCrossingTimestamp" to fail',
+        );
+      }
+
+      // Directly constructed extended-year and negative-year DateTimes must be
+      // rejected immediately at DTO construction.
+      for (final outOfRangeDate in <DateTime>[
+        DateTime.utc(10000, 1, 1),
+        DateTime.utc(-1, 12, 31, 23, 30),
+      ]) {
+        expect(
+          () => CloudSession(
+            userId: 'usr-01',
+            accessToken: 'tok',
+            expiresAtUtc: outOfRangeDate,
+            provider: CloudAuthProvider.email,
+          ),
+          throwsFormatException,
+        );
+        expect(
+          () => CloudUserProfile(
+            userId: 'usr-01',
+            linkedProviders: const <CloudAuthProvider>[CloudAuthProvider.email],
+            createdAtUtc: outOfRangeDate,
+          ),
+          throwsFormatException,
+        );
+        expect(
+          () => SyncRecordDto(
+            id: idA,
+            collection: 'transactions',
+            version: 1,
+            updatedAtUtc: outOfRangeDate,
+            deleted: false,
+            envelope: const SyncEnvelopeMetadata.plaintext(),
+            payload: const <String, Object?>{'k': 'v'},
+          ),
+          throwsFormatException,
+        );
+        expect(
+          () => PushRegistrationReceiptDto(
+            registrationId: 'reg-1',
+            registeredAtUtc: utcTime,
+            expiresAtUtc: outOfRangeDate,
+          ),
+          throwsFormatException,
+        );
+        expect(
+          () => OpenBankingConnectionDto(
+            connectionId: idA,
+            institutionId: 'bank-1',
+            institutionName: 'Bank',
+            countryCode: 'RS',
+            consentStatus: OpenBankingConsentStatus.active,
+            syncStatus: OpenBankingSyncStatus.ok,
+            lastSyncedAtUtc: outOfRangeDate,
+          ),
+          throwsFormatException,
+        );
+      }
+
+      // Valid 4-digit UTC boundary timestamps round-trip cleanly.
+      for (final validBoundary in const <String>[
+        '0000-01-01T00:00:00Z',
+        '9999-12-31T23:59:59Z',
+      ]) {
+        final parsed = CloudSession.fromJson(<String, Object?>{
+          'userId': 'usr-01',
+          'accessToken': 'tok',
+          'expiresAtUtc': validBoundary,
+          'provider': 'email',
+        });
+        expect(CloudSession.fromJson(parsed.toJson()), parsed);
+      }
+    });
+
     test('allows opaque query parameters containing dot sequences in HTTPS URIs while blocking path traversal', () {
       final signIn = CloudAuthSignInRequest(
         provider: CloudAuthProvider.oidc,

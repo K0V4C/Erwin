@@ -21,7 +21,7 @@ final class SharedBudgetMemberDto {
       userId: userId,
       role: role,
       displayName: displayName,
-      joinedAtUtc: joinedAtUtc.toUtc(),
+      joinedAtUtc: validateUtcDateTime(joinedAtUtc, 'joinedAtUtc'),
     );
   }
 
@@ -91,7 +91,7 @@ final class SharedBudgetDto {
       limit: limit,
       epoch: epoch,
       members: List<SharedBudgetMemberDto>.unmodifiable(members),
-      updatedAtUtc: updatedAtUtc.toUtc(),
+      updatedAtUtc: validateUtcDateTime(updatedAtUtc, 'updatedAtUtc'),
     );
   }
 
@@ -182,7 +182,7 @@ final class SharedBudgetContributionDto {
       amount: amount,
       occurredOn: occurredOn,
       note: note,
-      createdAtUtc: createdAtUtc.toUtc(),
+      createdAtUtc: validateUtcDateTime(createdAtUtc, 'createdAtUtc'),
     );
   }
 

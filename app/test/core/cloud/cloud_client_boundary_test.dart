@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:erwin/core/cloud/cloud.dart';
+import 'package:erwin/core/domain/domain.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 final class _FakeCloudTransport implements CloudTransport {
@@ -632,6 +633,203 @@ void main() {
 
       expect(result.errorOrNull?.code, CloudErrorCode.serializationError);
       expect(parserCalled, isFalse);
+    });
+
+    test('enforces exact-cap and 1-byte-over-cap response limits for ASCII, multibyte UTF-8, and reported byteLength', () async {
+      // Exact-cap ASCII body: {"v":"<120 x>"} => 128 UTF-8 bytes == maxResponseBytes.
+      final exactAscii = '{"v":"${'x' * 120}"}';
+      expect(utf8.encode(exactAscii).length, 128);
+      var exactAsciiParserCalled = false;
+      final exactAsciiBoundary = CloudClientBoundary(
+        config: remoteConfig,
+        transport: _FakeCloudTransport(
+          (_, _, _, _) async =>
+              CloudResponse(statusCode: 200, body: exactAscii, byteLength: 128),
+        ),
+      );
+      final exactAsciiResult = await exactAsciiBoundary.execute<String>(
+        CloudRequest(method: CloudHttpMethod.get, path: '/v1/sync'),
+        requiresAuth: false,
+        parser: (json) {
+          exactAsciiParserCalled = true;
+          return (json! as Map<String, Object?>)['v']! as String;
+        },
+      );
+      expect(exactAsciiResult, CloudSuccess<String>('x' * 120));
+      expect(exactAsciiParserCalled, isTrue);
+
+      // 1 byte over cap ASCII body (129 bytes) with understated byteLength.
+      final overAscii = '{"v":"${'x' * 121}"}';
+      expect(utf8.encode(overAscii).length, 129);
+      var overAsciiParserCalled = false;
+      final overAsciiBoundary = CloudClientBoundary(
+        config: remoteConfig,
+        transport: _FakeCloudTransport(
+          (_, _, _, _) async =>
+              CloudResponse(statusCode: 200, body: overAscii, byteLength: 10),
+        ),
+      );
+      final overAsciiResult = await overAsciiBoundary.execute<Object?>(
+        CloudRequest(method: CloudHttpMethod.get, path: '/v1/sync'),
+        requiresAuth: false,
+        parser: (json) {
+          overAsciiParserCalled = true;
+          return json;
+        },
+      );
+      expect(
+        overAsciiResult.errorOrNull?.code,
+        CloudErrorCode.serializationError,
+      );
+      expect(overAsciiParserCalled, isFalse);
+
+      // Exact-cap multibyte UTF-8 body: {"v":"<30 emoji>"} => 8 + 30*4 = 128 bytes
+      // while body.length (UTF-16 code units) is 8 + 60 = 68 <= 128.
+      final exactMultibyte = '{"v":"${'😀' * 30}"}';
+      expect(exactMultibyte.length, lessThan(128));
+      expect(utf8.encode(exactMultibyte).length, 128);
+      var exactMultiParserCalled = false;
+      final exactMultiBoundary = CloudClientBoundary(
+        config: remoteConfig,
+        transport: _FakeCloudTransport(
+          (_, _, _, _) async => CloudResponse(
+            statusCode: 200,
+            body: exactMultibyte,
+            byteLength: 10,
+          ),
+        ),
+      );
+      final exactMultiResult = await exactMultiBoundary.execute<String>(
+        CloudRequest(method: CloudHttpMethod.get, path: '/v1/sync'),
+        requiresAuth: false,
+        parser: (json) {
+          exactMultiParserCalled = true;
+          return (json! as Map<String, Object?>)['v']! as String;
+        },
+      );
+      expect(exactMultiResult, CloudSuccess<String>('😀' * 30));
+      expect(exactMultiParserCalled, isTrue);
+
+      // 1 byte over cap multibyte UTF-8 body: 8 + 30*4 + 1 = 129 bytes
+      // while body.length is 69 <= 128 and byteLength is understated as 10.
+      final overMultibyte = '{"v":"${'😀' * 30}a"}';
+      expect(overMultibyte.length, lessThan(128));
+      expect(utf8.encode(overMultibyte).length, 129);
+      var overMultiParserCalled = false;
+      final overMultiBoundary = CloudClientBoundary(
+        config: remoteConfig,
+        transport: _FakeCloudTransport(
+          (_, _, _, _) async => CloudResponse(
+            statusCode: 200,
+            body: overMultibyte,
+            byteLength: 10,
+          ),
+        ),
+      );
+      final overMultiResult = await overMultiBoundary.execute<Object?>(
+        CloudRequest(method: CloudHttpMethod.get, path: '/v1/sync'),
+        requiresAuth: false,
+        parser: (json) {
+          overMultiParserCalled = true;
+          return json;
+        },
+      );
+      expect(
+        overMultiResult.errorOrNull?.code,
+        CloudErrorCode.serializationError,
+      );
+      expect(overMultiParserCalled, isFalse);
+
+      // Reported byteLength > maxResponseBytes short-circuits without parsing.
+      var reportedOverParserCalled = false;
+      final reportedOverBoundary = CloudClientBoundary(
+        config: remoteConfig,
+        transport: _FakeCloudTransport(
+          (_, _, _, _) async => CloudResponse(
+            statusCode: 200,
+            body: '{"ok":true}',
+            byteLength: 129,
+          ),
+        ),
+      );
+      final reportedOverResult = await reportedOverBoundary.execute<Object?>(
+        CloudRequest(method: CloudHttpMethod.get, path: '/v1/sync'),
+        requiresAuth: false,
+        parser: (json) {
+          reportedOverParserCalled = true;
+          return json;
+        },
+      );
+      expect(
+        reportedOverResult.errorOrNull?.code,
+        CloudErrorCode.serializationError,
+      );
+      expect(reportedOverParserCalled, isFalse);
+    });
+
+    test('sends serialized max-depth SyncPushRequest through CloudClientBoundary while still bounding excessive depth', () async {
+      // Build a SyncRecordDto payload at exact max payload depth (16):
+      // root map (depth 0) -> 15 nested maps -> leaf int (depth 16).
+      Map<String, Object?> maxDepthPayload = <String, Object?>{'leaf': 42};
+      for (var i = 0; i < 15; i++) {
+        maxDepthPayload = <String, Object?>{'n': maxDepthPayload};
+      }
+
+      final record = SyncRecordDto(
+        id: EntityId.parse('550e8400-e29b-41d4-a716-446655440000'),
+        collection: 'transactions',
+        version: 1,
+        updatedAtUtc: DateTime.utc(2026, 12, 12, 14, 30, 0),
+        deleted: false,
+        envelope: const SyncEnvelopeMetadata.plaintext(),
+        payload: maxDepthPayload,
+      );
+      final pushRequest = SyncPushRequest(
+        deviceId: EntityId.parse('6ba7b810-9dad-41d1-80b4-00c04fd430c8'),
+        records: <SyncRecordDto>[record],
+      );
+
+      final transport = _FakeCloudTransport((_, _, _, _) async {
+        return CloudResponse(
+          statusCode: 200,
+          body: jsonEncode(<String, Object?>{'ok': true}),
+        );
+      });
+      final boundary = CloudClientBoundary(
+        config: remoteConfig,
+        transport: transport,
+      );
+
+      final result = await boundary.execute<bool>(
+        CloudRequest(
+          method: CloudHttpMethod.post,
+          path: '/v1/sync/push',
+          body: pushRequest.toJson(),
+        ),
+        requiresAuth: false,
+        parser: (json) => (json! as Map<String, Object?>)['ok']! as bool,
+      );
+
+      expect(result, const CloudSuccess<bool>(true));
+      expect(transport.callCount, 1);
+      expect(
+        SyncPushRequest.fromJson(transport.lastRequest!.body),
+        pushRequest,
+      );
+
+      // Abusively deeply nested transport body (depth 25) is still rejected.
+      Map<String, Object?> tooDeepBody = <String, Object?>{'leaf': 1};
+      for (var i = 0; i < 24; i++) {
+        tooDeepBody = <String, Object?>{'n': tooDeepBody};
+      }
+      expect(
+        () => CloudRequest(
+          method: CloudHttpMethod.post,
+          path: '/v1/sync/push',
+          body: tooDeepBody,
+        ),
+        throwsFormatException,
+      );
     });
 
     test('CloudRequest validates JSON body values and deep-freezes nested structures', () {

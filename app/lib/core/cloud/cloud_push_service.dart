@@ -100,8 +100,10 @@ final class PushRegistrationReceiptDto {
     validateNonEmptyString(registrationId, 'registrationId');
     return PushRegistrationReceiptDto._(
       registrationId: registrationId,
-      registeredAtUtc: registeredAtUtc.toUtc(),
-      expiresAtUtc: expiresAtUtc?.toUtc(),
+      registeredAtUtc: validateUtcDateTime(registeredAtUtc, 'registeredAtUtc'),
+      expiresAtUtc: expiresAtUtc == null
+          ? null
+          : validateUtcDateTime(expiresAtUtc, 'expiresAtUtc'),
     );
   }
 

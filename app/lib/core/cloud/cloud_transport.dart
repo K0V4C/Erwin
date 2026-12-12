@@ -21,7 +21,9 @@ final class CloudRequest {
     final validatedPath = validateRelativeApiPath(path, fieldName: 'path');
     final validatedHeaders = _validateHeaders(headers);
     final validatedQuery = _validateQueryParameters(queryParameters);
-    final frozenBody = body == null ? null : freezeJsonValue(body);
+    final frozenBody = body == null
+        ? null
+        : freezeJsonValue(body, maxDepth: maxTransportBodyDepth);
     if (timeoutOverride != null &&
         (timeoutOverride <= Duration.zero ||
             timeoutOverride > CloudConfig.maxTimeout)) {
@@ -336,9 +338,9 @@ final class CloudClientBoundary {
     final correlationId = _extractCorrelationId(response.headers);
 
     if (response.statusCode >= 200 && response.statusCode <= 299) {
-      final actualByteLength = utf8.encode(response.body).length;
       if (response.byteLength > config.maxResponseBytes ||
-          actualByteLength > config.maxResponseBytes) {
+          response.body.length > config.maxResponseBytes ||
+          _exceedsUtf8ByteLimit(response.body, config.maxResponseBytes)) {
         return CloudFailure<T>(
           CloudError.serializationError(
             'Response exceeded maximum allowed size.',
@@ -377,6 +379,33 @@ final class CloudClientBoundary {
     }
 
     return CloudFailure<T>(_mapHttpError(response, correlationId));
+  }
+
+  bool _exceedsUtf8ByteLimit(String value, int maxBytes) {
+    var byteCount = 0;
+    final length = value.length;
+    for (var i = 0; i < length; i++) {
+      final unit = value.codeUnitAt(i);
+      if (unit <= 0x7F) {
+        byteCount += 1;
+      } else if (unit <= 0x7FF) {
+        byteCount += 2;
+      } else if (unit >= 0xD800 && unit <= 0xDBFF && i + 1 < length) {
+        final next = value.codeUnitAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          byteCount += 4;
+          i++;
+        } else {
+          byteCount += 3;
+        }
+      } else {
+        byteCount += 3;
+      }
+      if (byteCount > maxBytes) {
+        return true;
+      }
+    }
+    return false;
   }
 
   bool _isReadOnlyFallbackEligible(CloudRequest request) =>

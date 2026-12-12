@@ -25,7 +25,7 @@ final class CloudUserProfile {
       email: email,
       displayName: displayName,
       linkedProviders: List<CloudAuthProvider>.unmodifiable(linkedProviders),
-      createdAtUtc: createdAtUtc.toUtc(),
+      createdAtUtc: validateUtcDateTime(createdAtUtc, 'createdAtUtc'),
     );
   }
 
@@ -123,7 +123,7 @@ final class CloudSession {
       userId: userId,
       accessToken: accessToken,
       refreshToken: refreshToken,
-      expiresAtUtc: expiresAtUtc.toUtc(),
+      expiresAtUtc: validateUtcDateTime(expiresAtUtc, 'expiresAtUtc'),
       provider: provider,
     );
   }
