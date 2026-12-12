@@ -89,6 +89,12 @@ cd app && flutter run -d linux   # or -d chrome / -d macos / -d windows
 
 - Keep changes focused on the current task; do not edit unrelated files.
 - Apply Ponytail smallest-complete-change / YAGNI discipline (see `/ponytail`, `/ponytail-review`, `/ponytail-audit`, `/ponytail-debt`, `/ponytail-help`): prefer the smallest complete diff and reuse existing codebase patterns without speculative abstractions, while never cutting `./factory/checks.sh`, behavioral tests, security, accessibility, isolated worktrees, `protected_paths`, or the mandatory 4-model review panel.
+- **Simple, straightforward changes:** Keep changes simple and straightforward; do not overcomplicate implementations.
+- **Human-readable code & naming:** Write easily human-readable code with clear, simple, non-verbose variable names; refactor touched code cleanly when it is not yet easy to read (without unrelated edits outside task scope).
+- **Minimal, high-signal comments:** Add comments only when the code itself does not already explain what it does very thoroughly (and never leave `TODO` or `FIXME` comments).
+- **Early returns over nested `if`s:** Prioritize guard clauses and early returns instead of deeply nested `if` blocks.
+- **No unnecessary duplication & cross-platform Flutter sharing:** Treat unnecessary code duplication as an anti-pattern — avoid duplicating code without a clear reason, and share as much Flutter logic as possible across `android`, `ios`, `macos`, `linux`, `windows`, and `web` (isolating platform-specific code to minimal thin boundaries only when required).
+- **Separate test files:** Keep test cases strictly in dedicated test files (`app/test/`, `factory/tests/`); never place tests in the same files as application logic (`app/lib/`, `factory/bin/`).
 - Never weaken, skip, or delete tests to make checks pass.
 - Do not modify `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`) during feature jobs.
 - Follow strict Dart analysis (`flutter analyze --fatal-infos`) and `dart format`.

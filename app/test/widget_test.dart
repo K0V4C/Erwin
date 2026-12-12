@@ -1,13 +1,18 @@
 import 'package:erwin/app.dart';
+import 'package:erwin/core/navigation/navigation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart';
 
 void main() {
-  testWidgets('ErwinApp renders home placeholder', (WidgetTester tester) async {
-    await tester.pumpWidget(const ErwinApp());
+  testWidgets(
+    'ErwinApp boots into ErwinNavigationShell with Home active and 5 destinations',
+    (WidgetTester tester) async {
+      await tester.pumpWidget(const ErwinApp());
 
-    expect(find.byType(AppBar), findsOneWidget);
-    expect(find.text('Erwin'), findsNWidgets(2));
-    expect(find.text('Ready for your first feature.'), findsOneWidget);
-  });
+      expect(find.byType(ErwinNavigationShell), findsOneWidget);
+      expect(find.text(ErwinDestination.home.placeholderTitle), findsOneWidget);
+      for (final ErwinDestination destination in ErwinDestination.values) {
+        expect(find.text(destination.label), findsWidgets);
+      }
+    },
+  );
 }
