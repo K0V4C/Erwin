@@ -1135,6 +1135,42 @@ def _detect_git_merge(
     return None
 
 
+def _is_reconciled_merged(data: dict[str, Any]) -> bool:
+    if normalize_stage(data.get("stage")) != "merged":
+        return False
+    if data.get("reconciled_externally") is True:
+        return True
+    return any(
+        isinstance(entry, dict)
+        and entry.get("stage") == "merged"
+        and str(entry.get("note") or "").startswith("reconciled externally merged (")
+        for entry in data.get("history") or []
+    )
+
+
+def _pending_reconciled_claim(
+    repo: Path,
+    cfg: dict[str, Any],
+    job_id: str,
+    data: dict[str, Any],
+) -> dict[str, Any] | None:
+    claim = data.get("claim")
+    issue = data.get("issue")
+    if not claim or issue is None:
+        return None
+    record_data = read_record(repo, job_id)
+    if not record_data or record_data.get("phase") == "released":
+        return None
+    if record_data.get("repo") != cfg.get("repo") or record_data.get("issue") != issue:
+        return None
+    try:
+        if identity(record_data) != claim:
+            return None
+    except KeyError:
+        return None
+    return record_data
+
+
 def _release_reconciled_claim(
     repo: Path,
     cfg: dict[str, Any],
@@ -1144,20 +1180,21 @@ def _release_reconciled_claim(
     *,
     lock_timeout: float = 60.0,
 ) -> bool:
-    if not data.get("claim"):
-        return True
-    a = read_record(repo, job_id)
-    if not a or a.get("phase") == "released":
-        return True
-    if identity(a) != data.get("claim"):
-        return True
+    if _pending_reconciled_claim(repo, cfg, job_id, data) is None:
+        return False
     try:
         with effect_lock(repo, job_id, timeout=lock_timeout):
+            a = _pending_reconciled_claim(repo, cfg, job_id, data)
+            if a is None:
+                return False
             remote = endpoint(repo, cfg)
             observed = observe(repo, remote, a["issue"])
             if observed != a["sha"]:
                 complete_cleanup(repo, a, observed)
                 return True
+            if a.get("phase") not in {"acquired", "verify-unknown", "cleanup"}:
+                errors.append(f"{job_id}: claim cleanup skipped (phase={a.get('phase')})")
+                return False
             if bridge(repo, "disposition", a["issue"]) is True:
                 cleanup(repo, remote, a)
                 return True
@@ -1192,10 +1229,12 @@ def _reconcile_one_job(
     deadline_mono: float,
     now_dt: dt.datetime,
     errors: list[str],
+    claims_released: list[str],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     base_branch = cfg.get("base_branch", "main")
     slug = cfg.get("repo", "")
     lock_timeout = 0.0 if non_blocking else 60.0
+    can_release = not dry_run and not offline and not no_release_claims
 
     try:
         with admission_lock(repo, job_id, timeout=lock_timeout):
@@ -1203,78 +1242,81 @@ def _reconcile_one_job(
                 data = load_job(repo, job_id)
                 stage_norm = normalize_stage(data.get("stage"))
                 if stage_norm in TERMINAL_STAGES:
-                    needs_claim_retry = (
-                        stage_norm == "merged"
-                        and not dry_run
-                        and not offline
-                        and not no_release_claims
-                        and bool(data.get("claim"))
-                        and data.get("claim_released") is not True
+                    retry_claim = (
+                        can_release
+                        and _is_reconciled_merged(data)
+                        and _pending_reconciled_claim(repo, cfg, job_id, data) is not None
                     )
-                    if not needs_claim_retry:
+                    if not retry_claim:
                         return None, {"id": job_id, "reason": "already_terminal", "stage": data.get("stage")}
-                    released = _release_reconciled_claim(
-                        repo, cfg, job_id, data, errors, lock_timeout=lock_timeout
-                    )
-                    if released:
-                        data["claim_released"] = True
+                else:
+                    retry_claim = False
+                    if automatic and _is_recent_managed_merge(data, now_dt):
+                        return None, {"id": job_id, "reason": "managed_merge_in_progress", "stage": data.get("stage")}
+
+                    proof: dict[str, Any] | None = None
+                    gh_status = "none"
+                    if not offline:
+                        gh_status, proof = _match_github_pr(data, base_branch, by_branch, by_number)
+                        if gh_status in {"open", "closed"}:
+                            return None, {"id": job_id, "reason": f"pr_{gh_status}", "stage": data.get("stage")}
+
+                    if proof is None:
+                        proof = _detect_git_merge(repo, cfg, data, git_cache, deadline_mono=deadline_mono)
+                    if proof is None:
+                        return None, {"id": job_id, "reason": "not_merged", "stage": data.get("stage")}
+
+                    merge_ts = proof["merged_at"]
+                    merge_sha = proof["merge_sha"]
+                    pr_num = data.get("pr_number") or proof.get("pr_number")
+                    pr_url = data.get("pr_url") or proof.get("pr_url")
+                    if not pr_url and pr_num and slug:
+                        pr_url = f"https://github.com/{slug}/pull/{pr_num}"
+                    prev_stage = data.get("stage")
+                    has_claim = bool(data.get("claim"))
+
+                    if not dry_run:
+                        close_open_span(data, merge_ts)
+                        data["stage"] = "merged"
+                        data["merge_sha"] = merge_sha
+                        data["reconciled_externally"] = True
+                        if pr_num is not None:
+                            data["pr_number"] = pr_num
+                        if pr_url:
+                            data["pr_url"] = pr_url
+                        if has_claim:
+                            data["claim_released"] = False
+                        data.setdefault("history", []).append(
+                            {
+                                "at": merge_ts,
+                                "stage": "merged",
+                                "round": data.get("round", 1),
+                                "note": f"reconciled externally merged ({proof['source']})",
+                            }
+                        )
                         save_job(repo, job_id, data)
-                        return None, {"id": job_id, "reason": "claim_cleanup_completed", "stage": data.get("stage")}
-                    return None, {"id": job_id, "reason": "claim_cleanup_pending", "stage": data.get("stage")}
 
-                if automatic and _is_recent_managed_merge(data, now_dt):
-                    return None, {"id": job_id, "reason": "managed_merge_in_progress", "stage": data.get("stage")}
-
-                proof: dict[str, Any] | None = None
-                gh_status = "none"
-                if not offline:
-                    gh_status, proof = _match_github_pr(data, base_branch, by_branch, by_number)
-                    if gh_status in {"open", "closed"}:
-                        return None, {"id": job_id, "reason": f"pr_{gh_status}", "stage": data.get("stage")}
-
-                if proof is None:
-                    proof = _detect_git_merge(repo, cfg, data, git_cache, deadline_mono=deadline_mono)
-                if proof is None:
-                    return None, {"id": job_id, "reason": "not_merged", "stage": data.get("stage")}
-
-                merge_ts = proof["merged_at"]
-                merge_sha = proof["merge_sha"]
-                pr_num = data.get("pr_number") or proof.get("pr_number")
-                pr_url = data.get("pr_url") or proof.get("pr_url")
-                if not pr_url and pr_num and slug:
-                    pr_url = f"https://github.com/{slug}/pull/{pr_num}"
-                prev_stage = data.get("stage")
-                has_claim = bool(data.get("claim"))
-
-                if not dry_run:
-                    close_open_span(data, merge_ts)
-                    data["stage"] = "merged"
-                    data["merge_sha"] = merge_sha
-                    if pr_num is not None:
-                        data["pr_number"] = pr_num
-                    if pr_url:
-                        data["pr_url"] = pr_url
-                    if has_claim:
-                        data["claim_released"] = False
-                    data.setdefault("history", []).append(
-                        {
-                            "at": merge_ts,
-                            "stage": "merged",
-                            "round": data.get("round", 1),
-                            "note": f"reconciled externally merged ({proof['source']})",
-                        }
-                    )
-                    save_job(repo, job_id, data)
-
-            if not dry_run and not offline and not no_release_claims and has_claim:
+            if retry_claim:
                 released = _release_reconciled_claim(
                     repo, cfg, job_id, data, errors, lock_timeout=lock_timeout
                 )
                 if released:
+                    claims_released.append(job_id)
                     with capacity_lock(repo, timeout=lock_timeout):
                         refreshed = load_job(repo, job_id)
                         refreshed["claim_released"] = True
                         save_job(repo, job_id, refreshed)
+                    return None, {"id": job_id, "reason": "claim_released", "stage": data.get("stage")}
+                return None, {"id": job_id, "reason": "claim_cleanup_pending", "stage": data.get("stage")}
+
+            if can_release and _release_reconciled_claim(
+                repo, cfg, job_id, data, errors, lock_timeout=lock_timeout
+            ):
+                claims_released.append(job_id)
+                with capacity_lock(repo, timeout=lock_timeout):
+                    refreshed = load_job(repo, job_id)
+                    refreshed["claim_released"] = True
+                    save_job(repo, job_id, refreshed)
     except SystemExit as exc:
         if non_blocking and "Timed out waiting for factory lock" in str(exc):
             reason = "managed_merge_in_progress" if automatic else "lock_contended"
@@ -1303,10 +1345,14 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
 
     jobs_root = repo / "factory" / "jobs"
     target_ids: list[str] = []
-    claim_retry_ids: list[str] = []
-    allow_claim_retry = not args.offline and not args.no_release_claims and not args.dry_run
+    non_terminal_ids: set[str] = set()
+    can_release_claims = not args.offline and not args.no_release_claims and not args.dry_run
     if args.job_id:
-        target_ids = [validate_job_id(args.job_id)]
+        jid = validate_job_id(args.job_id)
+        target_ids = [jid]
+        data = load_job(repo, jid)
+        if normalize_stage(data.get("stage")) not in TERMINAL_STAGES:
+            non_terminal_ids.add(jid)
     elif jobs_root.is_dir():
         for entry in sorted(jobs_root.iterdir()):
             jf = entry / "job.json"
@@ -1316,19 +1362,23 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
                 data = json.loads(jf.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 continue
+            try:
+                jid = validate_job_id(str(data.get("id") or ""))
+            except SystemExit:
+                continue
             stage_norm = normalize_stage(data.get("stage"))
             if stage_norm not in TERMINAL_STAGES:
-                target_ids.append(data["id"])
+                target_ids.append(jid)
+                non_terminal_ids.add(jid)
             elif (
-                allow_claim_retry
-                and stage_norm == "merged"
-                and data.get("claim")
-                and data.get("claim_released") is not True
+                can_release_claims
+                and _is_reconciled_merged(data)
+                and _pending_reconciled_claim(repo, cfg, jid, data) is not None
             ):
-                claim_retry_ids.append(data["id"])
+                target_ids.append(jid)
 
     needed_prs: set[int] = set()
-    for jid in target_ids:
+    for jid in non_terminal_ids:
         data = load_job(repo, jid)
         if isinstance(data.get("pr_number"), int):
             needed_prs.add(data["pr_number"])
@@ -1338,7 +1388,7 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
     offline_fallback = False
     errors: list[str] = []
 
-    if not args.offline and target_ids:
+    if not args.offline and non_terminal_ids:
         by_branch, by_number, offline_fallback = _fetch_github_prs(
             cfg,
             needed_prs,
@@ -1350,8 +1400,8 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
     git_cache: dict[str, Any] = {}
     reconciled: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    all_ids = target_ids + claim_retry_ids
-    for jid in all_ids:
+    claims_released: list[str] = []
+    for jid in target_ids:
         if _remaining_budget(deadline_mono) <= 0.05:
             errors.append(f"reconcile deadline ({deadline_seconds}s) reached; deferred remaining jobs")
             skipped.append({"id": jid, "reason": "deadline_exceeded", "stage": None})
@@ -1371,6 +1421,7 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
             deadline_mono=deadline_mono,
             now_dt=now_dt,
             errors=errors,
+            claims_released=claims_released,
         )
         if rec:
             reconciled.append(rec)
@@ -1383,6 +1434,7 @@ def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> 
                 "checked": len(target_ids),
                 "reconciled": reconciled,
                 "skipped": skipped,
+                "claims_released": claims_released,
                 "offline_fallback": offline_fallback,
                 "dry_run": bool(args.dry_run),
                 "errors": errors,
