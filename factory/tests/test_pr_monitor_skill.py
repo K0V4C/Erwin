@@ -406,11 +406,20 @@ class PrMonitorSkillTests(unittest.TestCase):
         finally:
             conn.close()
 
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in {"PATH", "USER", "GITHUB_USER", "ERWIN_CONTRIBUTOR"}
+        }
+        env["PATH"] = ""
+        env["ERWIN_CONTRIBUTOR"] = "fixture"
+
         res_ok = subprocess.run(
             [sys.executable, str(USAGE_BIN), "--repo", str(ROOT), "--db", str(db_path), "summary", "--format", "json"],
             text=True,
             encoding="utf-8",
             capture_output=True,
+            env=env,
             check=False,
         )
         self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
@@ -424,6 +433,7 @@ class PrMonitorSkillTests(unittest.TestCase):
             text=True,
             encoding="utf-8",
             capture_output=True,
+            env=env,
             check=False,
         )
         self.assertEqual(res_wrong_order.returncode, 2)
@@ -609,6 +619,21 @@ class PrMonitorSkillTests(unittest.TestCase):
         fixture_thread["fail_thread_page_2"] = True
         calls_thread = assert_capture_fails_and_write_rejects(fixture_thread)
         self.assertTrue(any("tid=PRRT_1" in c["args"] and "c=100" in c["args"] for c in calls_thread))
+
+    def test_skill_documents_blocked_pr_unblock_and_human_handback_guardrails(self) -> None:
+        required_sections_and_guardrails = [
+            "### (E) Blocked Owner PRs (`UNBLOCK_MY_PR` & `NEEDS_HUMAN_DECISION`)",
+            "### 3. Address `PEER` Comments & Unblock `ME`'s PRs (`COMMENT_REPLY_NEEDED` & `UNBLOCK_MY_PR`)",
+            "### 5. Human-Approval Handback (`NEEDS_HUMAN_DECISION`)",
+            "`unblock_pr`",
+            "`human_decision`",
+            "blocker_fingerprint",
+            "NO active factory worker",
+            "forbids self-approval",
+            "**Never** auto-approve or auto-merge any human-only gate",
+        ]
+        for marker in required_sections_and_guardrails:
+            self.assertIn(marker, self.skill_text)
 
 
 if __name__ == "__main__":
