@@ -109,8 +109,11 @@ Enforce these bounds across every tick:
 1. Run the fail-closed budget & telemetry guard above. If tripped or unavailable, stop with zero LLM subagents launched.
 2. Compute a complete, **all-pages** snapshot hash (NEVER cap open PRs, open issues, or nested discussion/thread connections at `100`). If ANY page or API call fails, returns GraphQL `errors`, returns invalid JSON, leaves `hasNextPage == true`, or observes a PR head SHA change during pagination, **fail closed**: abort the snapshot, **do NOT persist `last_snapshot_hash`**, and do NOT exit silently on partial data.
    ```python
-   # pr-monitor-snapshot: python3 - <main_repo> [--state-file <path>]
-   import hashlib, json, os, subprocess, sys
+   # pr-monitor-snapshot:
+   #   Capture: python3 - <main_repo>
+   #   Persist: python3 - --state-file <path> --write-digest <64-hex-sha256>
+   import errno, hashlib, json, os, re, subprocess, sys, tempfile, time
+   from contextlib import contextmanager
    from pathlib import Path
 
    OWNER, REPO = "K0V4C", "Erwin"
@@ -296,30 +299,70 @@ Enforce these bounds across every tick:
        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
        return hashlib.sha256(canonical).hexdigest()
 
+   @contextmanager
+   def _state_lock(lock_path, timeout=60.0):
+       lock_path.parent.mkdir(parents=True, exist_ok=True)
+       deadline = time.monotonic() + timeout
+       with lock_path.open("a+b") as lock:
+           lock.seek(0)
+           if os.name == "nt":
+               import msvcrt
+               def acquire():
+                   msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+           else:
+               import fcntl
+               def acquire():
+                   fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+           while True:
+               try:
+                   acquire()
+                   break
+               except OSError as exc:
+                   if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                       raise
+                   if time.monotonic() >= deadline:
+                       raise SystemExit(f"Timed out waiting for lock {lock_path.name}") from exc
+                   time.sleep(0.05)
+           yield
+
    def persist_snapshot_hash(state_file, digest):
+       if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+           raise SystemExit("invalid sha256 digest: expected 64 lowercase hex characters")
        path = Path(state_file)
        path.parent.mkdir(parents=True, exist_ok=True)
-       state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-       state["last_snapshot_hash"] = digest
-       tmp = path.with_suffix(path.suffix + ".tmp")
-       tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-       tmp.replace(path)
+       lock_path = path.with_name("state.lock")
+       with _state_lock(lock_path):
+           state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+           if not isinstance(state, dict):
+               raise SystemExit(f"invalid state JSON object in {path}")
+           state["last_snapshot_hash"] = digest
+           fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+           try:
+               with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                   fh.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+                   fh.flush()
+                   os.fsync(fh.fileno())
+               os.replace(tmp_name, path)
+           except Exception:
+               if os.path.exists(tmp_name):
+                   os.unlink(tmp_name)
+               raise
 
    if __name__ == "__main__":
-       state_file = None
-       if len(sys.argv) == 4 and sys.argv[2] == "--state-file":
-           state_file = sys.argv[3]
-       elif len(sys.argv) != 2:
-           raise SystemExit("usage: python3 - <main_repo> [--state-file <path>]")
-       digest = compute_snapshot(sys.argv[1])
-       if state_file:
-           persist_snapshot_hash(state_file, digest)
-       print(digest)
+       args = sys.argv[1:]
+       if len(args) == 4 and args[0] == "--state-file" and args[2] == "--write-digest":
+           persist_snapshot_hash(args[1], args[3])
+       elif len(args) == 1 and not args[0].startswith("-"):
+           print(compute_snapshot(args[0]))
+       else:
+           raise SystemExit(
+               "usage: python3 - <main_repo> | python3 - --state-file <path> --write-digest <sha256>"
+           )
    ```
-3. Run the Step 0 pre-check **without** `--state-file` (capturing `step0_digest` without advancing `last_snapshot_hash` before triage/execution finish), reconcile any stale `in_flight` entries under `state.lock`, then compare `step0_digest` against `state.json -> last_snapshot_hash`:
-   - If Step 0 snapshot failed on any page/API call: **do NOT persist `last_snapshot_hash`** and do NOT silently exit as up-to-date — log the error and retry on the next tick (never masking changes behind a partial snapshot).
-   - If `step0_digest` is unchanged **AND** `state.json -> deferred` is empty **AND** no active unfinished `comment_reply` journal (`status in {"in_flight", "failed"}`) or retry-eligible failed action (`status == "failed"`, `attempts < 2`, and `now >= next_retry_at`) is due, **exit silently immediately with zero LLM subagents launched**.
-   - Otherwise proceed to Step 1 (and explicitly revalidate/drain `state.json -> deferred` when capacity/budget is available). Persist that **exact captured `step0_digest`** into `state.json -> last_snapshot_hash` under `state.lock` (never recomputing a newer snapshot after Step 2 that could swallow events arriving mid-tick) ONLY when Step 1 returns `NO_ACTION` OR after Step 2 finishes with no actionable items remaining unscheduled.
+3. Follow the strict **two-phase capture-then-persist** flow so events arriving during triage/execution can never be swallowed:
+   - **Phase 1 (Capture):** Run `python3 - <main_repo>` to capture `step0_digest` (pure read-only; never writes `state.json`). If Step 0 fails on any page/API call, **do NOT call `--write-digest`**, do NOT persist `last_snapshot_hash`, and do NOT silently exit as up-to-date — log the error and retry on the next tick.
+   - Reconcile any stale `in_flight` entries under `state.lock`, then compare `step0_digest` against `state.json -> last_snapshot_hash`. If `step0_digest` is unchanged **AND** `state.json -> deferred` is empty **AND** no active unfinished `comment_reply` journal (`status in {"in_flight", "failed"}`) or retry-eligible failed action (`status == "failed"`, `attempts < 2`, and `now >= next_retry_at`) is due, **exit silently immediately with zero LLM subagents launched**.
+   - **Phase 2 (Persist exact captured digest):** Otherwise proceed to Step 1 (and revalidate/drain `state.json -> deferred` when capacity/budget is available). ONLY when Step 1 returns `NO_ACTION` OR after Step 2 completes with no actionable items remaining unscheduled, persist the **exact `step0_digest` captured in Phase 1** via `python3 - --state-file <main_repo>/factory/jobs/pr-monitor/state.json --write-digest <step0_digest>` (creates parent dir + `state.lock` on first use, updates `last_snapshot_hash` atomically under `state.lock`, and **never** re-fetches GitHub).
 
 ## Step 1: Read-Only Triage (`claude-haiku-5.5`)
 
@@ -367,7 +410,7 @@ Pass `ME`, `PEER`, `K0V4C/Erwin`, and the already-processed/deferred keys from `
 
 ### Triage Output & Silent Exit
 - If zero actionable items exist across (A)–(D) and `state.json -> deferred` is empty, Haiku MUST return literally: `NO_ACTION`.
-- **When Haiku returns `NO_ACTION`, persist the exact `step0_digest` captured in Step 0 into `state.json -> last_snapshot_hash` under `state.lock`, stop immediately, and exit silently.**
+- **When Haiku returns `NO_ACTION`, persist the exact `step0_digest` captured in Step 0 Phase 1 via `--state-file <main_repo>/factory/jobs/pr-monitor/state.json --write-digest <step0_digest>` (without re-fetching GitHub), stop immediately, and exit silently.**
 
 ## Step 2: Execute Actionable Work (`gemini-4-neon`)
 

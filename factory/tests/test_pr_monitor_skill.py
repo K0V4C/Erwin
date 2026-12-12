@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILL_PATH = ROOT / ".github" / "skills" / "pr-monitor" / "SKILL.md"
+USAGE_BIN = ROOT / "factory" / "bin" / "usage"
 
 
 def extract_snapshot_script(skill_text: str) -> str:
@@ -278,26 +280,33 @@ class PrMonitorSkillTests(unittest.TestCase):
         self.git_stub.write_text(FAKE_GIT_SCRIPT, encoding="utf-8")
         self.call_log = self.work_dir / "calls.jsonl"
 
-    def _run_snapshot(
-        self, fixture: dict, state_file: Path | None = None, extra_env: dict[str, str] | None = None
-    ) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
-        fixture_path = self.work_dir / "fixture.json"
-        fixture_path.write_text(json.dumps(fixture, ensure_ascii=False), encoding="utf-8")
-        if self.call_log.exists():
-            self.call_log.unlink()
+    def _hermetic_env(self, fixture_path: Path | None = None, extra_env: dict[str, str] | None = None) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if k.upper() != "PATH"}
         env["PATH"] = ""
-        env["PR_MONITOR_FIXTURE"] = str(fixture_path)
+        if fixture_path is not None:
+            env["PR_MONITOR_FIXTURE"] = str(fixture_path)
         env["PR_MONITOR_CALL_LOG"] = str(self.call_log)
         env["PR_MONITOR_GH_CMD"] = json.dumps([sys.executable, str(self.gh_stub)])
         env["PR_MONITOR_GIT_CMD"] = json.dumps([sys.executable, str(self.git_stub)])
         if extra_env:
             env.update(extra_env)
-        cmd = [sys.executable, "-", str(self.work_dir)]
-        if state_file is not None:
-            cmd.extend(["--state-file", str(state_file)])
+        return env
+
+    def _read_calls(self) -> list[dict]:
+        if not self.call_log.exists():
+            return []
+        return [json.loads(line) for line in self.call_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _run_snapshot(
+        self, fixture: dict, extra_env: dict[str, str] | None = None
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+        fixture_path = self.work_dir / "fixture.json"
+        fixture_path.write_text(json.dumps(fixture, ensure_ascii=False), encoding="utf-8")
+        if self.call_log.exists():
+            self.call_log.unlink()
+        env = self._hermetic_env(fixture_path=fixture_path, extra_env=extra_env)
         res = subprocess.run(
-            cmd,
+            [sys.executable, "-", str(self.work_dir)],
             input=self.snapshot_script,
             text=True,
             encoding="utf-8",
@@ -305,27 +314,39 @@ class PrMonitorSkillTests(unittest.TestCase):
             env=env,
             check=False,
         )
-        calls = (
-            [json.loads(line) for line in self.call_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-            if self.call_log.exists()
-            else []
-        )
-        return res, calls
+        return res, self._read_calls()
 
-    def test_snapshot_detects_change_when_only_issue_101_changes_and_persists_state(self) -> None:
+    def _persist_digest(
+        self, state_file: Path, digest: str
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+        if self.call_log.exists():
+            self.call_log.unlink()
+        env = self._hermetic_env()
+        res = subprocess.run(
+            [sys.executable, "-", "--state-file", str(state_file), "--write-digest", digest],
+            input=self.snapshot_script,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        return res, self._read_calls()
+
+    def test_snapshot_detects_change_when_only_issue_101_changes_and_two_phase_persist(self) -> None:
         state_path = self.work_dir / "nested-state" / "state.json"
         fixture = build_base_fixture(num_issues=101, num_prs=1)
         fixture["issues"][0]["labels"] = [{"name": "café-🚀"}]
-        res_before, calls_before = self._run_snapshot(
-            fixture, state_file=state_path, extra_env={"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0"}
+        res_a, calls_a = self._run_snapshot(
+            fixture, extra_env={"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0"}
         )
-        self.assertEqual(res_before.returncode, 0, msg=res_before.stderr)
-        digest_before = res_before.stdout.strip()
-        self.assertEqual(len(digest_before), 64)
-        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], digest_before)
+        self.assertEqual(res_a.returncode, 0, msg=res_a.stderr)
+        digest_a = res_a.stdout.strip()
+        self.assertEqual(len(digest_a), 64)
+        self.assertFalse(state_path.exists(), "Phase 1 capture must never write state.json")
 
-        gh_calls = [c["args"] for c in calls_before if c["tool"] == "gh"]
-        git_calls = [c["args"] for c in calls_before if c["tool"] == "git"]
+        gh_calls = [c["args"] for c in calls_a if c["tool"] == "gh"]
+        git_calls = [c["args"] for c in calls_a if c["tool"] == "git"]
         self.assertIn(["api", "--paginate", "--slurp", "repos/K0V4C/Erwin/pulls?state=open&per_page=100"], gh_calls)
         self.assertIn(["api", "--paginate", "--slurp", "repos/K0V4C/Erwin/issues?state=open&per_page=100"], gh_calls)
         gql_queries = [
@@ -339,14 +360,73 @@ class PrMonitorSkillTests(unittest.TestCase):
         self.assertEqual(len(git_calls), 1)
         self.assertIn("ls-remote", git_calls[0])
 
+        # Mid-tick event arrives on item 101 AFTER capture A and BEFORE Phase 2 persists A.
         fixture["issues"][100]["user"] = {"login": "external-user"}
         fixture["issues"][100]["updated_at"] = "2026-12-02T00:00:00Z"
-        res_after, _ = self._run_snapshot(fixture, state_file=state_path)
-        self.assertEqual(res_after.returncode, 0, msg=res_after.stderr)
-        digest_after = res_after.stdout.strip()
-        self.assertEqual(len(digest_after), 64)
-        self.assertNotEqual(digest_before, digest_after)
-        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], digest_after)
+
+        # Phase 2 persists ONLY captured digest A under state.lock, creating parent dir with zero gh/git calls.
+        res_write_a, calls_write_a = self._persist_digest(state_path, digest_a)
+        self.assertEqual(res_write_a.returncode, 0, msg=res_write_a.stderr)
+        self.assertEqual(calls_write_a, [], "--write-digest must never re-fetch gh or git")
+        self.assertTrue(state_path.with_name("state.lock").exists())
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], digest_a)
+
+        # Next tick captures digest B and MUST detect the mid-tick item-101 change (B != persisted A).
+        res_b, _ = self._run_snapshot(fixture)
+        self.assertEqual(res_b.returncode, 0, msg=res_b.stderr)
+        digest_b = res_b.stdout.strip()
+        self.assertEqual(len(digest_b), 64)
+        self.assertNotEqual(digest_a, digest_b)
+        self.assertNotEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], digest_b)
+
+        # Persisting B preserves unrelated keys already stored in state.json.
+        state_obj = json.loads(state_path.read_text(encoding="utf-8"))
+        state_obj["deferred"] = [{"pr": 92}]
+        state_path.write_text(json.dumps(state_obj), encoding="utf-8")
+        res_write_b, calls_write_b = self._persist_digest(state_path, digest_b)
+        self.assertEqual(res_write_b.returncode, 0, msg=res_write_b.stderr)
+        self.assertEqual(calls_write_b, [])
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["last_snapshot_hash"], digest_b)
+        self.assertEqual(saved["deferred"], [{"pr": 92}])
+
+    def test_usage_budget_guard_command_invocation(self) -> None:
+        db_path = self.work_dir / "session-store.db"
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, repository TEXT, cwd TEXT, summary TEXT)")
+            conn.execute(
+                "CREATE TABLE assistant_usage_events ("
+                "id INTEGER PRIMARY KEY, session_id TEXT, turn_index INTEGER, agent_id TEXT, "
+                "model TEXT, reasoning_effort TEXT, input_tokens INTEGER, output_tokens INTEGER, "
+                "cache_read_tokens INTEGER, cache_write_tokens INTEGER, reasoning_tokens INTEGER, "
+                "request_multiplier REAL, duration_ms INTEGER, created_at TEXT)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        res_ok = subprocess.run(
+            [sys.executable, str(USAGE_BIN), "--repo", str(ROOT), "--db", str(db_path), "summary", "--format", "json"],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+        summary = json.loads(res_ok.stdout)
+        self.assertIsInstance(summary["budgets"]["daily_usd"], (int, float))
+        self.assertIsInstance(summary["by_day"], list)
+        self.assertIsInstance(summary["alerts"], list)
+
+        res_wrong_order = subprocess.run(
+            [sys.executable, str(USAGE_BIN), "summary", "--repo", str(ROOT), "--db", str(db_path), "--format", "json"],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(res_wrong_order.returncode, 2)
 
     def test_snapshot_detects_change_on_pr_101(self) -> None:
         fixture = build_base_fixture(num_issues=2, num_prs=101)
@@ -450,13 +530,23 @@ class PrMonitorSkillTests(unittest.TestCase):
         prior_hash = "0" * 64
         state_path.write_text(json.dumps({"last_snapshot_hash": prior_hash}), encoding="utf-8")
 
+        def assert_capture_fails_and_write_rejects(fixture: dict) -> list[dict]:
+            res, calls = self._run_snapshot(fixture)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(res.stdout.strip(), "")
+            res_write, _ = self._persist_digest(state_path, res.stdout.strip())
+            self.assertNotEqual(res_write.returncode, 0)
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], prior_hash)
+            return calls
+
+        res_bad_digest, _ = self._persist_digest(state_path, "not-a-sha256")
+        self.assertNotEqual(res_bad_digest.returncode, 0)
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], prior_hash)
+
         fixture_mismatch = build_base_fixture(num_issues=2, num_prs=1)
         fixture_mismatch["prs"][0]["head"]["sha"] = "head-sha-1-moved"
-        res_mismatch, calls_mismatch = self._run_snapshot(fixture_mismatch, state_file=state_path)
-        self.assertNotEqual(res_mismatch.returncode, 0)
-        self.assertEqual(res_mismatch.stdout.strip(), "")
+        calls_mismatch = assert_capture_fails_and_write_rejects(fixture_mismatch)
         self.assertGreater(len(calls_mismatch), 0)
-        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], prior_hash)
 
         fixture_mid_push = build_base_fixture(num_issues=2, num_prs=1)
         fixture_mid_push["pr_gql"]["1"]["reviews"] = [
@@ -471,11 +561,8 @@ class PrMonitorSkillTests(unittest.TestCase):
             for i in range(1, 102)
         ]
         fixture_mid_push["pr_gql"]["1"]["mid_snapshot_head_sha"] = "head-sha-1-pushed-mid-pagination"
-        res_mid_push, calls_mid_push = self._run_snapshot(fixture_mid_push, state_file=state_path)
-        self.assertNotEqual(res_mid_push.returncode, 0)
-        self.assertEqual(res_mid_push.stdout.strip(), "")
+        calls_mid_push = assert_capture_fails_and_write_rejects(fixture_mid_push)
         self.assertTrue(any("c=100" in c["args"] and "n=1" in c["args"] for c in calls_mid_push))
-        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], prior_hash)
 
         fixture_checks_oid = build_base_fixture(num_issues=2, num_prs=1)
         fixture_checks_oid["commit_checks"]["head-sha-1"] = [
@@ -489,19 +576,13 @@ class PrMonitorSkillTests(unittest.TestCase):
             for i in range(1, 102)
         ]
         fixture_checks_oid["checks_page_2_wrong_oid"] = "different-commit-oid"
-        res_checks_oid, calls_checks_oid = self._run_snapshot(fixture_checks_oid, state_file=state_path)
-        self.assertNotEqual(res_checks_oid.returncode, 0)
-        self.assertEqual(res_checks_oid.stdout.strip(), "")
+        calls_checks_oid = assert_capture_fails_and_write_rejects(fixture_checks_oid)
         self.assertTrue(any("c=100" in c["args"] and "oid=head-sha-1" in c["args"] for c in calls_checks_oid))
-        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], prior_hash)
 
         fixture_rest = build_base_fixture(num_issues=101, num_prs=1)
         fixture_rest["fail_rest_endpoint"] = "repos/K0V4C/Erwin/issues?state=open&per_page=100"
-        res_rest, calls_rest = self._run_snapshot(fixture_rest, state_file=state_path)
-        self.assertNotEqual(res_rest.returncode, 0)
-        self.assertEqual(res_rest.stdout.strip(), "")
+        calls_rest = assert_capture_fails_and_write_rejects(fixture_rest)
         self.assertTrue(any("issues?state=open&per_page=100" in " ".join(c["args"]) for c in calls_rest))
-        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], prior_hash)
 
         fixture_reviews = build_base_fixture(num_issues=2, num_prs=1)
         fixture_reviews["pr_gql"]["1"]["reviews"] = [
@@ -516,11 +597,8 @@ class PrMonitorSkillTests(unittest.TestCase):
             for i in range(1, 102)
         ]
         fixture_reviews["fail_reviews_page_2"] = True
-        res_reviews, calls_reviews = self._run_snapshot(fixture_reviews, state_file=state_path)
-        self.assertNotEqual(res_reviews.returncode, 0)
-        self.assertEqual(res_reviews.stdout.strip(), "")
+        calls_reviews = assert_capture_fails_and_write_rejects(fixture_reviews)
         self.assertTrue(any("c=100" in c["args"] for c in calls_reviews))
-        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], prior_hash)
 
         fixture_thread = build_base_fixture(num_issues=2, num_prs=1)
         fixture_thread["pr_gql"]["1"]["reviewThreads"] = [{"id": "PRRT_1", "isResolved": False}]
@@ -529,11 +607,8 @@ class PrMonitorSkillTests(unittest.TestCase):
             for i in range(1, 102)
         ]
         fixture_thread["fail_thread_page_2"] = True
-        res_thread, calls_thread = self._run_snapshot(fixture_thread, state_file=state_path)
-        self.assertNotEqual(res_thread.returncode, 0)
-        self.assertEqual(res_thread.stdout.strip(), "")
+        calls_thread = assert_capture_fails_and_write_rejects(fixture_thread)
         self.assertTrue(any("tid=PRRT_1" in c["args"] and "c=100" in c["args"] for c in calls_thread))
-        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], prior_hash)
 
 
 if __name__ == "__main__":
