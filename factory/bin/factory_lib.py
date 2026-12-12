@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -29,20 +30,89 @@ def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
+def run_bounded_subprocess(
+    cmd: list[str],
+    *,
+    timeout: float,
+    env: dict[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a subprocess with a wall-clock timeout that never stalls on descendant-held pipes."""
+    wait_timeout = max(0.05, float(timeout))
+    kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "env": env,
+        "cwd": str(cwd) if cwd is not None else None,
+    }
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    elif os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+    proc = subprocess.Popen(cmd, **kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=wait_timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired as exc:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.5,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+        raise subprocess.TimeoutExpired(cmd, wait_timeout) from exc
+
+
 def resolve_repo(repo_arg: str | None, *, timeout: float | None = None) -> Path:
     if repo_arg:
         return Path(repo_arg).resolve()
     git_bin = shutil.which("git") or "git"
-    run_kwargs: dict[str, Any] = {"text": True, "capture_output": True, "check": True}
     if timeout is not None:
-        run_kwargs["timeout"] = max(0.05, timeout)
-    try:
-        res = subprocess.run(
-            [git_bin, "rev-parse", "--show-toplevel"],
-            **run_kwargs,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise SystemExit("Timed out resolving repository root") from exc
+        try:
+            res = run_bounded_subprocess(
+                [git_bin, "rev-parse", "--show-toplevel"],
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit("Timed out resolving repository root") from exc
+        if res.returncode != 0:
+            raise subprocess.CalledProcessError(res.returncode, res.args, res.stdout, res.stderr)
+        return Path(res.stdout.strip()).resolve()
+    res = subprocess.run(
+        [git_bin, "rev-parse", "--show-toplevel"],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
     return Path(res.stdout.strip()).resolve()
 
 
@@ -187,15 +257,14 @@ def capacity_lock(
         rev_timeout = git_timeout if git_timeout is not None else 2.0
 
     try:
-        result = subprocess.run(
+        result = run_bounded_subprocess(
             [git_bin, "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            text=True,
-            capture_output=True,
-            timeout=max(0.05, rev_timeout),
-            check=True,
+            timeout=rev_timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise SystemExit(f"Timed out waiting for factory lock {repo.name}") from exc
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
 
     if timeout <= 0:
         if deadline_mono is not None and time.monotonic() >= deadline_mono:

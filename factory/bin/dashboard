@@ -282,30 +282,46 @@ def _parse_referer_header(raw_referer: str) -> tuple[str, str, int] | None:
     return scheme, host, _effective_port(scheme, port)
 
 
+def _header_values(headers: Any, name: str) -> list[str]:
+    if hasattr(headers, "get_all"):
+        vals = headers.get_all(name)
+        return list(vals) if vals is not None else []
+    val = headers.get(name)
+    return [val] if val is not None else []
+
+
 def _is_same_origin_request(headers: Any, *, server_port: int | None = None) -> bool:
     if (headers.get("X-Erwin-Dashboard") or "").strip() != "1":
         return False
 
-    sec_fetch = (headers.get("Sec-Fetch-Site") or "").strip().lower()
-    if sec_fetch and sec_fetch != "same-origin":
-        return False
+    sec_fetch_vals = _header_values(headers, "Sec-Fetch-Site")
+    if sec_fetch_vals:
+        if len(sec_fetch_vals) != 1 or sec_fetch_vals[0].strip().lower() != "same-origin":
+            return False
 
-    host_name, host_port = _parse_host_header(headers.get("Host"))
+    host_vals = _header_values(headers, "Host")
+    if len(host_vals) != 1:
+        return False
+    host_name, host_port = _parse_host_header(host_vals[0])
     if host_name not in LOCAL_HOSTS or host_port is None:
         return False
     if server_port is not None and host_port != server_port:
         return False
     expected_origin = ("http", host_name, host_port)
 
-    origin = (headers.get("Origin") or "").strip()
-    if origin:
-        parsed_origin = _parse_origin_header(origin)
+    origin_vals = _header_values(headers, "Origin")
+    if origin_vals:
+        if len(origin_vals) != 1:
+            return False
+        parsed_origin = _parse_origin_header(origin_vals[0])
         if parsed_origin is None or parsed_origin != expected_origin:
             return False
 
-    referer = (headers.get("Referer") or "").strip()
-    if referer:
-        parsed_referer = _parse_referer_header(referer)
+    referer_vals = _header_values(headers, "Referer")
+    if referer_vals:
+        if len(referer_vals) != 1:
+            return False
+        parsed_referer = _parse_referer_header(referer_vals[0])
         if parsed_referer is None or parsed_referer != expected_origin:
             return False
 

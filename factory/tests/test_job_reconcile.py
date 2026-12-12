@@ -1,7 +1,10 @@
+import argparse
+import contextlib
 import hashlib
 import http.client
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -14,7 +17,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -194,6 +197,35 @@ def _build_no_gh_env(fallback_dir: Path) -> dict[str, str]:
         filtered_path = os.pathsep.join(filtered)
 
     return {"PATH": filtered_path, "GH_TOKEN": "", "GITHUB_TOKEN": ""}
+
+
+def _find_bash() -> str | None:
+    bash_bin = shutil.which("bash")
+    if not bash_bin and os.name == "nt":
+        git_path = shutil.which("git")
+        if git_path:
+            git_root = Path(git_path).resolve().parent.parent
+            for cand in (git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"):
+                if cand.is_file():
+                    return str(cand)
+    return bash_bin
+
+
+def _write_cross_platform_shim(bin_dir: Path, name: str, script: Path | None = None) -> None:
+    """Write an extensionless #!/bin/sh shim (plus .cmd on Windows) for Git Bash & Python PATH resolution."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    py_posix = Path(sys.executable).as_posix()
+    sh_path = bin_dir / name
+    if script is not None:
+        sh_body = f'#!/bin/sh\nexec "{py_posix}" "{script.as_posix()}" "$@"\n'
+        cmd_body = f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n'
+    else:
+        sh_body = f'#!/bin/sh\nexec "{py_posix}" "$@"\n'
+        cmd_body = f'@echo off\r\n"{sys.executable}" %*\r\n'
+    sh_path.write_text(sh_body, encoding="utf-8", newline="\n")
+    sh_path.chmod(sh_path.stat().st_mode | stat.S_IEXEC)
+    if os.name == "nt":
+        (bin_dir / f"{name}.cmd").write_text(cmd_body, encoding="utf-8")
 
 
 def _write_job(repo: Path, data: dict) -> Path:
@@ -954,11 +986,16 @@ class TestJobReconcile(unittest.TestCase):
             old_path = os.environ.get("PATH", "")
             os.environ["PATH"] = f"{fake_bin}{os.pathsep}{old_path}"
             try:
-                # 0) Unmarked GET /api/state AND marked cross-origin GET /api/state must stay strictly read-only
+                # 0) Unmarked GET /api/state AND marked cross-origin/empty-header GET /api/state stay strictly read-only
                 for ro_hdrs in (
                     {},
                     {"X-Erwin-Dashboard": "1", "Origin": "https://evil.example"},
+                    {"X-Erwin-Dashboard": "1", "Origin": ""},
+                    {"X-Erwin-Dashboard": "1", "Origin": "   "},
+                    {"X-Erwin-Dashboard": "1", "Referer": ""},
+                    {"X-Erwin-Dashboard": "1", "Referer": "   "},
                     {"X-Erwin-Dashboard": "1", "Sec-Fetch-Site": "cross-site"},
+                    {"X-Erwin-Dashboard": "1", "Sec-Fetch-Site": ""},
                     {"X-Erwin-Dashboard": "1", "Origin": f"https://127.0.0.1:{port}"},
                 ):
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -1005,8 +1042,13 @@ class TestJobReconcile(unittest.TestCase):
                 self.assertEqual(resp.status, 403)
                 conn.close()
 
-                # 4) Malformed or tuple-mismatched Origin / Host / Referer rejected cleanly with 403 (no 500)
+                # 4) Malformed, present-but-empty, or tuple-mismatched Origin / Host / Referer rejected cleanly with 403 (no 500)
                 for bad_hdrs in (
+                    {"X-Erwin-Dashboard": "1", "Origin": "", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Origin": "   ", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Referer": "", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Referer": "   ", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Sec-Fetch-Site": "", "Content-Length": "0"},
                     {"X-Erwin-Dashboard": "1", "Origin": "http://[::1:bad", "Content-Length": "0"},
                     {"X-Erwin-Dashboard": "1", "Origin": "null", "Content-Length": "0"},
                     {"X-Erwin-Dashboard": "1", "Origin": f"https://127.0.0.1:{port}", "Content-Length": "0"},
@@ -1031,6 +1073,10 @@ class TestJobReconcile(unittest.TestCase):
                     resp.read()
                     self.assertEqual(resp.status, 403, f"Expected 403 for {bad_hdrs}")
                     conn.close()
+                    self.assertIsNone(
+                        dash_mod._get_repo_state(repo)["last_started_at"],
+                        f"Rejected POST {bad_hdrs} must not trigger reconcile",
+                    )
 
                 # 5) Malformed Content-Length rejected with 400
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -1451,15 +1497,7 @@ print("[]")
 
     def test_post_merge_hook_local_main_and_lock_contention(self) -> None:
         """Execute the actual .githooks/post-merge script under lock contention, local-main merge, and slow Git without GNU timeout."""
-        bash_bin = shutil.which("bash")
-        if not bash_bin and os.name == "nt":
-            git_path = shutil.which("git")
-            if git_path:
-                git_root = Path(git_path).resolve().parent.parent
-                for cand in (git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"):
-                    if cand.is_file():
-                        bash_bin = str(cand)
-                        break
+        bash_bin = _find_bash()
         self.assertIsNotNone(
             bash_bin,
             "bash is required to execute behavioral .githooks/post-merge tests",
@@ -1537,31 +1575,22 @@ print("[]")
             assert real_git
             no_timeout_bin = root / "no-timeout-bin"
             no_timeout_bin.mkdir(parents=True, exist_ok=True)
+            slow_git_marker = no_timeout_bin / "slow_git.invoked"
             slow_git_py = no_timeout_bin / "slow_git.py"
             slow_git_py.write_text(
                 f"""import subprocess, sys, time
+from pathlib import Path
 args = sys.argv[1:]
 if "log" in args or "--git-common-dir" in args:
+    Path({str(slow_git_marker)!r}).write_text("invoked\\n", encoding="utf-8")
     time.sleep(10.0)
 res = subprocess.run([{real_git!r}, *args])
 sys.exit(res.returncode)
 """,
                 encoding="utf-8",
             )
-            if os.name == "nt":
-                (no_timeout_bin / "git.cmd").write_text(
-                    f'@echo off\r\n"{sys.executable}" "{slow_git_py}" %*\r\n', encoding="utf-8"
-                )
-                (no_timeout_bin / "python3.cmd").write_text(
-                    f'@echo off\r\n"{sys.executable}" %*\r\n', encoding="utf-8"
-                )
-            else:
-                git_shim = no_timeout_bin / "git"
-                git_shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{slow_git_py}" "$@"\n', encoding="utf-8")
-                git_shim.chmod(git_shim.stat().st_mode | stat.S_IEXEC)
-                py_shim = no_timeout_bin / "python3"
-                py_shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
-                py_shim.chmod(py_shim.stat().st_mode | stat.S_IEXEC)
+            _write_cross_platform_shim(no_timeout_bin, "git", slow_git_py)
+            _write_cross_platform_shim(no_timeout_bin, "python3")
             no_timeout_path = str(no_timeout_bin)
             self.assertIsNone(shutil.which("timeout", path=no_timeout_path))
             slow_env = {**env_git, "PATH": no_timeout_path}
@@ -1576,6 +1605,10 @@ sys.exit(res.returncode)
             )
             elapsed_slow = time.monotonic() - t_slow
             self.assertEqual(res_slow.returncode, 0, res_slow.stderr)
+            self.assertTrue(
+                slow_git_marker.is_file(),
+                "slow_git.py shim was never invoked by post-merge hook",
+            )
             self.assertLess(
                 elapsed_slow,
                 5.5,
@@ -1734,7 +1767,7 @@ sys.exit(res.returncode)
                 )
             elapsed_lock = time.monotonic() - t_lock
             self.assertEqual(res_lock.returncode, 0, res_lock.stderr)
-            self.assertLess(elapsed_lock, 2.5, f"Combined rev-parse + lock wait exceeded budget ({elapsed_lock:.2f}s)")
+            self.assertLess(elapsed_lock, 1.45, f"Combined rev-parse + lock wait exceeded budget ({elapsed_lock:.2f}s)")
             out_lock = json.loads(res_lock.stdout)
             skipped_lock = {s["id"]: s["reason"] for s in out_lock["skipped"]}
             self.assertEqual(skipped_lock.get("lock-budget-job"), "deadline_exceeded")
@@ -1996,6 +2029,356 @@ sys.exit(1)
             for idx in range(1, 6):
                 j_other = json.loads((repo / "factory" / "jobs" / f"missing-pr-{idx}" / "job.json").read_text(encoding="utf-8"))
                 self.assertEqual(j_other["stage"], "needs-human")
+
+    def test_post_merge_hook_enforces_wrapper_timeout_when_job_hangs(self) -> None:
+        """Prove .githooks/post-merge's 3s Python wrapper kills a 10s-hanging job script without GNU timeout and skips broken python3 stubs."""
+        bash_bin = _find_bash()
+        self.assertIsNotNone(bash_bin, "bash is required to execute .githooks/post-merge")
+        real_git = shutil.which("git")
+        assert real_git
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = _setup_repo_with_origin(root)
+            env_git = clean_git_env()
+
+            (repo / "factory" / "bin").mkdir(parents=True, exist_ok=True)
+            pg_path = repo / "factory" / "bin" / "prompt-guard"
+            if pg_path.exists():
+                pg_path.unlink()
+
+            started_marker = root / "hook_job_started.flag"
+            finished_marker = root / "hook_job_finished.flag"
+            hanging_job = repo / "factory" / "bin" / "job"
+            hanging_job.write_text(
+                f"""#!/usr/bin/env python3
+import time
+from pathlib import Path
+Path({str(started_marker)!r}).write_text("started\\n", encoding="utf-8")
+time.sleep(10.0)
+Path({str(finished_marker)!r}).write_text("finished\\n", encoding="utf-8")
+""",
+                encoding="utf-8",
+                newline="\n",
+            )
+            hanging_job.chmod(hanging_job.stat().st_mode | stat.S_IEXEC)
+
+            hook_dst = repo / ".githooks" / "post-merge"
+            hook_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / ".githooks" / "post-merge", hook_dst)
+
+            # Build a PATH without GNU timeout, with a broken Windows-Store-like `python3` stub (exits 9009)
+            # and a working `python` shim so the hook must probe and fall back to `python`.
+            hook_bin = root / "hook-bin"
+            hook_bin.mkdir(parents=True, exist_ok=True)
+            git_pass_py = hook_bin / "git_pass.py"
+            git_pass_py.write_text(
+                f"import subprocess, sys\nsys.exit(subprocess.run([{real_git!r}, *sys.argv[1:]]).returncode)\n",
+                encoding="utf-8",
+            )
+            _write_cross_platform_shim(hook_bin, "git", git_pass_py)
+
+            bad_py3 = hook_bin / "python3"
+            bad_py3.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
+            bad_py3.chmod(bad_py3.stat().st_mode | stat.S_IEXEC)
+            if os.name == "nt":
+                (hook_bin / "python3.cmd").write_text("@echo off\r\nexit /b 1\r\n", encoding="utf-8")
+            _write_cross_platform_shim(hook_bin, "python")
+
+            self.assertIsNone(shutil.which("timeout", path=str(hook_bin)))
+            hook_env = {**env_git, "PATH": str(hook_bin)}
+            t0 = time.monotonic()
+            res = subprocess.run(
+                [bash_bin, str(hook_dst)],
+                cwd=str(repo),
+                text=True,
+                capture_output=True,
+                env=hook_env,
+                check=False,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(started_marker.is_file(), "post-merge hook did not launch factory/bin/job")
+            self.assertFalse(finished_marker.is_file(), "hanging job was NOT terminated by post-merge wrapper")
+            self.assertGreaterEqual(elapsed, 2.5, f"hook returned unexpectedly early ({elapsed:.2f}s)")
+            self.assertLess(elapsed, 5.0, f"post-merge wrapper failed to bound hanging job ({elapsed:.2f}s)")
+
+    def test_reconcile_trickling_rest_total_deadline_preserves_offline_fallback(self) -> None:
+        """Trickling REST responses (1 byte / 0.08s) must hit the total deadline and preserve the offline Git fallback reserve."""
+        stop_trickle = threading.Event()
+        trickle_hits = {"count": 0}
+
+        class TricklingHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                trickle_hits["count"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "500")
+                self.end_headers()
+                try:
+                    for _ in range(60):
+                        if stop_trickle.is_set():
+                            break
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                        time.sleep(0.08)
+                except OSError:
+                    pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), TricklingHandler)
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+
+        job_mod = _load_script_module("job")
+        try:
+            # 1) Direct _github_rest_get total-deadline check against trickling server
+            t_direct = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                job_mod._github_rest_get(
+                    f"http://127.0.0.1:{port}/repos/K0V4C/Erwin/pulls",
+                    "fake-token",
+                    deadline_mono=time.monotonic() + 0.45,
+                )
+            direct_elapsed = time.monotonic() - t_direct
+            self.assertLess(direct_elapsed, 1.1, f"Trickling REST overran total deadline ({direct_elapsed:.2f}s)")
+
+            # 2) End-to-end cmd_reconcile: trickling REST times out at net_deadline and offline Git fallback reconciles the merge
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, _ = _setup_repo_with_origin(root)
+                env_git = clean_git_env()
+
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "factory/trickle-fallback"], check=True, capture_output=True, env=env_git)
+                (repo / "trickle.txt").write_text("merged locally\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "trickle.txt"], check=True, env=env_git)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: trickle fallback"], check=True, capture_output=True, env=env_git)
+                subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True, env=env_git)
+                subprocess.run(
+                    ["git", "-C", str(repo), "merge", "--no-ff", "factory/trickle-fallback", "-m", "Merge pull request #777 from K0V4C/factory/trickle-fallback"],
+                    check=True,
+                    capture_output=True,
+                    env=env_git,
+                )
+                subprocess.run(["git", "-C", str(repo), "push", "origin", "main"], check=True, capture_output=True, env=env_git)
+
+                _write_job(
+                    repo,
+                    {
+                        "id": "trickle-fallback",
+                        "title": "Trickling REST fallback job",
+                        "issue": None,
+                        "stage": "needs-human",
+                        "round": 1,
+                        "branch": "factory/trickle-fallback",
+                        "worktree": str(root / "wt" / "trickle-fallback"),
+                        "pr_url": None,
+                        "pr_number": 777,
+                        "created_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T01:00:00+00:00",
+                        "stage_spans": [{"stage": "build", "round": 1, "started_at": "2020-01-01T00:00:00+00:00", "ended_at": None}],
+                        "history": [],
+                    },
+                )
+
+                no_gh = _build_no_gh_env(root / "git-only")
+                old_env = {k: os.environ.get(k) for k in ("PATH", "GH_TOKEN", "GITHUB_TOKEN")}
+                old_base = job_mod.GITHUB_API_BASE
+                os.environ["PATH"] = no_gh["PATH"]
+                os.environ["GH_TOKEN"] = "fake-rest-token"
+                os.environ["GITHUB_TOKEN"] = ""
+                job_mod.GITHUB_API_BASE = f"http://127.0.0.1:{port}"
+                try:
+                    cfg = job_mod.load_config(repo)
+                    t_rec = time.monotonic()
+                    rec_args = argparse.Namespace(
+                        job_id=None,
+                        offline=False,
+                        dry_run=False,
+                        no_release_claims=True,
+                        automatic=False,
+                        non_blocking=False,
+                        prefer_local_base=False,
+                        deadline_seconds=1.5,
+                        _deadline_mono=t_rec + 1.5,
+                    )
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        job_mod.cmd_reconcile(repo, cfg, rec_args)
+                    rec_elapsed = time.monotonic() - t_rec
+                finally:
+                    job_mod.GITHUB_API_BASE = old_base
+                    for k, v in old_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+
+                out = json.loads(buf.getvalue())
+                self.assertGreaterEqual(trickle_hits["count"], 2)
+                self.assertTrue(out["offline_fallback"], f"Expected offline fallback after trickling REST: {out}")
+                self.assertEqual([r["id"] for r in out["reconciled"]], ["trickle-fallback"])
+                self.assertLess(rec_elapsed, 1.9, f"Trickling REST consumed offline fallback reserve ({rec_elapsed:.2f}s)")
+                j_after = json.loads((repo / "factory" / "jobs" / "trickle-fallback" / "job.json").read_text(encoding="utf-8"))
+                self.assertEqual(j_after["stage"], "merged")
+        finally:
+            stop_trickle.set()
+            server.shutdown()
+            server.server_close()
+
+    def test_run_bounded_subprocess_does_not_hang_on_descendant_pipes(self) -> None:
+        """run_bounded_subprocess must not stall waiting for a grandchild that inherited stdout/stderr pipes."""
+        import factory_lib
+
+        code = (
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10.0)']); "
+            "time.sleep(10.0)"
+        )
+        t0 = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            factory_lib.run_bounded_subprocess([sys.executable, "-c", code], timeout=0.3)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.5, f"run_bounded_subprocess stalled on descendant pipes ({elapsed:.2f}s)")
+
+    def test_reconcile_repairs_deferred_claim_released_metadata_without_remote_calls(self) -> None:
+        """If capacity_lock times out after remote claim release, the next reconcile repairs claim_released=True locally with zero remote calls."""
+        real_git = shutil.which("git")
+        assert real_git
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, origin = _setup_repo_with_origin(root)
+            claim_ident, _claim_sha, wal_path = _create_remote_claim(
+                repo, origin, "deferred-meta-job", 612, owner="6" * 32, run="6" * 32
+            )
+            _write_job(
+                repo,
+                {
+                    "id": "deferred-meta-job",
+                    "title": "Deferred claim metadata catch-up",
+                    "issue": 612,
+                    "claim": claim_ident,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/deferred-meta-job",
+                    "worktree": str(root / "wt" / "deferred-meta-job"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/612",
+                    "pr_number": 612,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [{"stage": "build", "round": 1, "started_at": "2026-04-16T10:00:00+00:00", "ended_at": None}],
+                    "history": [],
+                },
+            )
+
+            # Pass 1: initial capacity_lock & remote release succeed, then the 2nd `--git-common-dir` call
+            # (post-release capacity_lock to persist claim_released=True) sleeps past the deadline.
+            pass1_bin = root / "pass1-bin"
+            _write_fake_gh(
+                pass1_bin,
+                [
+                    {
+                        "number": 612,
+                        "url": "https://github.com/K0V4C/Erwin/pull/612",
+                        "state": "MERGED",
+                        "mergedAt": "2026-04-16T12:00:00Z",
+                        "mergeCommit": {"oid": "7" * 40},
+                        "headRefName": "factory/deferred-meta-job",
+                        "baseRefName": "main",
+                        "body": "Closes #612",
+                    }
+                ],
+                issues_payload={612: {"number": 612, "state": "closed", "labels": []}},
+            )
+            count_file = pass1_bin / "common_dir_calls.txt"
+            pass1_git_py = pass1_bin / "pass1_git.py"
+            pass1_git_py.write_text(
+                f"""import subprocess, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+cf = Path({str(count_file)!r})
+if "--git-common-dir" in args:
+    n = int(cf.read_text(encoding="utf-8")) + 1 if cf.is_file() else 1
+    cf.write_text(str(n), encoding="utf-8")
+    if n >= 2:
+        time.sleep(3.5)
+res = subprocess.run([{real_git!r}, *args])
+sys.exit(res.returncode)
+""",
+                encoding="utf-8",
+            )
+            _write_cross_platform_shim(pass1_bin, "git", pass1_git_py)
+
+            env1 = {"PATH": f"{pass1_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            res1 = run_script("job", "--repo", str(repo), "reconcile", "--deadline-seconds", "1.5", env=env1)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            out1 = json.loads(res1.stdout)
+            self.assertEqual([r["id"] for r in out1["reconciled"]], ["deferred-meta-job"])
+            self.assertEqual(out1["claims_released"], ["deferred-meta-job"])
+            self.assertTrue(
+                any("job.json update deferred" in err for err in out1["errors"]),
+                f"Expected deferred job.json update error, got {out1['errors']}",
+            )
+            self.assertIsNone(_remote_claim_sha(origin, 612))
+            self.assertEqual(json.loads(wal_path.read_text(encoding="utf-8"))["phase"], "released")
+            j_stuck = json.loads((repo / "factory" / "jobs" / "deferred-meta-job" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j_stuck["stage"], "merged")
+            self.assertIs(j_stuck["claim_released"], False)
+
+            # Pass 2: spy gh & git record any remote invocations; bulk reconcile must repair claim_released=True locally
+            # with ZERO remote gh/git calls!
+            spy_bin = root / "spy-bin"
+            spy_bin.mkdir(parents=True, exist_ok=True)
+            spy_log = spy_bin / "remote_calls.log"
+            spy_gh_py = spy_bin / "spy_gh.py"
+            spy_gh_py.write_text(
+                f"""import sys
+from pathlib import Path
+with Path({str(spy_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("gh " + " ".join(sys.argv[1:]) + "\\n")
+sys.exit(1)
+""",
+                encoding="utf-8",
+            )
+            spy_git_py = spy_bin / "spy_git.py"
+            spy_git_py.write_text(
+                f"""import subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+if any(tok in args for tok in ("ls-remote", "push", "fetch", "remote")):
+    with Path({str(spy_log)!r}).open("a", encoding="utf-8") as fh:
+        fh.write("git " + " ".join(args) + "\\n")
+    sys.exit(1)
+res = subprocess.run([{real_git!r}, *args])
+sys.exit(res.returncode)
+""",
+                encoding="utf-8",
+            )
+            _write_cross_platform_shim(spy_bin, "gh", spy_gh_py)
+            _write_cross_platform_shim(spy_bin, "git", spy_git_py)
+
+            env2 = {"PATH": f"{spy_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            res2 = run_script("job", "--repo", str(repo), "reconcile", env=env2)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            out2 = json.loads(res2.stdout)
+            self.assertEqual(out2["checked"], 1)
+            self.assertEqual(out2["reconciled"], [])
+            self.assertEqual(out2["claims_released"], [])
+            self.assertEqual(out2["skipped"], [{"id": "deferred-meta-job", "reason": "claim_metadata_synced", "stage": "merged"}])
+            self.assertFalse(spy_log.exists(), f"Unexpected remote calls during metadata catch-up: {spy_log.read_text() if spy_log.exists() else ''}")
+            j_fixed = json.loads((repo / "factory" / "jobs" / "deferred-meta-job" / "job.json").read_text(encoding="utf-8"))
+            self.assertIs(j_fixed["claim_released"], True)
+
+            # Pass 3: already synced -> nothing left to check
+            res3 = run_script("job", "--repo", str(repo), "reconcile", env=env2)
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            out3 = json.loads(res3.stdout)
+            self.assertEqual(out3["checked"], 0)
+            self.assertFalse(spy_log.exists())
 
 
 if __name__ == "__main__":
