@@ -30,3 +30,11 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Context:** Issue #20 requires persisting the user's explicit locale tag across Android, iOS, macOS, Linux, Windows, and Web before the local SQLite database layer lands, while keeping the persistence layer swappable.
 - **Options:** 1) shared_preferences behind an abstract LocalePreferenceStore interface; 2) bespoke dart:io file + web storage implementation; 3) wait for SQLite persistence layer.
 - **Choice:** Use shared_preferences (^2.3.0) behind LocalePreferenceStore with SharedPreferencesLocalePreferenceStore as the default implementation and InMemoryLocalePreferenceStore for tests. Also add cupertino_ui (^1.1.8, already transitive via material_ui) as a direct dependency for non-deprecated GlobalCupertinoLocalizations on Flutter 3.47+.
+
+## D-004: LocaleController serialized persistence, independent resolvedSystemLocale, and Linux-scoped Serbian goldens
+- **Date:** 2026-12-12T22:55:25+00:00
+- **Job:** issue-20-7ebaa5172e174a0bb07cff94103a35e0
+- **Status:** accepted
+- **Context:** Review and critic rounds for Issue #20 required deterministic handling of overlapping locale writes, explicit surfacing of SharedPreferences write/remove failures, accurate System default locale labels when an explicit app locale is active, and zero per-test skip flags on platform-dependent Serbian golden baselines.
+- **Options:** 1) Serialize LocaleController writes via an internal queue with _mutationVersion error guarding, throw StateError on false SharedPreferences setString/remove, derive resolvedSystemLocale independently from _preferredOption, and scope localization_shell_golden_test.dart to Linux with @TestOn('linux'); 2) Leave fire-and-forget writes, derive System default label from active locale, and gate goldens with per-test skip: flags.
+- **Choice:** Option 1: Serialize all LocaleController persistence operations in intent order with _mutationVersion stale-error suppression, propagate false SharedPreferences writes/removals as StateError, compute resolvedSystemLocale independently of the overridden app locale for ErwinLocaleSelector, and declare @TestOn('linux') at file level for Serbian golden baselines matching Linux CI font rasterization.

@@ -1,17 +1,15 @@
-import 'dart:io';
+@TestOn('linux')
+library;
 
 import 'package:erwin/core/l10n/l10n.dart';
 import 'package:erwin/core/navigation/navigation.dart';
 import 'package:erwin/core/theme/app_theme.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'golden_test_helpers.dart';
 
 void main() {
-  final bool skipNonLinux = !kIsWeb && !Platform.isLinux;
-
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
     await loadGoldenMaterialFonts();
@@ -73,7 +71,6 @@ void main() {
         matchesGoldenFile('goldens/navigation_shell_sr_latn_mobile_light.png'),
       );
     },
-    skip: skipNonLinux,
   );
 
   testWidgets(
@@ -91,7 +88,6 @@ void main() {
         matchesGoldenFile('goldens/navigation_shell_sr_cyrl_mobile_dark.png'),
       );
     },
-    skip: skipNonLinux,
   );
 
   testWidgets(
@@ -112,7 +108,6 @@ void main() {
         matchesGoldenFile('goldens/navigation_shell_sr_latn_desktop_light.png'),
       );
     },
-    skip: skipNonLinux,
   );
 
   testWidgets(
@@ -133,6 +128,5 @@ void main() {
         matchesGoldenFile('goldens/navigation_shell_sr_cyrl_desktop_dark.png'),
       );
     },
-    skip: skipNonLinux,
   );
 }
