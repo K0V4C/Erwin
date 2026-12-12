@@ -272,19 +272,19 @@ Apply the following **pure, deterministic, cross-platform** pipeline (no platfor
     1. **Serbian/Croatian/Bosnian `đ`/`ђ -> d`:** Triggered if Step 2 text contains `đ` or `ђ`. Maps every `đ`/`ђ` -> `d` (e.g., `Đorđe Petrović` -> primary `djordje petrovic`, alternate `dorde petrovic`).
     2. **Macedonian `ѓ -> g`, `ќ -> k`:** Triggered if Step 2 text contains `ѓ` or `ќ`. Maps every `ѓ -> g` and `ќ -> k` (e.g., `к\u0301ерка` or `К\u0301ерка` -> primary `kjerka`, alternate `kerka`).
     3. **Bulgarian digraphs `ж -> zh`, `ч -> ch`, `ш -> sh`, `щ -> sht`:** Triggered if Step 2 text contains Cyrillic `ж`, `ч`, `ш`, or `щ`. Maps every `ж->zh`, `ч->ch`, `ш->sh`, `щ->sht` (e.g., `Ћевапи код Жике` -> primary `cevapi kod zike`, alternate `cevapi kod zhike`).
-- **Step 5 — NFKD Decomposition & Combining-Mark Stripping (applied to every form emitted by Steps 3–4):**
-  - Decompose via **NFKD** (or pure-Dart canonical map) and strip all Unicode non-spacing combining marks (`\p{Mn}`, e.g. `U+0300..U+036F`, `U+0483..U+0489`).
+- **Step 5 — NFKD Decomposition, Combining-Mark Stripping & Post-NFKD Case Fold (applied to every form emitted by Steps 3–4):**
+  - Decompose via **NFKD** (or pure-Dart canonical map), strip all Unicode non-spacing combining marks (`\p{Mn}`, e.g. `U+0300..U+036F`, `U+0483..U+0489`), and **re-apply Step 1 case normalization** (`toLowerCase()` + Greek final sigma `ς -> σ`) so compatibility characters that only reveal uppercase letters during NFKD decomposition (e.g. mathematical bold `𝐀` `U+1D400` -> `A` -> `a`) fold to lowercase before emitting final forms.
   - Resulting folds:
     - **Serbian / Croatian / Bosnian / Slovenian:** `č/ć -> c`, `ž -> z`, `š -> s`, `đ -> dj` (plus uniform alternate `d`), `dž -> dz`
     - **Romanian:** `ă/â -> a`, `î -> i`, `ș/ş -> s`, `ț/ţ -> t` (handles both modern comma-below `U+0219`/`U+021B` and legacy cedilla `U+015F`/`U+0163`)
     - **Albanian:** `ç -> c`, `ë -> e`
     - **Greek:** strip monotonic `tonos` and `dialytika` (`ά -> α`, `έ -> ε`, `ή -> η`, `ί/ϊ/ΐ -> ι`, `ό -> ο`, `ύ/ϋ/ΰ -> υ`, `ώ -> ω`) and fold final sigma (`ς -> σ`).
-  - Deduplicate the resulting set of forms preserving insertion order (`[primary, ...alternates]`).
-- **Step 6 — Token-Level Symmetric Multi-Token Matching Predicate:**
-  - Split `input` and `query` on Unicode whitespace into non-empty raw tokens `t_1, ..., t_m` and `q_1, ..., q_k`. If `q` has zero tokens (empty/whitespace query), return `true` (no filter).
-  - Run each token independently through Steps 0–5 (`normalizeToken(tok)` -> deduplicated list of 1..4 forms, strictly $O(|\text{tok}|)$).
-  - **Match predicate:** `matches(input, query)` is `true` **iff** for **every** query token `q_i`, there exists **at least one** target token `t_j`, **at least one** `tf` in `normalizeToken(t_j)`, and **at least one** `qf` in `normalizeToken(q_i)` such that `tf.contains(qf)`.
-  - Evaluating alternates **per token on both sides** preserves strict $O(n)$ bounded form count (≤4 per token) while guaranteeing **true bidirectional symmetry** even for mixed-spelling phrases (e.g., `Шоколад чай` vs `shokolad cay` matches in **both** directions, because `Шоколад` yields `["sokolad", "shokolad"]` and `чай` yields `["cay", "chay"]` independently). Whole-string `normalize(s)` remains defined as Steps 0–5 on the full string for preview/display indexing, while multi-token `matches(input, query)` uses per-token `normalizeToken`.
+  - Discard empty (`""`) normalized forms and deduplicate the remaining forms preserving insertion order (`[primary, ...alternates]`).
+- **Step 6 — Token-Level Multi-Token Matching Predicate:**
+  - Split `input` and `query` on Unicode whitespace into non-empty raw tokens `t_1, ..., t_m` and `q_1, ..., q_k`. If `query` is blank (`k == 0`, zero raw tokens), return `true` (no filter).
+  - Run each raw token independently through Steps 0–5 (`normalizeToken(tok)` -> deduplicated list of 0..4 non-empty forms, strictly $O(|\text{tok}|)$). Any empty normalized form `""` is discarded (e.g., standalone Bulgarian soft sign `ь` yields `[]`).
+  - **Match predicate:** `matches(input, query)` is `true` **iff** for **every** raw query token `q_i`, `normalizeToken(q_i)` is **non-empty** and there exists **at least one** target token `t_j`, **at least one** non-empty `tf` in `normalizeToken(t_j)`, and **at least one** non-empty `qf` in `normalizeToken(q_i)` such that `tf.contains(qf)`. Consequently, a non-blank query containing a token that normalizes to `[]` (such as `ь`) **cannot** satisfy the predicate and returns `false` rather than vacuously matching every string via `""`.
+  - **Directional substring vs. full-token symmetry:** Because `tf.contains(qf)` is intentionally directional (a query token may match a prefix/substring of a target token), `matches` is **not** globally symmetric on partial queries (e.g., `matches('Шоколад', 'shoko') == true`, whereas `matches('shoko', 'Шоколад') == false`). Evaluating alternates per token on both sides preserves strict $O(n)$ bounded form count (≤4 per token) while guaranteeing **bidirectional symmetry for equivalent full tokens** covered by the supported primary/alternate forms — including mixed-spelling phrases (e.g., `Шоколад чай` vs `shokolad cay` matches in both directions because `Шоколад` yields `["sokolad", "shokolad"]` and `чай` yields `["cay", "chay"]` independently). Whole-string `normalize(s)` remains defined as Steps 0–5 on the full string for preview/display indexing, while multi-token `matches(input, query)` uses per-token `normalizeToken`.
 
 ### 4.2 Cyrillic -> Search-Normalized ASCII Table
 
@@ -296,9 +296,9 @@ Apply the following **pure, deterministic, cross-platform** pipeline (no platfor
 | **Macedonian Additions** | `ѓ->gj`, `ѕ->dz`, `ќ->kj`, `ѐ->e`, `ѝ->i` (plus shared `љ->lj`, `њ->nj`, `џ->dz`, `ј->j`) | Rule 2: `ѓ -> g`, `ќ -> k` |
 | **Bulgarian Additions** | `й->y`, `щ->st`, `ъ->a`, `ь->""`, `ю->yu`, `я->ya` (plus shared `ж->z`, `ч->c`, `ш->s`) | Rule 3: `ж->zh`, `ч->ch`, `ш->sh`, `щ->sht` |
 
-### 4.3 Search Normalization & Cross-Script Test Vectors (26 Cases)
+### 4.3 Search Normalization & Cross-Script Test Vectors (31 Cases)
 
-Every implementation of Erwin's search normalizer **must** pass all **26** deterministic test vectors below (table lists whole-string `normalize(...)` forms; `expectedMatch` is evaluated via Step 6 token-level `matches(input, query)`):
+Every implementation of Erwin's search normalizer **must** pass all **31** deterministic test vectors below (table lists whole-string `normalize(...)` forms; `expectedMatch` is evaluated via Step 6 token-level `matches(input, query)`):
 
 | # | Indexed Target (`input`) | User Query (`query`) | Normalized `targetForms` (Primary / Alternates) | Normalized `queryForms` | `expectedMatch` | Coverage |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -326,8 +326,13 @@ Every implementation of Erwin's search normalizer **must** pass all **26** deter
 | 22 | `К\u0301ерка` (uppercase NFD `К` + `U+0301`) | `Ќерка` (precomposed `U+040C`) | `["kjerka", "kerka"]` | `["kjerka", "kerka"]` | `true` | Step 1 case fold before Step 2 combining-sequence fold: uppercase decomposed `К\u0301` matches precomposed `Ќ` identically |
 | 23 | `и\u0300 сѐ` (NFD `и` + `U+0300`, `ѐ`) | `ѝ se` (precomposed `U+045D`) | `["i se"]` | `["i se"]` | `true` | Decomposed `и` + `U+0300` matches precomposed Macedonian/Bulgarian `ѝ` (`U+045D` -> `i`) |
 | 24 | `Шоколад чай` | `shokolad cay` | `["sokolad cay", "shokolad chay"]` | `["shokolad cay"]` | `true` | Mixed-spelling forward match (token-level Step 6: `Шоколад` -> `shokolad`, `чай` -> `cay`) |
-| 25 | `Shokolad cay` | `Шоколад чай` | `["shokolad cay"]` | `["sokolad cay", "shokolad chay"]` | `true` | Mixed-spelling reverse match (token-level Step 6 guarantees bidirectional symmetry) |
+| 25 | `Shokolad cay` | `Шоколад чай` | `["shokolad cay"]` | `["sokolad cay", "shokolad chay"]` | `true` | Mixed-spelling reverse full-token match (token-level Step 6 guarantees bidirectional symmetry for equivalent full tokens) |
 | 26 | `Çaj dhe ëmbëlsirë` | `caj burek` | `["caj dhe embelsire"]` | `["caj burek"]` | `false` | Multi-token negative control (verifies AND across query tokens; rejects accidental OR) |
+| 27 | `Шоколад` | `shoko` | `["sokolad", "shokolad"]` | `["shoko"]` | `true` | Directional substring forward match (`shokolad.contains("shoko")`) |
+| 28 | `shoko` | `Шоколад` | `["shoko"]` | `["sokolad", "shokolad"]` | `false` | Directional substring reverse non-match (distinguishes partial-query directionality from full-token symmetry) |
+| 29 | `Kafa i kroasan` | `ь` | `["kafa i kroasan"]` | `[]` | `false` | Non-blank query token normalizing to empty (`""` discarded -> `[]`) MUST NOT match arbitrary targets |
+| 30 | `Kafa i kroasan` | `"   "` | `["kafa i kroasan"]` | `[]` | `true` | Genuinely blank/whitespace query (zero raw tokens) returns `true` (no filter) |
+| 31 | `𝐀lfa` (NFKD `U+1D400` + `lfa`) | `alfa` | `["alfa"]` | `["alfa"]` | `true` | Post-NFKD case fold ensures compatibility uppercase `𝐀 -> A -> a` matches lowercase `a` |
 
 ---
 
@@ -366,7 +371,8 @@ A locale pack may only be added to `ErwinApp.supportedLocales` and the Profile l
 - [ ] **Zero Placeholder Mismatches:** Every `{placeholder}` name and type in the translated string matches `app_en.arb` metadata (`@key.placeholders`) exactly.
 - [ ] **ICU Syntax & Rendered-Output Plural Assertions:** `flutter gen-l10n` succeeds with zero warnings/errors, and unit tests **assert the exact rendered string / selected plural form** across boundary counts (`0, 1, 2, 3, 4, 5, 11, 12, 14, 19, 20, 21, 22, 100, 101, 102, 103, 104, 111`) for the locale's CLDR rule (never merely calling getters without asserting output). For Romanian (`ro`), include both a `=0`-override key and a fixture without `=0` to verify CLDR bare `0` selects `few` independently of `other`.
 - [ ] **`FormatService` Unit Tests:** Exact string assertions for currency (`RSD` and `ALL` with explicit `decimalDigits: 2`, `EUR`, and the locale's local currency), decimal separator, thousands separator (`.` vs `\u00A0` vs `,`), negative sign (`-` vs `\u2212` for `hr`/`sl`), trailing-dot date format, U+202F native skeleton handling, and hour-cycle precedence (§3.2, including `bg` compact `HH:mm` vs native `DateFormat.Hm('bg')`).
-- [ ] **Unicode Search Normalization Tests:** All applicable test vectors from §4.3 (26 vectors including uppercase & lowercase NFC/NFD equivalence, `ѐ`/`ѝ`, diacritics, independent uniform alternates, token-level bidirectional symmetry including mixed-spelling pairs, multi-token negative AND control, and cross-script Cyrillic/Latin/Greek) pass.
+- [ ] **Locale Resolution Unit Tests:** Exact `(uiLocale, intlLocale, regionCode)` assertions for all §1.2 resolver examples, including Phase A (`sr-ME -> sr/sr/ME`) vs. Phase B Wave 1 (`sr-ME -> sr-Latn/sr_Latn/ME`), `en-GB -> en/en_GB/GB`, `en-US` / `en-AU` / fallback -> `en/en_US`, and `sr-Latn-BA -> sr-Latn/sr_Latn/BA`.
+- [ ] **Unicode Search Normalization Tests:** All applicable test vectors from §4.3 (31 vectors including uppercase & lowercase NFC/NFD equivalence, `ѐ`/`ѝ`, NFKD compatibility uppercase `𝐀`, diacritics, independent uniform alternates, full-token bidirectional symmetry including mixed-spelling pairs, directional partial-query forward/reverse pair, empty-normalized non-blank query `ь` vs. blank whitespace query, multi-token negative AND control, and cross-script Cyrillic/Latin/Greek) pass.
 - [ ] **Layout Overflow Widget Tests (String Expansion Resilience):** Slavic, Greek, Romanian, and German-length UI copy expands **30–40%** over English. Widget smoke tests render the navigation shell and key screens in the new locale at:
   - **Standard mobile:** `390dp` width × `1.3x` `TextScaler.linear(1.3)`
   - **Narrow mobile:** `360dp` width × `1.3x` `TextScaler.linear(1.3)`
