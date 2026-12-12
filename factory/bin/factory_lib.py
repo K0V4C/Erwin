@@ -30,7 +30,131 @@ def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
-def _terminate_subprocess(proc: subprocess.Popen[Any], *, deadline: float) -> None:
+MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+
+
+def _win32_create_job() -> int | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    handle = kernel32.CreateJobObjectW(None, None)
+    return int(handle) if handle else None
+
+
+def _win32_assign_job(job_handle: int | None, proc: subprocess.Popen[Any]) -> bool:
+    if not job_handle or os.name != "nt":
+        return False
+    import ctypes
+
+    proc_handle = getattr(proc, "_handle", None)
+    if not proc_handle:
+        return False
+    kernel32 = ctypes.windll.kernel32
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    return bool(
+        kernel32.AssignProcessToJobObject(
+            ctypes.c_void_p(job_handle),
+            ctypes.c_void_p(int(proc_handle)),
+        )
+    )
+
+
+def _win32_terminate_job(job_handle: int | None) -> bool:
+    if not job_handle or os.name != "nt":
+        return False
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel32.TerminateJobObject.restype = ctypes.c_int
+    return bool(kernel32.TerminateJobObject(ctypes.c_void_p(job_handle), 1))
+
+
+def _win32_close_handle(handle: int | None) -> None:
+    if not handle or os.name != "nt":
+        return
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def _win32_read_independent_snapshot(fd: int, snapshot_size: int) -> bytes | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+    import msvcrt
+
+    generic_read = 0x80000000
+    file_share_all = 0x00000001 | 0x00000002 | 0x00000004
+    invalid_handle = ctypes.c_void_p(-1).value
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.ReOpenFile.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.ReOpenFile.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    orig_handle = msvcrt.get_osfhandle(fd)
+    reopened = kernel32.ReOpenFile(ctypes.c_void_p(orig_handle), generic_read, file_share_all, 0)
+    if not reopened or reopened == invalid_handle:
+        return None
+    try:
+        read_fd = msvcrt.open_osfhandle(reopened, os.O_RDONLY)
+    except OSError:
+        kernel32.CloseHandle(ctypes.c_void_p(reopened))
+        return None
+    try:
+        chunks: list[bytes] = []
+        remaining = snapshot_size
+        while remaining > 0:
+            chunk = os.read(read_fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(read_fd)
+
+
+def _read_capture_snapshot(capture_file: Any) -> str:
+    """Read a bounded snapshot via an independent offset/handle so surviving descendants cannot race seeks."""
+    fd = capture_file.fileno()
+    snapshot_size = min(MAX_CAPTURE_BYTES, max(0, os.fstat(fd).st_size))
+    if snapshot_size == 0:
+        return ""
+    if hasattr(os, "pread"):
+        chunks: list[bytes] = []
+        offset = 0
+        while offset < snapshot_size:
+            chunk = os.pread(fd, min(65536, snapshot_size - offset), offset)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            offset += len(chunk)
+        raw = b"".join(chunks)
+    else:
+        raw = _win32_read_independent_snapshot(fd, snapshot_size)
+        if raw is None:
+            capture_file.seek(0)
+            raw = capture_file.read(snapshot_size)
+    return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def _terminate_subprocess(
+    proc: subprocess.Popen[Any],
+    *,
+    deadline: float,
+    win_job: int | None = None,
+) -> None:
     """Terminate a timed-out subprocess tree within the remaining shared monotonic deadline."""
     if os.name == "posix":
         try:
@@ -41,22 +165,24 @@ def _terminate_subprocess(proc: subprocess.Popen[Any], *, deadline: float) -> No
             except OSError:
                 pass
     else:
-        kill_rem = max(0.0, deadline - time.monotonic())
-        if kill_rem > 0.05:
+        terminated_tree = _win32_terminate_job(win_job)
+        if not terminated_tree:
+            kill_rem = max(0.0, deadline - time.monotonic())
             try:
                 subprocess.run(
                     ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=min(0.2, kill_rem),
+                    timeout=max(0.5, min(1.5, kill_rem)),
                     check=False,
                 )
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
     reap_rem = max(0.0, deadline - time.monotonic())
     if reap_rem > 0:
@@ -94,18 +220,25 @@ def run_bounded_subprocess(
         tempfile.TemporaryFile(mode="w+b") as stdout_file,
         tempfile.TemporaryFile(mode="w+b") as stderr_file,
     ):
-        proc = subprocess.Popen(cmd, stdout=stdout_file, stderr=stderr_file, **kwargs)
-        wait_budget = max(0.01, (deadline - kill_reserve) - time.monotonic())
+        win_job = _win32_create_job() if os.name == "nt" else None
         try:
-            proc.wait(timeout=wait_budget)
-        except subprocess.TimeoutExpired as exc:
-            _terminate_subprocess(proc, deadline=deadline)
-            raise subprocess.TimeoutExpired(cmd, wait_timeout) from exc
+            proc = subprocess.Popen(cmd, stdout=stdout_file, stderr=stderr_file, **kwargs)
+            job_assigned = _win32_assign_job(win_job, proc)
+            wait_budget = max(0.01, (deadline - kill_reserve) - time.monotonic())
+            try:
+                proc.wait(timeout=wait_budget)
+            except subprocess.TimeoutExpired as exc:
+                _terminate_subprocess(
+                    proc,
+                    deadline=deadline,
+                    win_job=(win_job if job_assigned else None),
+                )
+                raise subprocess.TimeoutExpired(cmd, wait_timeout) from exc
+        finally:
+            _win32_close_handle(win_job)
 
-        stdout_file.seek(0)
-        stderr_file.seek(0)
-        stdout = stdout_file.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
-        stderr = stderr_file.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
+        stdout = _read_capture_snapshot(stdout_file)
+        stderr = _read_capture_snapshot(stderr_file)
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 

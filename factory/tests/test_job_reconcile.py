@@ -245,16 +245,22 @@ def _is_pid_alive(pid: int) -> bool:
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
         kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
             return False
         try:
             exit_code = ctypes.c_ulong()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(exit_code)):
                 return False
             return exit_code.value == STILL_ACTIVE
         finally:
-            kernel32.CloseHandle(handle)
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
     try:
         os.kill(pid, 0)
         return True
@@ -1201,17 +1207,28 @@ class TestJobReconcile(unittest.TestCase):
                         f"Wire POST /api/reconcile ({label}) must not start reconcile",
                     )
 
-                # 5) Malformed Content-Length rejected with 400
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                conn.request(
-                    "POST",
-                    "/api/reconcile",
-                    headers={"X-Erwin-Dashboard": "1", "Content-Length": "not-a-number"},
-                )
-                resp = conn.getresponse()
-                resp.read()
-                self.assertEqual(resp.status, 400)
-                conn.close()
+                # 5) Wire-level malformed, blank, signed, duplicate Content-Length and blank/chunked Transfer-Encoding rejected with 400
+                base_valid_hdrs = [("Host", valid_host), ("X-Erwin-Dashboard", "1")]
+                bad_body_wire_cases: list[tuple[str, list[tuple[str, str]]]] = [
+                    ("blank Content-Length", [*base_valid_hdrs, ("Content-Length", "")]),
+                    ("whitespace Content-Length", [*base_valid_hdrs, ("Content-Length", "   ")]),
+                    ("plus-signed Content-Length", [*base_valid_hdrs, ("Content-Length", "+0")]),
+                    ("minus-zero Content-Length", [*base_valid_hdrs, ("Content-Length", "-0")]),
+                    ("negative Content-Length", [*base_valid_hdrs, ("Content-Length", "-1")]),
+                    ("underscore Content-Length", [*base_valid_hdrs, ("Content-Length", "0_0")]),
+                    ("alpha Content-Length", [*base_valid_hdrs, ("Content-Length", "abc")]),
+                    ("duplicate Content-Length", [*base_valid_hdrs, ("Content-Length", "0"), ("Content-Length", "0")]),
+                    ("blank Transfer-Encoding", [*base_valid_hdrs, ("Transfer-Encoding", "")]),
+                    ("whitespace Transfer-Encoding", [*base_valid_hdrs, ("Transfer-Encoding", "   ")]),
+                    ("chunked Transfer-Encoding", [*base_valid_hdrs, ("Transfer-Encoding", "chunked")]),
+                ]
+                for label, hdr_pairs in bad_body_wire_cases:
+                    bad_status = _send_wire_request(port, "POST", "/api/reconcile", hdr_pairs)
+                    self.assertEqual(bad_status, 400, f"Wire POST /api/reconcile ({label}) must return 400")
+                    self.assertIsNone(
+                        dash_mod._get_repo_state(repo)["last_started_at"],
+                        f"Wire POST /api/reconcile ({label}) must not start reconcile",
+                    )
 
                 # 6) Non-empty body rejected with 413
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -2278,12 +2295,59 @@ time.sleep(10.0)
             self.assertEqual(res_probe.returncode, 0, res_probe.stderr)
             self.assertTrue(fast_job_marker.is_file(), "post-merge did not fall back to working python after hanging python3 probe")
             self.assertLess(elapsed_probe, 2.5, f"hanging python3 probe stalled post-merge for {elapsed_probe:.2f}s")
-            if probe_pid_file.is_file():
-                probe_pid = int(probe_pid_file.read_text(encoding="utf-8").strip())
-                self.assertTrue(
-                    _wait_pid_dead(probe_pid, timeout=0.5),
-                    f"hanging python3 probe PID {probe_pid} is still alive after fallback",
+            self.assertTrue(probe_pid_file.is_file(), "hanging python3 probe stub was never invoked")
+            probe_pid = int(probe_pid_file.read_text(encoding="utf-8").strip())
+            self.assertTrue(
+                _wait_pid_dead(probe_pid, timeout=0.5),
+                f"hanging python3 probe PID {probe_pid} is still alive after fallback",
+            )
+
+            # (c) POSIX: direct job child exits promptly on SIGTERM while a same-process-group grandchild
+            # ignores SIGTERM; post-merge must still SIGKILL the process group within its 0.5s grace budget.
+            if os.name == "posix":
+                gc_pid_file = root / "sigterm_gc.pid"
+                gc_job_script = f"""#!/usr/bin/env python3
+import os, signal, subprocess, sys, time
+from pathlib import Path
+gc = subprocess.Popen([
+    sys.executable, "-c",
+    "import os, signal, time; from pathlib import Path; "
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "Path({str(gc_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+    "time.sleep(10.0)",
+])
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+time.sleep(10.0)
+"""
+                hanging_job.write_text(gc_job_script, encoding="utf-8", newline="\n")
+                hanging_job.chmod(hanging_job.stat().st_mode | stat.S_IEXEC)
+                t_gc = time.monotonic()
+                res_gc = subprocess.run(
+                    [bash_bin, str(hook_dst)],
+                    cwd=str(repo),
+                    text=True,
+                    capture_output=True,
+                    env=hook_env,
+                    check=False,
                 )
+                elapsed_gc = time.monotonic() - t_gc
+                try:
+                    self.assertEqual(res_gc.returncode, 0, res_gc.stderr)
+                    self.assertTrue(gc_pid_file.is_file(), "same-group grandchild did not record its PID")
+                    gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+                    self.assertTrue(
+                        _wait_pid_dead(gc_pid, timeout=0.5),
+                        f"SIGTERM-ignoring same-group grandchild PID {gc_pid} survived post-merge cleanup",
+                    )
+                    self.assertLess(elapsed_gc, 4.5, f"post-merge group-SIGKILL cleanup exceeded cap ({elapsed_gc:.2f}s)")
+                finally:
+                    if gc_pid_file.is_file():
+                        gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+                        if _is_pid_alive(gc_pid):
+                            try:
+                                os.kill(gc_pid, 9)
+                            except OSError:
+                                pass
 
     def test_reconcile_trickling_rest_total_deadline_preserves_offline_fallback(self) -> None:
         """Trickling REST responses (1 byte / 0.08s) must hit the total deadline and preserve the offline Git fallback reserve."""
@@ -2429,17 +2493,13 @@ time.sleep(10.0)
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
                 try:
-                    # Emit tiny chunked frames slowly, then stall mid-chunk while reader holds BufferedReader lock.
-                    for _ in range(4):
-                        if stop_trickle.is_set():
-                            return
+                    # Continuously trickle small valid chunked frames every 25ms past the caller's deadline
+                    # so socket read timeouts never unblock the reader and active-read cancellation is exercised.
+                    trickle_end = time.monotonic() + 5.0
+                    while not stop_trickle.is_set() and time.monotonic() < trickle_end:
                         self.wfile.write(b"1\r\n \r\n")
                         self.wfile.flush()
-                        time.sleep(0.05)
-                    # Advertise a 16-byte chunk and stall for 5s so worker is blocked inside chunked read.
-                    self.wfile.write(b"10\r\n[")
-                    self.wfile.flush()
-                    stop_trickle.wait(timeout=5.0)
+                        stop_trickle.wait(timeout=0.025)
                 except OSError:
                     pass
 
@@ -2544,25 +2604,181 @@ time.sleep(10.0)
             server.shutdown()
             server.server_close()
 
+    def test_reconcile_truncated_chunked_rest_incomplete_read_falls_back_offline(self) -> None:
+        """Truncated chunked REST responses (http.client.IncompleteRead) must fall back cleanly to offline Git reconciliation."""
+        mode = {"list_ok": False}
+
+        class TruncatedChunkedHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if mode["list_ok"] and "/pulls?" in self.path:
+                    body = b"[]"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                try:
+                    # Advertise a 16-byte chunk, send only 1 byte, then close to trigger http.client.IncompleteRead.
+                    self.wfile.write(b"10\r\n[")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                self.close_connection = True
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), TruncatedChunkedHandler)
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+
+        job_mod = _load_script_module("job")
+        try:
+            # 1) Direct _github_rest_get raises http.client.IncompleteRead
+            with self.assertRaises(http.client.IncompleteRead):
+                job_mod._github_rest_get(
+                    f"http://127.0.0.1:{port}/repos/K0V4C/Erwin/pulls",
+                    "fake-token",
+                    deadline_mono=time.monotonic() + 2.0,
+                )
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, _ = _setup_repo_with_origin(root)
+                env_git = clean_git_env()
+
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "factory/trunc-chunked"], check=True, capture_output=True, env=env_git)
+                (repo / "trunc.txt").write_text("merged locally\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "trunc.txt"], check=True, env=env_git)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat: truncated chunked"], check=True, capture_output=True, env=env_git)
+                subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True, env=env_git)
+                subprocess.run(
+                    ["git", "-C", str(repo), "merge", "--no-ff", "factory/trunc-chunked", "-m", "Merge pull request #779 from K0V4C/factory/trunc-chunked"],
+                    check=True,
+                    capture_output=True,
+                    env=env_git,
+                )
+                subprocess.run(["git", "-C", str(repo), "push", "origin", "main"], check=True, capture_output=True, env=env_git)
+
+                _write_job(
+                    repo,
+                    {
+                        "id": "trunc-chunked",
+                        "title": "Truncated chunked REST fallback job",
+                        "issue": None,
+                        "stage": "needs-human",
+                        "round": 1,
+                        "branch": "factory/trunc-chunked",
+                        "worktree": str(root / "wt" / "trunc-chunked"),
+                        "pr_url": None,
+                        "pr_number": 779,
+                        "created_at": "2020-01-01T00:00:00+00:00",
+                        "updated_at": "2020-01-01T01:00:00+00:00",
+                        "stage_spans": [{"stage": "build", "round": 1, "started_at": "2020-01-01T00:00:00+00:00", "ended_at": None}],
+                        "history": [],
+                    },
+                )
+
+                no_gh = _build_no_gh_env(root / "git-only")
+                old_env = {k: os.environ.get(k) for k in ("PATH", "GH_TOKEN", "GITHUB_TOKEN")}
+                old_base = job_mod.GITHUB_API_BASE
+                os.environ["PATH"] = no_gh["PATH"]
+                os.environ["GH_TOKEN"] = "fake-rest-token"
+                os.environ["GITHUB_TOKEN"] = ""
+                job_mod.GITHUB_API_BASE = f"http://127.0.0.1:{port}"
+                try:
+                    cfg = job_mod.load_config(repo)
+                    # 2a) Truncated chunked response on targeted PR lookup is caught cleanly without crashing
+                    mode["list_ok"] = True
+                    targeted_errors: list[str] = []
+                    by_b, by_n, off_fb, _last_pr, _def = job_mod._fetch_github_prs(
+                        cfg,
+                        {779},
+                        net_deadline_mono=time.monotonic() + 3.0,
+                        errors=targeted_errors,
+                    )
+                    self.assertFalse(off_fb)
+                    self.assertEqual(by_b, {})
+                    self.assertEqual(by_n, {})
+                    self.assertTrue(
+                        any("PR #779 failed" in e for e in targeted_errors),
+                        f"Expected targeted REST error for truncated PR #779: {targeted_errors}",
+                    )
+
+                    # 2b) Truncated chunked response on list endpoint preserves local Git offline fallback
+                    mode["list_ok"] = False
+                    t_rec = time.monotonic()
+                    rec_args = argparse.Namespace(
+                        job_id=None,
+                        offline=False,
+                        dry_run=False,
+                        no_release_claims=True,
+                        automatic=False,
+                        non_blocking=False,
+                        prefer_local_base=False,
+                        deadline_seconds=3.0,
+                        _deadline_mono=t_rec + 3.0,
+                    )
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        job_mod.cmd_reconcile(repo, cfg, rec_args)
+                finally:
+                    job_mod.GITHUB_API_BASE = old_base
+                    for k, v in old_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+
+                out = json.loads(buf.getvalue())
+                self.assertTrue(out["offline_fallback"], f"Expected offline fallback after IncompleteRead: {out}")
+                self.assertTrue(any("GitHub REST error:" in e for e in out["errors"]), out["errors"])
+                self.assertEqual([r["id"] for r in out["reconciled"]], ["trunc-chunked"])
+                j_after = json.loads((repo / "factory" / "jobs" / "trunc-chunked" / "job.json").read_text(encoding="utf-8"))
+                self.assertEqual(j_after["stage"], "merged")
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_run_bounded_subprocess_does_not_hang_on_descendant_pipes(self) -> None:
-        """run_bounded_subprocess must return promptly when a grandchild inherits stdout/stderr — whether the parent exits or times out."""
+        """run_bounded_subprocess must return promptly with intact snapshot reads and kill timed-out grandchildren."""
         import factory_lib
 
-        # (a) Direct child writes output, spawns a 10s-sleeping grandchild holding inherited stdout/stderr, and exits 0 immediately.
+        # (a) Direct child writes output, spawns a surviving grandchild explicitly inheriting and actively writing
+        # to stdout/stderr, and exits 0 immediately; independent snapshot reads must not hang or clobber output.
         with tempfile.TemporaryDirectory() as tmp:
             gc_pid_file = Path(tmp) / "gc.pid"
+            gc_noise = (
+                "import sys, time; "
+                "end = time.monotonic() + 10.0; "
+                "while time.monotonic() < end: "
+                "sys.stdout.write('gc-noise\\n'); sys.stdout.flush(); "
+                "sys.stderr.write('gc-err\\n'); sys.stderr.flush(); "
+                "time.sleep(0.02)"
+            )
             exit_code = (
                 "import subprocess, sys; "
-                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10.0)']); "
-                f"open({str(gc_pid_file)!r}, 'w').write(str(p.pid)); "
-                "print('parent-done', flush=True)"
+                "print('parent-done', flush=True); "
+                f"p = subprocess.Popen([sys.executable, '-c', {gc_noise!r}], stdout=None, stderr=None); "
+                f"open({str(gc_pid_file)!r}, 'w').write(str(p.pid))"
             )
             t_exit = time.monotonic()
             res = factory_lib.run_bounded_subprocess([sys.executable, "-c", exit_code], timeout=1.5)
             elapsed_exit = time.monotonic() - t_exit
             try:
                 self.assertEqual(res.returncode, 0)
-                self.assertIn("parent-done", res.stdout)
+                self.assertTrue(
+                    res.stdout.startswith("parent-done"),
+                    f"Expected parent output intact at start of capture snapshot, got: {res.stdout[:80]!r}",
+                )
                 self.assertLess(
                     elapsed_exit,
                     1.0,
@@ -2585,18 +2801,44 @@ time.sleep(10.0)
                             except OSError:
                                 pass
 
-        # (b) Direct child spawns a 10s-sleeping grandchild and itself hangs past timeout:
-        # must raise TimeoutExpired strictly within the shared deadline without extra post-deadline waits.
-        hang_code = (
-            "import subprocess, sys, time; "
-            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10.0)']); "
-            "time.sleep(10.0)"
-        )
-        t0 = time.monotonic()
-        with self.assertRaises(subprocess.TimeoutExpired):
-            factory_lib.run_bounded_subprocess([sys.executable, "-c", hang_code], timeout=0.35)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 0.85, f"run_bounded_subprocess stalled on descendant handles ({elapsed:.2f}s)")
+        # (b) Direct child spawns a 10s-sleeping grandchild inheriting stdout/stderr and itself hangs past timeout:
+        # must raise TimeoutExpired within the shared deadline AND actually kill the grandchild process.
+        with tempfile.TemporaryDirectory() as tmp:
+            gc_pid_file_b = Path(tmp) / "gc_timeout.pid"
+            hang_code = (
+                "import subprocess, sys, time; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10.0)'], stdout=None, stderr=None); "
+                f"f = open({str(gc_pid_file_b)!r}, 'w'); f.write(str(p.pid)); f.flush(); f.close(); "
+                "time.sleep(10.0)"
+            )
+            t0 = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                factory_lib.run_bounded_subprocess([sys.executable, "-c", hang_code], timeout=0.35)
+            elapsed = time.monotonic() - t0
+            try:
+                self.assertLess(elapsed, 0.85, f"run_bounded_subprocess stalled on descendant handles ({elapsed:.2f}s)")
+                self.assertTrue(gc_pid_file_b.is_file(), "timed-out parent did not record grandchild PID")
+                gc_pid_b = int(gc_pid_file_b.read_text(encoding="utf-8").strip())
+                self.assertTrue(
+                    _wait_pid_dead(gc_pid_b, timeout=0.5),
+                    f"timed-out grandchild PID {gc_pid_b} survived run_bounded_subprocess timeout cleanup",
+                )
+            finally:
+                if gc_pid_file_b.is_file():
+                    gc_pid_b = int(gc_pid_file_b.read_text(encoding="utf-8").strip())
+                    if _is_pid_alive(gc_pid_b):
+                        if os.name == "nt":
+                            subprocess.run(
+                                ["taskkill", "/PID", str(gc_pid_b), "/T", "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                check=False,
+                            )
+                        else:
+                            try:
+                                os.kill(gc_pid_b, 9)
+                            except OSError:
+                                pass
 
     def test_reconcile_isolates_malformed_and_non_dict_wal_in_bulk_scans(self) -> None:
         """Corrupt or non-dict claim WALs must be reported per job without aborting healthy jobs in --offline or --no-release-claims scans."""
@@ -2658,6 +2900,66 @@ time.sleep(10.0)
                 },
             )
 
+            claim_c, _, wal_c = _create_remote_claim(
+                repo, origin, "dir-wal", 705, owner="c" * 32, run="c" * 32, push_remote=False
+            )
+            wal_c.unlink()
+            wal_c.mkdir()
+            _write_job(
+                repo,
+                {
+                    "id": "dir-wal",
+                    "title": "Job with directory at WAL path",
+                    "issue": 705,
+                    "claim": claim_c,
+                    "claim_released": False,
+                    "stage": "merged",
+                    "reconciled_externally": True,
+                    "round": 1,
+                    "branch": "factory/dir-wal",
+                    "worktree": str(root / "wt" / "dir-wal"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/705",
+                    "pr_number": 705,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [],
+                    "history": [],
+                },
+            )
+
+            wal_d: Path | None = None
+            check_perm_wal = os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0
+            if check_perm_wal:
+                claim_d, _, wal_d = _create_remote_claim(
+                    repo, origin, "unreadable-wal", 706, owner="d" * 32, run="d" * 32, push_remote=False
+                )
+                wal_d.chmod(0o000)
+                _write_job(
+                    repo,
+                    {
+                        "id": "unreadable-wal",
+                        "title": "Job with chmod 000 WAL",
+                        "issue": 706,
+                        "claim": claim_d,
+                        "claim_released": False,
+                        "stage": "merged",
+                        "reconciled_externally": True,
+                        "round": 1,
+                        "branch": "factory/unreadable-wal",
+                        "worktree": str(root / "wt" / "unreadable-wal"),
+                        "pr_url": "https://github.com/K0V4C/Erwin/pull/706",
+                        "pr_number": 706,
+                        "created_at": "2026-04-16T10:00:00+00:00",
+                        "updated_at": "2026-04-16T10:10:00+00:00",
+                        "stage_spans": [],
+                        "history": [],
+                    },
+                )
+
+            expected_bad_wals = ["corrupt-json-wal", "nondict-wal", "dir-wal"]
+            if check_perm_wal:
+                expected_bad_wals.append("unreadable-wal")
+
             # Healthy job 1: merged locally on main for --offline scan
             subprocess.run(["git", "-C", str(repo), "checkout", "-b", "factory/healthy-offline-job"], check=True, capture_output=True, env=env_git)
             (repo / "healthy_offline.txt").write_text("ok\n", encoding="utf-8")
@@ -2710,55 +3012,64 @@ time.sleep(10.0)
                 },
             )
 
-            # Pass 1: bulk --offline scan isolates corrupt WALs and reconciles healthy-offline-job
-            res_off = run_script("job", "--repo", str(repo), "reconcile", "--offline")
-            self.assertEqual(res_off.returncode, 0, res_off.stderr)
-            out_off = json.loads(res_off.stdout)
-            self.assertEqual([r["id"] for r in out_off["reconciled"]], ["healthy-offline-job"])
-            skipped_off = {s["id"]: s["reason"] for s in out_off["skipped"]}
-            self.assertEqual(skipped_off.get("corrupt-json-wal"), "claim_wal_unreadable")
-            self.assertEqual(skipped_off.get("nondict-wal"), "claim_wal_unreadable")
-            self.assertTrue(any("corrupt-json-wal:" in e and "WAL" in e for e in out_off["errors"]), out_off["errors"])
-            self.assertTrue(any("nondict-wal:" in e and "WAL" in e for e in out_off["errors"]), out_off["errors"])
-            j_off = json.loads((repo / "factory" / "jobs" / "healthy-offline-job" / "job.json").read_text(encoding="utf-8"))
-            self.assertEqual(j_off["stage"], "merged")
+            try:
+                # Pass 1: bulk --offline scan isolates corrupt/non-regular/unreadable WALs and reconciles healthy-offline-job
+                res_off = run_script("job", "--repo", str(repo), "reconcile", "--offline")
+                self.assertEqual(res_off.returncode, 0, res_off.stderr)
+                out_off = json.loads(res_off.stdout)
+                self.assertEqual([r["id"] for r in out_off["reconciled"]], ["healthy-offline-job"])
+                skipped_off = {s["id"]: s["reason"] for s in out_off["skipped"]}
+                for bad_id in expected_bad_wals:
+                    self.assertEqual(skipped_off.get(bad_id), "claim_wal_unreadable", out_off["skipped"])
+                    self.assertTrue(any(f"{bad_id}:" in e and "WAL" in e for e in out_off["errors"]), out_off["errors"])
+                j_off = json.loads((repo / "factory" / "jobs" / "healthy-offline-job" / "job.json").read_text(encoding="utf-8"))
+                self.assertEqual(j_off["stage"], "merged")
 
-            # Pass 2: bulk --no-release-claims online scan isolates corrupt WALs and reconciles healthy-online-job
-            fake_bin = root / "fake-bin-wal"
-            _write_fake_gh(
-                fake_bin,
-                [
-                    {
-                        "number": 704,
-                        "url": "https://github.com/K0V4C/Erwin/pull/704",
-                        "state": "MERGED",
-                        "mergedAt": "2026-04-16T12:00:00Z",
-                        "mergeCommit": {"oid": "8" * 40},
-                        "headRefName": "factory/healthy-online-job",
-                        "baseRefName": "main",
-                        "body": "",
-                    }
-                ],
-            )
-            env_online = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
-            res_nr = run_script("job", "--repo", str(repo), "reconcile", "--no-release-claims", env=env_online)
-            self.assertEqual(res_nr.returncode, 0, res_nr.stderr)
-            out_nr = json.loads(res_nr.stdout)
-            self.assertEqual([r["id"] for r in out_nr["reconciled"]], ["healthy-online-job"])
-            skipped_nr = {s["id"]: s["reason"] for s in out_nr["skipped"]}
-            self.assertEqual(skipped_nr.get("corrupt-json-wal"), "claim_wal_unreadable")
-            self.assertEqual(skipped_nr.get("nondict-wal"), "claim_wal_unreadable")
-            self.assertTrue(any("corrupt-json-wal:" in e and "WAL" in e for e in out_nr["errors"]), out_nr["errors"])
-            self.assertTrue(any("nondict-wal:" in e and "WAL" in e for e in out_nr["errors"]), out_nr["errors"])
-            j_on = json.loads((repo / "factory" / "jobs" / "healthy-online-job" / "job.json").read_text(encoding="utf-8"))
-            self.assertEqual(j_on["stage"], "merged")
+                # Pass 2: bulk --no-release-claims online scan isolates bad WALs and reconciles healthy-online-job
+                fake_bin = root / "fake-bin-wal"
+                _write_fake_gh(
+                    fake_bin,
+                    [
+                        {
+                            "number": 704,
+                            "url": "https://github.com/K0V4C/Erwin/pull/704",
+                            "state": "MERGED",
+                            "mergedAt": "2026-04-16T12:00:00Z",
+                            "mergeCommit": {"oid": "8" * 40},
+                            "headRefName": "factory/healthy-online-job",
+                            "baseRefName": "main",
+                            "body": "",
+                        }
+                    ],
+                )
+                env_online = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+                res_nr = run_script("job", "--repo", str(repo), "reconcile", "--no-release-claims", env=env_online)
+                self.assertEqual(res_nr.returncode, 0, res_nr.stderr)
+                out_nr = json.loads(res_nr.stdout)
+                self.assertEqual([r["id"] for r in out_nr["reconciled"]], ["healthy-online-job"])
+                skipped_nr = {s["id"]: s["reason"] for s in out_nr["skipped"]}
+                for bad_id in expected_bad_wals:
+                    self.assertEqual(skipped_nr.get(bad_id), "claim_wal_unreadable", out_nr["skipped"])
+                    self.assertTrue(any(f"{bad_id}:" in e and "WAL" in e for e in out_nr["errors"]), out_nr["errors"])
+                j_on = json.loads((repo / "factory" / "jobs" / "healthy-online-job" / "job.json").read_text(encoding="utf-8"))
+                self.assertEqual(j_on["stage"], "merged")
 
-            # Pass 3: single-job reconcile on a corrupt-WAL job also reports cleanly without crashing
-            res_single = run_script("job", "--repo", str(repo), "reconcile", "corrupt-json-wal", "--offline")
-            self.assertEqual(res_single.returncode, 0, res_single.stderr)
-            out_single = json.loads(res_single.stdout)
-            self.assertEqual(out_single["skipped"], [{"id": "corrupt-json-wal", "reason": "claim_wal_unreadable", "stage": "merged"}])
-            self.assertTrue(any("corrupt-json-wal:" in e and "WAL" in e for e in out_single["errors"]), out_single["errors"])
+                # Pass 3: single-job reconcile on corrupt, directory, and unreadable WAL jobs reports cleanly without crashing
+                for single_bad in expected_bad_wals:
+                    res_single = run_script("job", "--repo", str(repo), "reconcile", single_bad, "--offline")
+                    self.assertEqual(res_single.returncode, 0, res_single.stderr)
+                    out_single = json.loads(res_single.stdout)
+                    self.assertEqual(
+                        out_single["skipped"],
+                        [{"id": single_bad, "reason": "claim_wal_unreadable", "stage": "merged"}],
+                    )
+                    self.assertTrue(
+                        any(f"{single_bad}:" in e and "WAL" in e for e in out_single["errors"]),
+                        out_single["errors"],
+                    )
+            finally:
+                if wal_d is not None and wal_d.exists():
+                    wal_d.chmod(0o644)
 
     def test_reconcile_repairs_deferred_claim_released_metadata_without_remote_calls(self) -> None:
         """If capacity_lock times out after remote claim release, the next reconcile repairs claim_released=True locally with zero remote calls."""

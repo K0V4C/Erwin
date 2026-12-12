@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import http.client
 import json
 import os
 import random
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -1002,7 +1004,7 @@ def _fetch_github_prs(
                 timeout=rem,
                 deadline_mono=net_deadline_mono,
             )
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError) as exc:
             if page == 1:
                 errors.append(f"GitHub REST error: {exc}")
                 return {}, {}, True, None, []
@@ -1040,7 +1042,7 @@ def _fetch_github_prs(
             )
             if isinstance(item, dict):
                 _index_pr(_normalize_rest_pr(item), by_branch, by_number)
-        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError) as exc:
             errors.append(f"GitHub REST PR #{num} failed: {exc}")
             continue
     return by_branch, by_number, False, last_attempted, deferred_prs
@@ -1319,8 +1321,13 @@ def _matching_claim_record(
     issue = data.get("issue")
     if not claim or type(issue) is not int or issue < 1:
         return None
-    if not journal(repo, job_id).is_file():
+    wal_path = journal(repo, job_id)
+    try:
+        st = os.lstat(wal_path)
+    except FileNotFoundError:
         return None
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"claim WAL path is not a regular file: {wal_path}")
     record_data = read_record(repo, job_id)
     if not isinstance(record_data, dict):
         raise ValueError("claim WAL payload must be a JSON object")

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -31,6 +32,7 @@ MANUAL_COOLDOWN_SECONDS = 5.0
 RECONCILE_DEADLINE_SECONDS = 8.0
 RECONCILE_PARENT_TIMEOUT = 12.0
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+ASCII_UINT_RE = re.compile(r"^[0-9]+$", re.ASCII)
 
 _reconcile_lock = threading.Lock()
 _reconcile_state: dict[Path, dict[str, Any]] = {}
@@ -491,17 +493,12 @@ def make_handler(repo: Path, db_override: str | None) -> type[BaseHTTPRequestHan
             if len(cl_vals) > 1:
                 self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            raw_len = cl_vals[0] if cl_vals else None
-            if raw_len is not None and raw_len.strip() != "":
-                try:
-                    length = int(raw_len.strip())
-                except ValueError:
+            if cl_vals:
+                raw_len = cl_vals[0].strip(" \t")
+                if not raw_len or not ASCII_UINT_RE.fullmatch(raw_len):
                     self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
                     return
-                if length < 0:
-                    self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
-                    return
-                if length > 0:
+                if int(raw_len) > 0:
                     self.send_json(
                         {"error": "Request body not accepted"},
                         status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
