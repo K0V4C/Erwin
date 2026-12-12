@@ -566,7 +566,10 @@ class FactoryConfigAndUpgradeTests(unittest.TestCase):
             usage_res = run_script("usage", "--repo", str(repo), "--db", str(db_path), "--handle", "K0V4C", "summary")
             self.assertEqual(usage_res.returncode, 0, usage_res.stderr)
             usage_data = json.loads(usage_res.stdout)
-            self.assertGreater(usage_data["totals"]["estimated_usd"], 0)
+            self.assertIn(legacy_model, usage_data["by_model"])
+            # Default fallback rate: 1000 input @ $3.00/1M ($0.0030) + 500 output @ $15.00/1M ($0.0075) = $0.0105
+            self.assertEqual(usage_data["by_model"][legacy_model]["estimated_usd"], 0.0105)
+            self.assertEqual(usage_data["totals"]["estimated_usd"], 0.0415)
 
         # 5. Verify .github/agents/intake.md frontmatter declares claude-haiku-5.5
         intake_md = (REPO_ROOT / ".github" / "agents" / "intake.md").read_text(encoding="utf-8")
@@ -800,9 +803,10 @@ class FactoryBuildsGithubUsageDashboardTests(unittest.TestCase):
             self.assertEqual(summary["totals"]["input_tokens"], 15000)
             self.assertEqual(summary["totals"]["cache_read_tokens"], 11000)
             self.assertAlmostEqual(summary["totals"]["cache_hit_ratio"], 11000 / 15000, places=3)
-            # Verify uncached USD calculation is lower than naive double-counted input billing
-            self.assertGreater(summary["totals"]["estimated_usd"], 0)
-            self.assertLess(summary["totals"]["estimated_usd"], 0.15)
+            # Verify exact uncached USD billing (double-billing cached tokens would yield $0.0440)
+            self.assertEqual(summary["by_model"]["gemini-4-neon"]["estimated_usd"], 0.0251)
+            self.assertEqual(summary["by_model"]["claude-haiku-5.5"]["estimated_usd"], 0.0058)
+            self.assertEqual(summary["totals"]["estimated_usd"], 0.031)
 
             exp_res = run_script("usage", "--repo", str(repo), "--db", str(db_path), "--handle", "K0V4C", "export")
             self.assertEqual(exp_res.returncode, 0, exp_res.stderr)

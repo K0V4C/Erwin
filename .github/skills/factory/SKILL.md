@@ -174,6 +174,8 @@ before enabling the shared queue. Never run a race test against a production iss
 
 ## Reviewer Dispatch Mapping
 
+Before dispatching reviewers or advancing a resumed active job to `approve`, check `job.json["reviewers"]`. If a resumed job was routed before the 4-slot council change and lacks the `haiku` slot, refresh its routing with `./factory/bin/job set-routing <job-id> --intake-file factory/jobs/<job-id>/intake.md` so surface routing (`security`, `ui`, `ux`) is preserved, and do not count the round as unanimous until `haiku` also passes.
+
 Read `job.json["reviewers"]` (populated by `./factory/bin/job set-routing`) and spawn **every** listed reviewer as a **fresh** parallel `task` call using its exact `model` and `reasoning_effort` from `factory/config.json` (never reuse an existing reviewer or builder agent):
 - `gemini`, `argon`, `sol`, `haiku` → `reviewer-code` (passing slot name + slot `focus` + output file `round-N/review-<slot>.md`)
 - `security` → `reviewer-security`
