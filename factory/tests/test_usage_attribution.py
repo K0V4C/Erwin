@@ -677,8 +677,11 @@ class TestUsageAttribution(unittest.TestCase):
                 # Exercise the full dashboard JS (including event listeners, live focus/scroll preservation,
                 # localStorage failure resilience, and reconcileNow error/partial-offline/invalid-JSON/success states).
                 node_bin = shutil.which("node")
-                if node_bin:
-                    harness = r"""
+                self.assertIsNotNone(
+                    node_bin,
+                    "node is required to execute behavioral dashboard.html alert/reconcile JS tests",
+                )
+                harness = r"""
                     const fs = require('fs');
                     const html = fs.readFileSync(process.argv[1], 'utf8');
                     const m = html.match(/<script>([\s\S]*?)<\/script>/);
@@ -741,6 +744,10 @@ class TestUsageAttribution(unittest.TestCase):
                         id,
                         disabled: false,
                         textContent: "",
+                        focus: () => {
+                          focusedBtn = el;
+                          global.document.activeElement = el;
+                        },
                         classList: {
                           add: (c) => classes.add(c),
                           remove: (c) => classes.delete(c),
@@ -872,6 +879,21 @@ class TestUsageAttribution(unittest.TestCase):
                         throw new Error("Focus not moved to surviving alert when focused alert disappeared");
                       }
 
+                      // 3d) Final focused alert disappears and alert list empties -> focus moves to stable header control
+                      const singleUsage = JSON.parse(JSON.stringify(usage));
+                      singleUsage.alerts = [usage.alerts[0]];
+                      renderAlerts(singleUsage, state);
+                      const lastDismiss = alertsEl.querySelector('button[data-action="dismiss"]');
+                      if (!lastDismiss) throw new Error("Missing final alert dismiss button");
+                      lastDismiss.focus();
+                      const emptyUsage = JSON.parse(JSON.stringify(usage));
+                      emptyUsage.alerts = [];
+                      renderAlerts(emptyUsage, state);
+                      if (alertsEl.innerHTML !== "") throw new Error("Expected empty alert container");
+                      if (document.activeElement !== document.getElementById("refresh-btn")) {
+                        throw new Error("Expected focus to move to #refresh-btn when final alert disappeared");
+                      }
+
                       // Restore full alerts list before dismissal tests
                       renderAlerts(usage, state);
 
@@ -925,15 +947,34 @@ class TestUsageAttribution(unittest.TestCase):
                         throw new Error("Expected warn class (not error) for partial offline success");
                       }
 
-                      // 6c) Invalid JSON response -> explicit error, NOT fake zero success
+                      // 6b2) Partial online success (verified merges + targeted lookup warning with offline_fallback=false)
                       fetchQueue = [
-                        { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token"); } },
+                        { ok: true, status: 200, json: async () => ({ checked: 4, reconciled: [{ id: "j1", pr_number: 80 }], offline_fallback: false, errors: ["targeted PR lookup cap (5) reached; deferred 1 PR(s)"] }) },
+                        { ok: true, status: 200, json: async () => state },
+                        { ok: true, status: 200, json: async () => usage },
                       ];
                       await reconcileNow();
-                      if (!statusEl.textContent.includes("Reconcile failed: invalid server response")) {
-                        throw new Error("Expected invalid JSON error message, got: " + statusEl.textContent);
+                      if (!statusEl.textContent.includes("Checked 4 jobs · 1 newly merged (#80)") || !statusEl.textContent.includes("warning: targeted PR lookup cap")) {
+                        throw new Error("Expected partial online success message, got: " + statusEl.textContent);
                       }
-                      if (!statusEl.classList.contains("error")) throw new Error("Expected error class on invalid JSON");
+                      if (!statusEl.classList.contains("warn") || statusEl.classList.contains("error")) {
+                        throw new Error("Expected warn class (not error) for partial online success");
+                      }
+
+                      // 6c) Invalid JSON syntax AND valid JSON of wrong shape ({}, [], wrong field types) -> explicit error, NOT fake zero success
+                      for (const badResp of [
+                        { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token"); } },
+                        { ok: true, status: 200, json: async () => ({}) },
+                        { ok: true, status: 200, json: async () => ([]) },
+                        { ok: true, status: 200, json: async () => ({ checked: "oops", reconciled: [] }) },
+                      ]) {
+                        fetchQueue = [badResp];
+                        await reconcileNow();
+                        if (!statusEl.textContent.includes("Reconcile failed: invalid server response")) {
+                          throw new Error("Expected invalid server response error, got: " + statusEl.textContent);
+                        }
+                        if (!statusEl.classList.contains("error")) throw new Error("Expected error class on malformed JSON payload");
+                      }
 
                       // 6d) Empty success response
                       fetchQueue = [
@@ -967,25 +1008,14 @@ class TestUsageAttribution(unittest.TestCase):
                     });
                     `);
                     """
-                    nres = subprocess.run(
-                        [node_bin, "-e", harness, str(repo / "factory" / "dashboard.html")],
-                        text=True,
-                        capture_output=True,
-                        check=False,
-                    )
-                    self.assertEqual(nres.returncode, 0, nres.stderr or nres.stdout)
-                    self.assertIn("JS_OK", nres.stdout)
-                else:
-                    # Non-skipping Python fallback for hosts without Node: verify JS contract & alert invariants directly.
-                    script_match = re.search(r"<script>([\s\S]*?)</script>", html)
-                    self.assertIsNotNone(script_match)
-                    js_src = script_match.group(1)
-                    self.assertIn("MAX_VISIBLE_ALERTS = 2", js_src)
-                    self.assertIn("document.activeElement", js_src)
-                    self.assertIn("isPartialOfflineSuccess", js_src)
-                    self.assertIn("Reconcile failed: invalid server response", js_src)
-                    self.assertIn("X-Erwin-Dashboard", js_src)
-                    self.assertIn("storageWritable", js_src)
+                nres = subprocess.run(
+                    [node_bin, "-e", harness, str(repo / "factory" / "dashboard.html")],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(nres.returncode, 0, nres.stderr or nres.stdout)
+                self.assertIn("JS_OK", nres.stdout)
             finally:
                 server.shutdown()
                 server.server_close()

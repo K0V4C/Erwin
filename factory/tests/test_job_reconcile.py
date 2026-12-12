@@ -954,15 +954,24 @@ class TestJobReconcile(unittest.TestCase):
             old_path = os.environ.get("PATH", "")
             os.environ["PATH"] = f"{fake_bin}{os.pathsep}{old_path}"
             try:
-                # 0) Unmarked GET /api/state must stay strictly read-only (no background reconcile spawned)
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                conn.request("GET", "/api/state")
-                resp = conn.getresponse()
-                resp.read()
-                self.assertEqual(resp.status, 200)
-                conn.close()
-                state_rec = dash_mod._get_repo_state(repo)
-                self.assertIsNone(state_rec["last_started_at"])
+                # 0) Unmarked GET /api/state AND marked cross-origin GET /api/state must stay strictly read-only
+                for ro_hdrs in (
+                    {},
+                    {"X-Erwin-Dashboard": "1", "Origin": "https://evil.example"},
+                    {"X-Erwin-Dashboard": "1", "Sec-Fetch-Site": "cross-site"},
+                    {"X-Erwin-Dashboard": "1", "Origin": f"https://127.0.0.1:{port}"},
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/api/state", headers=ro_hdrs)
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 200)
+                    conn.close()
+                    state_rec = dash_mod._get_repo_state(repo)
+                    self.assertIsNone(
+                        state_rec["last_started_at"],
+                        f"GET /api/state with {ro_hdrs} must not start reconcile",
+                    )
 
                 # 1) Unmarked POST (missing X-Erwin-Dashboard) rejected with 403
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -996,11 +1005,25 @@ class TestJobReconcile(unittest.TestCase):
                 self.assertEqual(resp.status, 403)
                 conn.close()
 
-                # 4) Malformed Origin / Host / foreign Referer rejected cleanly with 403 (no 500)
+                # 4) Malformed or tuple-mismatched Origin / Host / Referer rejected cleanly with 403 (no 500)
                 for bad_hdrs in (
                     {"X-Erwin-Dashboard": "1", "Origin": "http://[::1:bad", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Origin": "null", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Origin": f"https://127.0.0.1:{port}", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Origin": f"http://127.0.0.1:{port}/", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Origin": f"http://127.0.0.1:{port}/path", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Origin": f"http://user:pass@127.0.0.1:{port}", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Origin": f"http://127.0.0.1:{port}?x=1", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Origin": f"http://127.0.0.1:{port}#frag", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Origin": f"http://127.0.0.1:{port + 1}", "Content-Length": "0"},
                     {"X-Erwin-Dashboard": "1", "Host": "127.0.0.1:badport", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Host": f"127.0.0.1:{port + 1}", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Host": f"evil.example:{port}", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Host": f"127.0.0.1:{port}/x", "Content-Length": "0"},
                     {"X-Erwin-Dashboard": "1", "Referer": "https://evil.example/page", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Referer": f"https://127.0.0.1:{port}/page", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Referer": f"http://user@127.0.0.1:{port}/page", "Content-Length": "0"},
+                    {"X-Erwin-Dashboard": "1", "Referer": f"http://127.0.0.1:{port + 1}/page", "Content-Length": "0"},
                 ):
                     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                     conn.request("POST", "/api/reconcile", headers=bad_hdrs)
@@ -1038,7 +1061,7 @@ class TestJobReconcile(unittest.TestCase):
                 j_before = json.loads((repo / "factory" / "jobs" / "dash-merge" / "job.json").read_text(encoding="utf-8"))
                 self.assertEqual(j_before["stage"], "needs-human")
 
-                # 7) Valid marked same-origin POST reconciles dash-merge and defers merging job
+                # 7) Valid marked same-origin POST (with normal Referer path) reconciles dash-merge and defers merging job
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
                 conn.request(
                     "POST",
@@ -1046,6 +1069,7 @@ class TestJobReconcile(unittest.TestCase):
                     headers={
                         "X-Erwin-Dashboard": "1",
                         "Origin": f"http://127.0.0.1:{port}",
+                        "Referer": f"http://127.0.0.1:{port}/dashboard?view=board",
                         "Content-Length": "0",
                     },
                 )
@@ -1081,7 +1105,32 @@ class TestJobReconcile(unittest.TestCase):
                 self.assertTrue(body2.get("throttled"))
                 conn.close()
 
-                # 9) Marked GET /api/state returns promptly while spawning background reconcile when TTL expired
+                # 9) Barrier-held marked same-origin GET /api/state returns BEFORE the reconcile child finishes
+                barrier_dir = root / "barrier-bin"
+                barrier_dir.mkdir(parents=True, exist_ok=True)
+                started_flag = barrier_dir / "started.flag"
+                release_flag = barrier_dir / "release.flag"
+                barrier_script = barrier_dir / "fake_gh.py"
+                barrier_script.write_text(
+                    f"""import json, sys, time
+from pathlib import Path
+Path({str(started_flag)!r}).write_text("started", encoding="utf-8")
+deadline = time.monotonic() + 10.0
+while not Path({str(release_flag)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.05)
+print("[]")
+""",
+                    encoding="utf-8",
+                )
+                if os.name == "nt":
+                    bshim = barrier_dir / "gh.cmd"
+                    bshim.write_text(f'@echo off\r\n"{sys.executable}" "{barrier_script}" %*\r\n', encoding="utf-8")
+                else:
+                    bshim = barrier_dir / "gh"
+                    bshim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{barrier_script}" "$@"\n', encoding="utf-8")
+                    bshim.chmod(bshim.stat().st_mode | stat.S_IEXEC)
+
+                os.environ["PATH"] = f"{barrier_dir}{os.pathsep}{old_path}"
                 with dash_mod._reconcile_lock:
                     dash_mod._get_repo_state(repo)["last_started_at"] = None
                 t0 = time.monotonic()
@@ -1089,7 +1138,11 @@ class TestJobReconcile(unittest.TestCase):
                 conn.request(
                     "GET",
                     "/api/state",
-                    headers={"X-Erwin-Dashboard": "1", "Sec-Fetch-Site": "same-origin"},
+                    headers={
+                        "X-Erwin-Dashboard": "1",
+                        "Origin": f"http://127.0.0.1:{port}",
+                        "Sec-Fetch-Site": "same-origin",
+                    },
                 )
                 resp = conn.getresponse()
                 resp.read()
@@ -1097,10 +1150,20 @@ class TestJobReconcile(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 self.assertLess(elapsed, 2.0, f"Marked GET /api/state blocked for {elapsed:.2f}s")
                 conn.close()
-                self.assertIsNotNone(dash_mod._get_repo_state(repo)["last_started_at"])
-                done_ev = dash_mod._get_repo_state(repo)["done_event"]
-                if done_ev is not None:
-                    done_ev.wait(timeout=10)
+
+                # Wait until child reaches the barrier; prove HTTP returned while child is still running!
+                wait_until = time.monotonic() + 5.0
+                while not started_flag.exists() and time.monotonic() < wait_until:
+                    time.sleep(0.02)
+                self.assertTrue(started_flag.exists(), "Background reconcile child never started")
+                state_rec = dash_mod._get_repo_state(repo)
+                done_ev = state_rec["done_event"]
+                self.assertIsNotNone(done_ev)
+                self.assertTrue(state_rec["in_flight"], "Reconcile child should still be held at barrier")
+                self.assertFalse(done_ev.is_set(), "Reconcile child finished before barrier was released")
+
+                release_flag.write_text("go", encoding="utf-8")
+                self.assertTrue(done_ev.wait(timeout=10), "Background reconcile child did not finish after barrier release")
             finally:
                 os.environ["PATH"] = old_path
                 server.shutdown()
@@ -1387,15 +1450,20 @@ class TestJobReconcile(unittest.TestCase):
             self.assertEqual(json.loads(wal_path.read_text(encoding="utf-8"))["phase"], "released")
 
     def test_post_merge_hook_local_main_and_lock_contention(self) -> None:
-        """Execute the actual .githooks/post-merge script under lock contention and local-main merge."""
+        """Execute the actual .githooks/post-merge script under lock contention, local-main merge, and slow Git without GNU timeout."""
         bash_bin = shutil.which("bash")
-        if not bash_bin:
-            # Windows without bash in PATH: verify hook script invocation flags & --prefer-local-base directly.
-            hook_text = (REPO_ROOT / ".githooks" / "post-merge").read_text(encoding="utf-8")
-            self.assertIn("--prefer-local-base", hook_text)
-            self.assertIn("--non-blocking", hook_text)
-            self.assertIn("--automatic", hook_text)
-            return
+        if not bash_bin and os.name == "nt":
+            git_path = shutil.which("git")
+            if git_path:
+                git_root = Path(git_path).resolve().parent.parent
+                for cand in (git_root / "bin" / "bash.exe", git_root / "usr" / "bin" / "bash.exe"):
+                    if cand.is_file():
+                        bash_bin = str(cand)
+                        break
+        self.assertIsNotNone(
+            bash_bin,
+            "bash is required to execute behavioral .githooks/post-merge tests",
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1464,7 +1532,57 @@ class TestJobReconcile(unittest.TestCase):
             j_still = json.loads((repo / "factory" / "jobs" / "local-hook-job" / "job.json").read_text(encoding="utf-8"))
             self.assertEqual(j_still["stage"], "needs-human")
 
-            # (b) With lock released and stale origin/main, the actual post-merge hook reconciles using local main!
+            # (b) With slow Git AND without GNU `timeout` on PATH, the actual post-merge hook still finishes within its portable wall-clock bound.
+            real_git = shutil.which("git")
+            assert real_git
+            no_timeout_bin = root / "no-timeout-bin"
+            no_timeout_bin.mkdir(parents=True, exist_ok=True)
+            slow_git_py = no_timeout_bin / "slow_git.py"
+            slow_git_py.write_text(
+                f"""import subprocess, sys, time
+args = sys.argv[1:]
+if "log" in args or "--git-common-dir" in args:
+    time.sleep(10.0)
+res = subprocess.run([{real_git!r}, *args])
+sys.exit(res.returncode)
+""",
+                encoding="utf-8",
+            )
+            if os.name == "nt":
+                (no_timeout_bin / "git.cmd").write_text(
+                    f'@echo off\r\n"{sys.executable}" "{slow_git_py}" %*\r\n', encoding="utf-8"
+                )
+                (no_timeout_bin / "python3.cmd").write_text(
+                    f'@echo off\r\n"{sys.executable}" %*\r\n', encoding="utf-8"
+                )
+            else:
+                git_shim = no_timeout_bin / "git"
+                git_shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{slow_git_py}" "$@"\n', encoding="utf-8")
+                git_shim.chmod(git_shim.stat().st_mode | stat.S_IEXEC)
+                py_shim = no_timeout_bin / "python3"
+                py_shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+                py_shim.chmod(py_shim.stat().st_mode | stat.S_IEXEC)
+            no_timeout_path = str(no_timeout_bin)
+            self.assertIsNone(shutil.which("timeout", path=no_timeout_path))
+            slow_env = {**env_git, "PATH": no_timeout_path}
+            t_slow = time.monotonic()
+            res_slow = subprocess.run(
+                [bash_bin, str(hook_dst)],
+                cwd=str(repo),
+                text=True,
+                capture_output=True,
+                env=slow_env,
+                check=False,
+            )
+            elapsed_slow = time.monotonic() - t_slow
+            self.assertEqual(res_slow.returncode, 0, res_slow.stderr)
+            self.assertLess(
+                elapsed_slow,
+                5.5,
+                f"post-merge hook without GNU timeout stalled for {elapsed_slow:.2f}s on slow Git",
+            )
+
+            # (c) With lock released and normal Git (stale origin/main), the actual post-merge hook reconciles using local main!
             res_hook = subprocess.run(
                 [bash_bin, str(hook_dst)],
                 cwd=str(repo),
@@ -1477,6 +1595,407 @@ class TestJobReconcile(unittest.TestCase):
             j_merged = json.loads((repo / "factory" / "jobs" / "local-hook-job" / "job.json").read_text(encoding="utf-8"))
             self.assertEqual(j_merged["stage"], "merged")
             self.assertTrue(j_merged.get("reconciled_externally"))
+
+    def test_reconcile_slow_claim_and_combined_git_lock_deadlines(self) -> None:
+        """Enforce one elapsed-time budget across slow claim cleanup, combined rev-parse + lock waits, and bare repo resolution."""
+        real_git = shutil.which("git")
+        assert real_git
+
+        def _make_git_shim(bin_dir: Path, delay_check_expr: str, sleep_secs: float) -> None:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            py_file = bin_dir / "shim_git.py"
+            py_file.write_text(
+                f"""import subprocess, sys, time
+args = sys.argv[1:]
+if {delay_check_expr}:
+    time.sleep({sleep_secs!r})
+res = subprocess.run([{real_git!r}, *args])
+sys.exit(res.returncode)
+""",
+                encoding="utf-8",
+            )
+            if os.name == "nt":
+                (bin_dir / "git.cmd").write_text(
+                    f'@echo off\r\n"{sys.executable}" "{py_file}" %*\r\n', encoding="utf-8"
+                )
+            else:
+                shim = bin_dir / "git"
+                shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{py_file}" "$@"\n', encoding="utf-8")
+                shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, origin = _setup_repo_with_origin(root)
+
+            # (a) Slow claim cleanup (`ls-remote` sleeps 3s) bounded by --deadline-seconds 1 -> valid JSON + safe retry
+            claim_ident, claim_sha, wal_path = _create_remote_claim(
+                repo, origin, "slow-claim-job", 420, owner="3" * 32, run="3" * 32
+            )
+            _write_job(
+                repo,
+                {
+                    "id": "slow-claim-job",
+                    "title": "Slow claim cleanup job",
+                    "issue": 420,
+                    "claim": claim_ident,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/slow-claim-job",
+                    "worktree": str(root / "wt" / "slow-claim-job"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/420",
+                    "pr_number": 420,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [{"stage": "build", "round": 1, "started_at": "2026-04-16T10:00:00+00:00", "ended_at": None}],
+                    "history": [],
+                },
+            )
+            fake_bin = root / "fake-bin-claim"
+            _write_fake_gh(
+                fake_bin,
+                [
+                    {
+                        "number": 420,
+                        "url": "https://github.com/K0V4C/Erwin/pull/420",
+                        "state": "MERGED",
+                        "mergedAt": "2026-04-16T12:00:00Z",
+                        "mergeCommit": {"oid": "a" * 40},
+                        "headRefName": "factory/slow-claim-job",
+                        "baseRefName": "main",
+                        "body": "Closes #420",
+                    }
+                ],
+                issues_payload={420: {"number": 420, "state": "closed", "labels": []}},
+            )
+            _make_git_shim(fake_bin, "'ls-remote' in args and '--refs' in args", 3.5)
+            env_slow_claim = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            t0 = time.monotonic()
+            res1 = run_script("job", "--repo", str(repo), "reconcile", "--deadline-seconds", "1", env=env_slow_claim)
+            elapsed1 = time.monotonic() - t0
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertLess(elapsed1, 3.0, f"Slow claim cleanup exceeded deadline ({elapsed1:.2f}s)")
+            out1 = json.loads(res1.stdout)
+            self.assertEqual([r["id"] for r in out1["reconciled"]], ["slow-claim-job"])
+            self.assertEqual(out1["claims_released"], [])
+            self.assertTrue(
+                any("claim cleanup deferred" in err for err in out1["errors"]),
+                f"Expected deferred claim error, got {out1['errors']}",
+            )
+            # Remote claim & WAL remain intact for safe retry
+            self.assertEqual(_remote_claim_sha(origin, 420), claim_sha)
+            self.assertEqual(json.loads(wal_path.read_text(encoding="utf-8"))["phase"], "acquired")
+
+            # Safe retry with normal fast git releases the claim cleanly
+            fast_gh_bin = root / "fast-gh-bin"
+            _write_fake_gh(
+                fast_gh_bin,
+                [],
+                issues_payload={420: {"number": 420, "state": "closed", "labels": []}},
+            )
+            env_fast = {"PATH": f"{fast_gh_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            res_retry = run_script("job", "--repo", str(repo), "reconcile", env=env_fast)
+            self.assertEqual(res_retry.returncode, 0, res_retry.stderr)
+            out_retry = json.loads(res_retry.stdout)
+            self.assertEqual(out_retry["claims_released"], ["slow-claim-job"])
+            self.assertIsNone(_remote_claim_sha(origin, 420))
+            self.assertEqual(json.loads(wal_path.read_text(encoding="utf-8"))["phase"], "released")
+            job_after = json.loads((repo / "factory" / "jobs" / "slow-claim-job" / "job.json").read_text(encoding="utf-8"))
+            self.assertTrue(job_after.get("claim_released"))
+
+            # (b) Combined slow `rev-parse --git-common-dir` (0.6s) + contended capacity_lock share ONE 1s budget
+            _write_job(
+                repo,
+                {
+                    "id": "lock-budget-job",
+                    "title": "Combined lock budget",
+                    "issue": None,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/lock-budget-job",
+                    "worktree": str(root / "wt" / "lock-budget-job"),
+                    "pr_url": None,
+                    "pr_number": None,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [],
+                    "history": [],
+                },
+            )
+            slow_rev_bin = root / "slow-rev-bin"
+            _make_git_shim(slow_rev_bin, "'--git-common-dir' in args", 0.6)
+            env_slow_rev = {"PATH": f"{slow_rev_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            import factory_lib
+
+            t_lock = time.monotonic()
+            with factory_lib.capacity_lock(repo):
+                res_lock = run_script(
+                    "job", "--repo", str(repo), "reconcile", "--offline", "--deadline-seconds", "1",
+                    env=env_slow_rev,
+                )
+            elapsed_lock = time.monotonic() - t_lock
+            self.assertEqual(res_lock.returncode, 0, res_lock.stderr)
+            self.assertLess(elapsed_lock, 2.5, f"Combined rev-parse + lock wait exceeded budget ({elapsed_lock:.2f}s)")
+            out_lock = json.loads(res_lock.stdout)
+            skipped_lock = {s["id"]: s["reason"] for s in out_lock["skipped"]}
+            self.assertEqual(skipped_lock.get("lock-budget-job"), "deadline_exceeded")
+            self.assertTrue(out_lock["errors"])
+
+            # (c) Bare `job reconcile` (without --repo) bounds `rev-parse --show-toplevel` within its deadline and prints valid JSON
+            slow_top_bin = root / "slow-top-bin"
+            _make_git_shim(slow_top_bin, "'--show-toplevel' in args", 3.5)
+            env_slow_top = {**os.environ, "PATH": f"{slow_top_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+            t_top = time.monotonic()
+            res_top = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "factory" / "bin" / "job"), "reconcile", "--offline", "--deadline-seconds", "1"],
+                cwd=str(repo),
+                env=env_slow_top,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            elapsed_top = time.monotonic() - t_top
+            self.assertEqual(res_top.returncode, 0, res_top.stderr)
+            self.assertLess(elapsed_top, 3.0, f"Bare job reconcile repo resolution exceeded deadline ({elapsed_top:.2f}s)")
+            out_top = json.loads(res_top.stdout)
+            self.assertEqual(out_top["checked"], 0)
+            self.assertTrue(out_top["offline_fallback"])
+            self.assertTrue(any("resolving repository" in e for e in out_top["errors"]), out_top["errors"])
+
+    def test_real_github_merge_pr_then_automatic_reconcile_then_transition_merged(self) -> None:
+        """Run real `github merge-pr` -> automatic reconcile -> `job transition ... merged` with a valid claim."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, origin = _setup_repo_with_origin(root)
+            env_git = clean_git_env()
+
+            job_id = "real-managed-merge"
+            branch = f"factory/{job_id}"
+            wt = root / "wt" / job_id
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "add", "-b", branch, str(wt), "main"],
+                check=True,
+                capture_output=True,
+                env=env_git,
+            )
+            (wt / "feature.txt").write_text("managed merge change\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(wt), "add", "feature.txt"], check=True, env=env_git)
+            subprocess.run(["git", "-C", str(wt), "commit", "-m", "feat: managed merge"], check=True, capture_output=True, env=env_git)
+            head_sha = subprocess.check_output(
+                ["git", "-C", str(wt), "rev-parse", "--verify", f"refs/heads/{branch}"],
+                text=True,
+                env=env_git,
+            ).strip()
+
+            claim_ident, claim_sha, wal_path = _create_remote_claim(
+                repo, origin, job_id, 410, owner="4" * 32, run="4" * 32
+            )
+            merge_sha = "c" * 40
+            stale_iso = "2020-01-01T00:00:00+00:00"
+            _write_job(
+                repo,
+                {
+                    "id": job_id,
+                    "title": "Real managed merge with claim",
+                    "issue": 410,
+                    "claim": claim_ident,
+                    "stage": "merging",
+                    "round": 1,
+                    "branch": branch,
+                    "worktree": str(wt),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/410",
+                    "pr_number": 410,
+                    "created_at": stale_iso,
+                    "updated_at": stale_iso,
+                    "stage_spans": [{"stage": "merging", "round": 1, "started_at": stale_iso, "ended_at": None}],
+                    "history": [],
+                },
+            )
+
+            # Stateful fake `gh` handling REST PR get/merge, issue get/close, and `gh pr list`.
+            fake_bin = root / "fake-gh-managed"
+            fake_bin.mkdir(parents=True, exist_ok=True)
+            state_file = fake_bin / "gh_state.json"
+            state_file.write_text(
+                json.dumps({"merged": False, "issue_state": "open", "merge_calls": 0, "close_calls": 0}),
+                encoding="utf-8",
+            )
+            gh_py = fake_bin / "fake_gh.py"
+            gh_py.write_text(
+                f"""import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+sf = Path({str(state_file)!r})
+st = json.loads(sf.read_text(encoding="utf-8"))
+body = "Closes #410\\n<!-- erwin-claim:{claim_sha} -->"
+
+if args[:2] == ["pr", "list"]:
+    pr_item = {{
+        "number": 410,
+        "url": "https://github.com/K0V4C/Erwin/pull/410",
+        "state": "MERGED" if st["merged"] else "OPEN",
+        "mergedAt": "2026-04-16T12:00:00Z" if st["merged"] else None,
+        "mergeCommit": {{"oid": {merge_sha!r}}} if st["merged"] else None,
+        "headRefName": {branch!r},
+        "baseRefName": "main",
+        "body": body,
+    }}
+    print(json.dumps([pr_item]))
+    sys.exit(0)
+
+if args[:1] == ["api"]:
+    method = "GET"
+    if "--method" in args:
+        method = args[args.index("--method") + 1]
+    path = next(a for a in args[1:] if a.startswith("/repos/"))
+    if path == "/repos/K0V4C/Erwin/pulls/410" and method == "GET":
+        print(json.dumps({{
+            "number": 410,
+            "html_url": "https://github.com/K0V4C/Erwin/pull/410",
+            "state": "closed" if st["merged"] else "open",
+            "merged": st["merged"],
+            "merge_commit_sha": {merge_sha!r} if st["merged"] else None,
+            "head": {{"ref": {branch!r}, "sha": {head_sha!r}, "repo": {{"full_name": "K0V4C/Erwin"}}}},
+            "base": {{"ref": "main", "repo": {{"full_name": "K0V4C/Erwin"}}}},
+            "body": body,
+        }}))
+        sys.exit(0)
+    if path == "/repos/K0V4C/Erwin/pulls/410/merge" and method == "PUT":
+        st["merged"] = True
+        st["merge_calls"] += 1
+        sf.write_text(json.dumps(st), encoding="utf-8")
+        print(json.dumps({{"merged": True, "sha": {merge_sha!r}}}))
+        sys.exit(0)
+    if path == "/repos/K0V4C/Erwin/issues/410" and method == "GET":
+        print(json.dumps({{"number": 410, "state": st["issue_state"], "labels": []}}))
+        sys.exit(0)
+    if path == "/repos/K0V4C/Erwin/issues/410" and method == "PATCH":
+        st["issue_state"] = "closed"
+        st["close_calls"] += 1
+        sf.write_text(json.dumps(st), encoding="utf-8")
+        print(json.dumps({{"number": 410, "state": "closed", "labels": []}}))
+        sys.exit(0)
+sys.exit(1)
+""",
+                encoding="utf-8",
+            )
+            if os.name == "nt":
+                (fake_bin / "gh.cmd").write_text(f'@echo off\r\n"{sys.executable}" "{gh_py}" %*\r\n', encoding="utf-8")
+            else:
+                gshim = fake_bin / "gh"
+                gshim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{gh_py}" "$@"\n', encoding="utf-8")
+                gshim.chmod(gshim.stat().st_mode | stat.S_IEXEC)
+
+            env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+            # 1) Real `github merge-pr` verifies claim, merges PR, writes merge_sha, and closes issue #410
+            res_merge = run_script("github", "--repo", str(repo), "merge-pr", job_id, env=env)
+            self.assertEqual(res_merge.returncode, 0, res_merge.stderr)
+            merge_out = json.loads(res_merge.stdout)
+            self.assertTrue(merge_out["merged"])
+            self.assertEqual(merge_out["merge_sha"], merge_sha)
+            self.assertEqual(_remote_claim_sha(origin, 410), claim_sha)
+            st_after_merge = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(st_after_merge["merge_calls"], 1)
+            self.assertEqual(st_after_merge["close_calls"], 1)
+
+            # 2) Automatic reconcile runs between `merge-pr` and `transition ... merged` -> MUST defer `merging` job!
+            res_auto = run_script(
+                "job", "--repo", str(repo), "reconcile", "--automatic", "--no-release-claims",
+                env=env,
+            )
+            self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
+            out_auto = json.loads(res_auto.stdout)
+            self.assertEqual(out_auto["reconciled"], [])
+            self.assertEqual(
+                {s["id"]: s["reason"] for s in out_auto["skipped"]}.get(job_id),
+                "managed_merge_deferred_to_cli",
+            )
+            job_mid = json.loads((repo / "factory" / "jobs" / job_id / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(job_mid["stage"], "merging")
+            self.assertEqual(_remote_claim_sha(origin, 410), claim_sha)
+
+            # 3) Real `job transition ... merged` runs durable-claim verify, merge-status, disposition check, and claim release!
+            res_tr = run_script("job", "--repo", str(repo), "transition", job_id, "merged", env=env)
+            self.assertEqual(res_tr.returncode, 0, res_tr.stderr)
+            job_final = json.loads((repo / "factory" / "jobs" / job_id / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(job_final["stage"], "merged")
+            self.assertNotIn("reconciled_externally", job_final)
+            self.assertIsNone(_remote_claim_sha(origin, 410))
+            self.assertEqual(json.loads(wal_path.read_text(encoding="utf-8"))["phase"], "released")
+
+    def test_reconcile_more_than_five_missing_prs_advances_cursor_fairly(self) -> None:
+        """With >5 missing PRs where the first 5 stay unresolved, bulk reconcile surfaces deferred recovery and reaches the 6th on the next pass."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = _setup_repo_with_origin(root)
+
+            prs_payload: list[dict] = []
+            for idx in range(1, 7):
+                pr_num = 500 + idx
+                jid = f"missing-pr-{idx}"
+                _write_job(
+                    repo,
+                    {
+                        "id": jid,
+                        "title": f"Missing PR {idx}",
+                        "issue": None,
+                        "stage": "needs-human",
+                        "round": 1,
+                        "branch": f"factory/{jid}",
+                        "worktree": str(root / "wt" / jid),
+                        "pr_url": f"https://github.com/K0V4C/Erwin/pull/{pr_num}",
+                        "pr_number": pr_num,
+                        "created_at": "2026-04-16T10:00:00+00:00",
+                        "updated_at": "2026-04-16T10:10:00+00:00",
+                        "stage_spans": [{"stage": "build", "round": 1, "started_at": "2026-04-16T10:00:00+00:00", "ended_at": None}],
+                        "history": [],
+                    },
+                )
+                prs_payload.append(
+                    {
+                        "number": pr_num,
+                        "url": f"https://github.com/K0V4C/Erwin/pull/{pr_num}",
+                        "state": "MERGED",
+                        "mergedAt": f"2026-04-16T12:0{idx}:00Z",
+                        "mergeCommit": {"oid": f"{idx}" * 40},
+                        "headRefName": f"factory/{jid}",
+                        # First 5 target a different base (never reconcile); 6th targets main!
+                        "baseRefName": "main" if idx == 6 else "release/1.0",
+                        "body": "",
+                    }
+                )
+
+            fake_bin = root / "fake-bin-cap"
+            _write_fake_gh(fake_bin, prs_payload, list_prs_payload=[])
+            env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+            # Pass 1: looks up 501..505 (all mismatch), defers 506 with explicit job ID + CLI recovery hint
+            res1 = run_script("job", "--repo", str(repo), "reconcile", env=env)
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            out1 = json.loads(res1.stdout)
+            self.assertEqual(out1["reconciled"], [])
+            skipped1 = {s["id"]: s for s in out1["skipped"]}
+            for idx in range(1, 6):
+                self.assertEqual(skipped1[f"missing-pr-{idx}"]["reason"], "pr_identity_mismatch")
+            self.assertEqual(skipped1["missing-pr-6"]["reason"], "targeted_lookup_deferred")
+            self.assertEqual(skipped1["missing-pr-6"]["recovery"], "./factory/bin/job reconcile missing-pr-6")
+            self.assertEqual(
+                out1["deferred_targeted_lookups"],
+                [{"id": "missing-pr-6", "pr_number": 506, "recovery": "./factory/bin/job reconcile missing-pr-6"}],
+            )
+            self.assertTrue(any("targeted PR lookup cap (5) reached" in e for e in out1["errors"]))
+
+            # Pass 2: fair cursor advances past 505 and looks up 506 -> reconciles missing-pr-6!
+            res2 = run_script("job", "--repo", str(repo), "reconcile", env=env)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            out2 = json.loads(res2.stdout)
+            self.assertEqual([r["id"] for r in out2["reconciled"]], ["missing-pr-6"])
+            j6 = json.loads((repo / "factory" / "jobs" / "missing-pr-6" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j6["stage"], "merged")
+            for idx in range(1, 6):
+                j_other = json.loads((repo / "factory" / "jobs" / f"missing-pr-{idx}" / "job.json").read_text(encoding="utf-8"))
+                self.assertEqual(j_other["stage"], "needs-human")
 
 
 if __name__ == "__main__":

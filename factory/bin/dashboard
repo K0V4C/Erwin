@@ -215,31 +215,74 @@ def reconcile_manual(repo: Path) -> dict[str, Any]:
     return result
 
 
+def _effective_port(scheme: str, port: int | None) -> int:
+    if port is not None:
+        return port
+    return 80 if scheme == "http" else 443
+
+
 def _parse_host_header(raw_host: str | None) -> tuple[str | None, int | None]:
     if not raw_host:
         return None, None
+    cleaned = raw_host.strip()
+    if not cleaned or any(ch in cleaned for ch in ("/", "?", "#", "@", " ", "\t")):
+        return None, None
     try:
-        parsed = urllib.parse.urlsplit(f"http://{raw_host.strip()}")
+        parsed = urllib.parse.urlsplit(f"http://{cleaned}")
         port = parsed.port
     except ValueError:
         return None, None
-    if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+    if parsed.path or parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None:
         return None, None
-    return (parsed.hostname.lower() if parsed.hostname else None), port
+    host = parsed.hostname.lower() if parsed.hostname else None
+    if not host:
+        return None, None
+    return host, _effective_port("http", port)
 
 
-def _parse_http_origin(raw_url: str) -> tuple[str | None, int | None]:
+def _parse_origin_header(raw_origin: str) -> tuple[str, str, int] | None:
+    cleaned = raw_origin.strip()
+    if not cleaned or cleaned.lower() == "null":
+        return None
+    if any(ch in cleaned for ch in ("?", "#", "@", " ", "\t")):
+        return None
     try:
-        parsed = urllib.parse.urlsplit(raw_url.strip())
+        parsed = urllib.parse.urlsplit(cleaned)
         port = parsed.port
     except ValueError:
-        return None, None
-    if parsed.scheme not in {"http", "https"}:
-        return None, None
-    return (parsed.hostname.lower() if parsed.hostname else None), port
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme != "http":
+        return None
+    if parsed.path or parsed.query or parsed.fragment or parsed.username is not None or parsed.password is not None:
+        return None
+    host = parsed.hostname.lower() if parsed.hostname else None
+    if not host:
+        return None
+    return scheme, host, _effective_port(scheme, port)
 
 
-def _is_same_origin_request(headers: Any) -> bool:
+def _parse_referer_header(raw_referer: str) -> tuple[str, str, int] | None:
+    cleaned = raw_referer.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme != "http":
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    host = parsed.hostname.lower() if parsed.hostname else None
+    if not host:
+        return None
+    return scheme, host, _effective_port(scheme, port)
+
+
+def _is_same_origin_request(headers: Any, *, server_port: int | None = None) -> bool:
     if (headers.get("X-Erwin-Dashboard") or "").strip() != "1":
         return False
 
@@ -247,27 +290,23 @@ def _is_same_origin_request(headers: Any) -> bool:
     if sec_fetch and sec_fetch != "same-origin":
         return False
 
-    raw_host = headers.get("Host")
-    host_name, host_port = _parse_host_header(raw_host)
-    if raw_host is not None and host_name not in LOCAL_HOSTS:
+    host_name, host_port = _parse_host_header(headers.get("Host"))
+    if host_name not in LOCAL_HOSTS or host_port is None:
         return False
+    if server_port is not None and host_port != server_port:
+        return False
+    expected_origin = ("http", host_name, host_port)
 
     origin = (headers.get("Origin") or "").strip()
     if origin:
-        if origin.lower() == "null":
-            return False
-        origin_host, origin_port = _parse_http_origin(origin)
-        if origin_host not in LOCAL_HOSTS:
-            return False
-        if host_name and (origin_host != host_name or origin_port != host_port):
+        parsed_origin = _parse_origin_header(origin)
+        if parsed_origin is None or parsed_origin != expected_origin:
             return False
 
     referer = (headers.get("Referer") or "").strip()
     if referer:
-        ref_host, ref_port = _parse_http_origin(referer)
-        if ref_host not in LOCAL_HOSTS:
-            return False
-        if host_name and (ref_host != host_name or ref_port != host_port):
+        parsed_referer = _parse_referer_header(referer)
+        if parsed_referer is None or parsed_referer != expected_origin:
             return False
 
     return True
@@ -388,7 +427,7 @@ def make_handler(repo: Path, db_override: str | None) -> type[BaseHTTPRequestHan
                 return
 
             if parsed.path == "/api/state":
-                if _is_same_origin_request(self.headers):
+                if _is_same_origin_request(self.headers, server_port=self.server.server_address[1]):
                     maybe_reconcile_async(repo)
                 cfg = load_config(repo)
                 self.send_json(build_state_payload(repo, cfg))
@@ -419,7 +458,7 @@ def make_handler(repo: Path, db_override: str | None) -> type[BaseHTTPRequestHan
             if parsed.path != "/api/reconcile":
                 self.send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
                 return
-            if not _is_same_origin_request(self.headers):
+            if not _is_same_origin_request(self.headers, server_port=self.server.server_address[1]):
                 self.send_json(
                     {"error": "Cross-origin reconcile requests are forbidden"},
                     status=HTTPStatus.FORBIDDEN,

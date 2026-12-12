@@ -29,16 +29,20 @@ def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
-def resolve_repo(repo_arg: str | None) -> Path:
+def resolve_repo(repo_arg: str | None, *, timeout: float | None = None) -> Path:
     if repo_arg:
         return Path(repo_arg).resolve()
     git_bin = shutil.which("git") or "git"
-    res = subprocess.run(
-        [git_bin, "rev-parse", "--show-toplevel"],
-        text=True,
-        capture_output=True,
-        check=True,
-    )
+    run_kwargs: dict[str, Any] = {"text": True, "capture_output": True, "check": True}
+    if timeout is not None:
+        run_kwargs["timeout"] = max(0.05, timeout)
+    try:
+        res = subprocess.run(
+            [git_bin, "rev-parse", "--show-toplevel"],
+            **run_kwargs,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit("Timed out resolving repository root") from exc
     return Path(res.stdout.strip()).resolve()
 
 
@@ -152,17 +156,58 @@ def file_lock(path: Path, *, timeout: float = 60):
         yield
 
 
-def capacity_lock(repo: Path, *, timeout: float = 60, git_timeout: float | None = None):
+def capacity_lock(
+    repo: Path,
+    *,
+    timeout: float = 60,
+    git_timeout: float | None = None,
+    deadline_mono: float | None = None,
+):
     git_bin = shutil.which("git") or "git"
-    rev_timeout = git_timeout if git_timeout is not None else (max(0.5, min(timeout, 10.0)) if timeout > 0 else 2.0)
+    started = time.monotonic()
+    effective_deadline: float | None = deadline_mono
+    if timeout > 0:
+        timeout_deadline = started + timeout
+        effective_deadline = (
+            min(effective_deadline, timeout_deadline)
+            if effective_deadline is not None
+            else timeout_deadline
+        )
+
+    if effective_deadline is not None:
+        rem_before_git = effective_deadline - time.monotonic()
+        if rem_before_git <= 0.02:
+            raise SystemExit(f"Timed out waiting for factory lock {repo.name}")
+        rev_timeout = (
+            min(rem_before_git, git_timeout)
+            if git_timeout is not None
+            else min(rem_before_git, 10.0)
+        )
+    else:
+        rev_timeout = git_timeout if git_timeout is not None else 2.0
+
     try:
         result = subprocess.run(
             [git_bin, "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            text=True, capture_output=True, timeout=max(0.1, rev_timeout), check=True,
+            text=True,
+            capture_output=True,
+            timeout=max(0.05, rev_timeout),
+            check=True,
         )
     except subprocess.TimeoutExpired as exc:
         raise SystemExit(f"Timed out waiting for factory lock {repo.name}") from exc
-    return file_lock(Path(result.stdout.strip()) / "erwin-worktree.lock", timeout=timeout)
+
+    if timeout <= 0:
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            raise SystemExit(f"Timed out waiting for factory lock {repo.name}")
+        lock_timeout = 0.0
+    else:
+        assert effective_deadline is not None
+        lock_timeout = effective_deadline - time.monotonic()
+        if lock_timeout <= 0:
+            raise SystemExit(f"Timed out waiting for factory lock {repo.name}")
+
+    return file_lock(Path(result.stdout.strip()) / "erwin-worktree.lock", timeout=lock_timeout)
 
 
 def worktree_limit(cfg: dict) -> int:

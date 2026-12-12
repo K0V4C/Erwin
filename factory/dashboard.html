@@ -36,7 +36,8 @@
       border-bottom: 1px solid var(--border);
       padding-bottom: 12px;
     }
-    h1 { font-size: 1.35rem; display: flex; align-items: center; gap: 10px; }
+    header > div { min-width: 0; max-width: 100%; }
+    h1 { font-size: 1.35rem; display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
     .pill {
       display: inline-block;
       padding: 2px 8px;
@@ -62,7 +63,7 @@
     }
     button:hover { border-color: var(--accent); }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
-    .reconcile-status { font-size: 0.78rem; color: var(--muted); }
+    .reconcile-status { font-size: 0.78rem; color: var(--muted); overflow-wrap: anywhere; max-width: 100%; }
     .reconcile-status.warn { color: var(--warn); }
     .reconcile-status.error { color: var(--fail); }
     .alerts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 16px; }
@@ -131,6 +132,7 @@
       border-radius: 10px;
       padding: 10px;
       min-height: 120px;
+      min-width: 0;
     }
     .col-header {
       display: flex;
@@ -153,14 +155,15 @@
       margin-bottom: 8px;
       cursor: pointer;
       transition: border-color 0.15s;
+      min-width: 0;
     }
     .card:hover { border-color: var(--accent); }
-    .card-title { font-size: 0.9rem; font-weight: 600; margin-bottom: 6px; }
+    .card-title { font-size: 0.9rem; font-weight: 600; margin-bottom: 6px; overflow-wrap: anywhere; }
     .card-meta { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
     .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
     .analytics {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
       gap: 14px;
       margin-bottom: 24px;
     }
@@ -169,7 +172,9 @@
       border: 1px solid var(--border);
       border-radius: 10px;
       padding: 14px;
+      min-width: 0;
     }
+    .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
     table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
     th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; }
@@ -240,11 +245,11 @@
   <section class="analytics">
     <div class="panel">
       <h3 style="font-size:0.92rem;margin-bottom:8px;">Spend by Model</h3>
-      <div id="model-table"></div>
+      <div id="model-table" class="table-wrap"></div>
     </div>
     <div class="panel">
       <h3 style="font-size:0.92rem;margin-bottom:8px;">Spend by Contributor (Shared Ledger + Live DB)</h3>
-      <div id="contrib-table"></div>
+      <div id="contrib-table" class="table-wrap"></div>
     </div>
     <div class="panel">
       <h3 style="font-size:0.92rem;margin-bottom:8px;">Daily Spend Trend (USD)</h3>
@@ -252,7 +257,7 @@
     </div>
     <div class="panel">
       <h3 style="font-size:0.92rem;margin-bottom:8px;">Configured Pipeline Steps &amp; 3-Agent Panel</h3>
-      <div id="steps-table"></div>
+      <div id="steps-table" class="table-wrap"></div>
     </div>
   </section>
 
@@ -414,6 +419,12 @@
 
       if (!visibleAlerts.length && !dismissedCount) {
         el.innerHTML = "";
+        if (effectiveFocusHint) {
+          const fallback = document.getElementById("refresh-btn") || document.getElementById("reconcile-btn");
+          if (fallback && typeof fallback.focus === "function") {
+            fallback.focus();
+          }
+        }
         return;
       }
 
@@ -475,6 +486,9 @@
           target = el.querySelector('button[data-action="restore"]')
             || el.querySelector('button[data-action="dismiss"]')
             || el.querySelector('button[data-action="toggle"]');
+        }
+        if (!target) {
+          target = document.getElementById("refresh-btn") || document.getElementById("reconcile-btn");
         }
         if (target && typeof target.focus === "function") {
           target.focus();
@@ -716,6 +730,14 @@
       }
     });
 
+    function isValidReconcilePayload(data) {
+      if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+      if (typeof data.checked !== "number" || !Number.isFinite(data.checked) || data.checked < 0) return false;
+      if (!Array.isArray(data.reconciled)) return false;
+      if (data.errors !== undefined && !Array.isArray(data.errors)) return false;
+      return true;
+    }
+
     async function reconcileNow() {
       const btn = document.getElementById("reconcile-btn");
       const status = document.getElementById("reconcile-status");
@@ -740,26 +762,38 @@
         } catch (_) {
           data = null;
         }
-        if (!data || typeof data !== "object") {
+        if (!res.ok) {
+          const errs = (data && typeof data === "object" && !Array.isArray(data) && Array.isArray(data.errors))
+            ? data.errors.filter(Boolean)
+            : [];
+          const errDetail = errs[0]
+            || (data && typeof data === "object" && !Array.isArray(data) && typeof data.error === "string" ? data.error : "")
+            || `HTTP ${res.status}`;
+          if (status.classList) status.classList.add("error");
+          status.textContent = `Reconcile failed: ${errDetail} — retry or run ./factory/bin/job reconcile`;
+          return;
+        }
+        if (!isValidReconcilePayload(data)) {
           if (status.classList) status.classList.add("error");
           status.textContent = "Reconcile failed: invalid server response — retry or run ./factory/bin/job reconcile";
           return;
         }
         const errs = Array.isArray(data.errors) ? data.errors.filter(Boolean) : [];
-        const checked = Number(data.checked || 0);
-        const recs = Array.isArray(data.reconciled) ? data.reconciled : [];
+        const checked = data.checked;
+        const recs = data.reconciled;
         const count = recs.length;
         const summaryIds = count > 0
           ? " (" + recs.map(r => r.pr_number ? `#${r.pr_number}` : r.id).slice(0, 4).join(", ") + (count > 4 ? ", …" : "") + ")"
           : "";
-        const isPartialOfflineSuccess = res.ok && Boolean(data.offline_fallback) && (count > 0 || checked > 0) && errs.length > 0;
-        if (isPartialOfflineSuccess) {
+        const hasPartialSuccess = errs.length > 0 && (count > 0 || (Boolean(data.offline_fallback) && checked > 0));
+        if (hasPartialSuccess) {
           if (status.classList) status.classList.add("warn");
-          status.textContent = `Checked ${checked} jobs · ${count} newly merged${summaryIds} via local git (GitHub lookup warning: ${errs[0]})`;
-        } else if (!res.ok || errs.length > 0) {
-          const firstErr = errs[0] || data.error || `HTTP ${res.status}`;
+          const modeSuffix = data.offline_fallback ? " via local git" : "";
+          const warnLabel = data.offline_fallback ? "GitHub lookup warning" : "warning";
+          status.textContent = `Checked ${checked} jobs · ${count} newly merged${summaryIds}${modeSuffix} (${warnLabel}: ${errs[0]})`;
+        } else if (errs.length > 0) {
           if (status.classList) status.classList.add("error");
-          status.textContent = `Reconcile failed: ${firstErr} — retry or run ./factory/bin/job reconcile`;
+          status.textContent = `Reconcile failed: ${errs[0]} — retry or run ./factory/bin/job reconcile`;
         } else {
           const suffix = data.offline_fallback ? " (via local git)" : (data.throttled ? " (cached)" : "");
           status.textContent = `Checked ${checked} jobs · ${count} newly merged${summaryIds}${suffix}`;

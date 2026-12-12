@@ -8,9 +8,40 @@ if [[ -x "${REPO_ROOT}/factory/bin/prompt-guard" ]]; then
 fi
 
 if [[ -x "${REPO_ROOT}/factory/bin/job" ]]; then
-  if command -v timeout >/dev/null 2>&1; then
-    timeout 3 python3 "${REPO_ROOT}/factory/bin/job" --repo "${REPO_ROOT}" reconcile --offline --no-release-claims --automatic --non-blocking --prefer-local-base --deadline-seconds 2 >/dev/null 2>&1 || true
-  else
-    python3 "${REPO_ROOT}/factory/bin/job" --repo "${REPO_ROOT}" reconcile --offline --no-release-claims --automatic --non-blocking --prefer-local-base --deadline-seconds 2 >/dev/null 2>&1 || true
+  PYTHON_BIN="$(command -v python3 || command -v python || true)"
+  if [[ -n "${PYTHON_BIN}" ]]; then
+    "${PYTHON_BIN}" -c '
+import os, signal, subprocess, sys
+cmd = [
+    sys.executable, sys.argv[1], "--repo", sys.argv[2], "reconcile",
+    "--offline", "--no-release-claims", "--automatic", "--non-blocking",
+    "--prefer-local-base", "--deadline-seconds", "2",
+]
+kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+if os.name == "posix":
+    kwargs["start_new_session"] = True
+proc = subprocess.Popen(cmd, **kwargs)
+try:
+    proc.wait(timeout=3.0)
+except subprocess.TimeoutExpired:
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+    else:
+        proc.kill()
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+' "${REPO_ROOT}/factory/bin/job" "${REPO_ROOT}" >/dev/null 2>&1 || true
   fi
 fi
