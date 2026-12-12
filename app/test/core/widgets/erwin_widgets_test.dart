@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:erwin/core/theme/app_theme.dart';
 import 'package:erwin/core/widgets/widgets.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -226,49 +227,55 @@ void main() {
       }
     });
 
-    testWidgets('desktop platforms preserve >= 48x48dp rendered button sizes', (
-      WidgetTester tester,
-    ) async {
-      for (final TargetPlatform platform in <TargetPlatform>[
-        TargetPlatform.linux,
-        TargetPlatform.windows,
-      ]) {
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: AppTheme.light().copyWith(platform: platform),
-            home: Scaffold(
-              body: Wrap(
-                spacing: 8,
-                children: <Widget>[
-                  FilledButton(onPressed: () {}, child: const Text('OK')),
-                  OutlinedButton(onPressed: () {}, child: const Text('OK')),
-                  TextButton(onPressed: () {}, child: const Text('OK')),
-                ],
+    testWidgets(
+      'desktop platforms preserve >= 48x48dp rendered button sizes',
+      (WidgetTester tester) async {
+        for (final ThemeData theme in <ThemeData>[
+          AppTheme.light(),
+          AppTheme.dark(),
+        ]) {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: theme,
+              home: Scaffold(
+                body: Wrap(
+                  spacing: 8,
+                  children: <Widget>[
+                    FilledButton(onPressed: () {}, child: const Text('OK')),
+                    OutlinedButton(onPressed: () {}, child: const Text('OK')),
+                    TextButton(onPressed: () {}, child: const Text('OK')),
+                  ],
+                ),
               ),
             ),
-          ),
-        );
-        await tester.pumpAndSettle();
+          );
+          await tester.pumpAndSettle();
 
-        for (final Finder finder in <Finder>[
-          find.byType(FilledButton),
-          find.byType(OutlinedButton),
-          find.byType(TextButton),
-        ]) {
-          final Size size = tester.getSize(finder);
-          expect(
-            size.width,
-            greaterThanOrEqualTo(48.0),
-            reason: '$platform $finder width was ${size.width}',
-          );
-          expect(
-            size.height,
-            greaterThanOrEqualTo(48.0),
-            reason: '$platform $finder height was ${size.height}',
-          );
+          for (final Finder finder in <Finder>[
+            find.byType(FilledButton),
+            find.byType(OutlinedButton),
+            find.byType(TextButton),
+          ]) {
+            final Size size = tester.getSize(finder);
+            expect(
+              size.width,
+              greaterThanOrEqualTo(48.0),
+              reason: '${theme.brightness} $finder width was ${size.width}',
+            );
+            expect(
+              size.height,
+              greaterThanOrEqualTo(48.0),
+              reason: '${theme.brightness} $finder height was ${size.height}',
+            );
+          }
         }
-      }
-    });
+      },
+      variant: const TargetPlatformVariant(<TargetPlatform>{
+        TargetPlatform.linux,
+        TargetPlatform.macOS,
+        TargetPlatform.windows,
+      }),
+    );
 
     testWidgets(
       'ErwinSectionHeader handles narrow 390dp viewport at 1.5x text scale with long action label',
@@ -358,17 +365,62 @@ void main() {
     );
 
     testWidgets(
-      'ErwinStateView exposes liveRegion semantics and loading semanticsLabel',
+      'ErwinStateView renders cleanly as a non-flex child inside an unbounded-width Row',
+      (WidgetTester tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.light(),
+            home: const Scaffold(
+              body: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: <Widget>[
+                    ErwinStateView.empty(
+                      title: 'No items',
+                      message: 'Nothing to show here.',
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.text('No items'), findsOneWidget);
+        expect(find.text('Nothing to show here.'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'ErwinStateView rendered semantics tree carries liveRegion status updates while Retry retains its tap action',
       (WidgetTester tester) async {
         final SemanticsHandle handle = tester.ensureSemantics();
         try {
+          int retryTaps = 0;
+          bool showError = false;
+          late StateSetter setHostState;
+
           await tester.pumpWidget(
             MaterialApp(
               theme: AppTheme.light(),
-              home: const Scaffold(
-                body: ErwinStateView.loading(
-                  title: 'Refreshing portfolio',
-                  progress: 0.4,
+              home: Scaffold(
+                body: StatefulBuilder(
+                  builder: (BuildContext context, StateSetter setState) {
+                    setHostState = setState;
+                    if (!showError) {
+                      return const ErwinStateView.loading(
+                        title: 'Refreshing portfolio',
+                        progress: 0.4,
+                      );
+                    }
+                    return ErwinStateView.error(
+                      title: 'Sync failed',
+                      message: 'Network unavailable.',
+                      onAction: () => retryTaps++,
+                    );
+                  },
                 ),
               ),
             ),
@@ -380,11 +432,43 @@ void main() {
           );
           expect(indicator.semanticsLabel, 'Refreshing portfolio');
 
-          final Finder liveSemantics = find.byWidgetPredicate(
+          final Finder liveRegionFinder = find.byWidgetPredicate(
             (Widget widget) =>
                 widget is Semantics && widget.properties.liveRegion == true,
           );
-          expect(liveSemantics, findsOneWidget);
+          expect(liveRegionFinder, findsOneWidget);
+
+          final SemanticsNode loadingNode = tester.getSemantics(
+            liveRegionFinder,
+          );
+          expect(
+            loadingNode.getSemanticsData().flagsCollection.isLiveRegion,
+            isTrue,
+          );
+          expect(loadingNode.label, contains('Refreshing portfolio'));
+
+          setHostState(() => showError = true);
+          await tester.pumpAndSettle();
+
+          final SemanticsNode errorNode = tester.getSemantics(liveRegionFinder);
+          expect(
+            errorNode.getSemanticsData().flagsCollection.isLiveRegion,
+            isTrue,
+          );
+          expect(errorNode.label, contains('Sync failed'));
+          expect(errorNode.label, contains('Network unavailable.'));
+
+          final Finder retryButton = find.widgetWithText(FilledButton, 'Retry');
+          final SemanticsNode retryNode = tester.getSemantics(retryButton);
+          expect(
+            retryNode.getSemanticsData().hasAction(SemanticsAction.tap),
+            isTrue,
+          );
+          expect(retryNode.id, isNot(errorNode.id));
+
+          await tester.tap(retryButton);
+          await tester.pumpAndSettle();
+          expect(retryTaps, 1);
         } finally {
           handle.dispose();
         }

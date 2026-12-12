@@ -82,63 +82,71 @@ class ErwinStateView extends StatelessWidget {
         actionLabel != null &&
         onAction != null;
 
-    return Semantics(
-      container: true,
-      liveRegion: true,
-      child: LayoutBuilder(
-        builder: (BuildContext context, BoxConstraints constraints) {
-          return SingleChildScrollView(
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                minWidth: constraints.maxWidth,
-                minHeight: constraints.hasBoundedHeight
-                    ? constraints.maxHeight
-                    : 0,
-              ),
-              child: Center(
-                child: Padding(
-                  padding: EdgeInsets.all(tokens.spacingLg),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      indicator,
-                      SizedBox(height: tokens.spacingMd),
-                      Text(
-                        title,
-                        style: text.titleMedium,
-                        textAlign: TextAlign.center,
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        return SingleChildScrollView(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minWidth: constraints.hasBoundedWidth ? constraints.maxWidth : 0,
+              minHeight: constraints.hasBoundedHeight
+                  ? constraints.maxHeight
+                  : 0,
+            ),
+            child: Center(
+              child: Padding(
+                padding: EdgeInsets.all(tokens.spacingLg),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    indicator,
+                    SizedBox(height: tokens.spacingMd),
+                    Semantics(
+                      container: true,
+                      liveRegion: true,
+                      label: message != null ? '$title. $message' : title,
+                      child: ExcludeSemantics(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Text(
+                              title,
+                              style: text.titleMedium,
+                              textAlign: TextAlign.center,
+                            ),
+                            if (message != null) ...<Widget>[
+                              SizedBox(height: tokens.spacingXs),
+                              Text(
+                                message!,
+                                style: text.bodyMedium?.copyWith(
+                                  color: colors.onSurfaceVariant,
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                            ],
+                          ],
+                        ),
                       ),
-                      if (message != null) ...<Widget>[
-                        SizedBox(height: tokens.spacingXs),
-                        Text(
-                          message!,
-                          style: text.bodyMedium?.copyWith(
-                            color: colors.onSurfaceVariant,
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                      ],
-                      if (showErrorAction) ...<Widget>[
-                        SizedBox(height: tokens.spacingMd),
-                        FilledButton(
-                          onPressed: onAction,
-                          child: Text(actionLabel!),
-                        ),
-                      ] else if (showEmptyAction) ...<Widget>[
-                        SizedBox(height: tokens.spacingMd),
-                        OutlinedButton(
-                          onPressed: onAction,
-                          child: Text(actionLabel!),
-                        ),
-                      ],
+                    ),
+                    if (showErrorAction) ...<Widget>[
+                      SizedBox(height: tokens.spacingMd),
+                      FilledButton(
+                        onPressed: onAction,
+                        child: Text(actionLabel!),
+                      ),
+                    ] else if (showEmptyAction) ...<Widget>[
+                      SizedBox(height: tokens.spacingMd),
+                      OutlinedButton(
+                        onPressed: onAction,
+                        child: Text(actionLabel!),
+                      ),
                     ],
-                  ),
+                  ],
                 ),
               ),
             ),
-          );
-        },
-      ),
+          ),
+        );
+      },
     );
   }
 }

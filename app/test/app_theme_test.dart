@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:erwin/core/theme/app_theme.dart';
+import 'package:erwin/core/widgets/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -168,6 +169,44 @@ void main() {
                   '$mode ${entry.key} contrast ratio was ${ratio.toStringAsFixed(2)}:1 (< 3.0:1)',
             );
           }
+        },
+      );
+
+      testWidgets(
+        '$mode ErwinPanelCard rendered Material stroke meets WCAG >= 3.0:1 against fill and surface',
+        (WidgetTester tester) async {
+          final ThemeData theme = buildTheme();
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: theme,
+              home: const Scaffold(
+                body: ErwinPanelCard(child: Text('Panel stroke test')),
+              ),
+            ),
+          );
+
+          final Material panelMaterial = tester.widget<Material>(
+            find.descendant(
+              of: find.byType(ErwinPanelCard),
+              matching: find.byType(Material),
+            ),
+          );
+          final RoundedRectangleBorder shape =
+              panelMaterial.shape! as RoundedRectangleBorder;
+          final Color stroke = shape.side.color;
+          final Color fill = panelMaterial.color!;
+          final Color surface = theme.colorScheme.surface;
+
+          expect(
+            _wcagContrastRatio(stroke, fill),
+            greaterThanOrEqualTo(3.0),
+            reason: '$mode ErwinPanelCard stroke vs fill contrast < 3.0:1',
+          );
+          expect(
+            _wcagContrastRatio(stroke, surface),
+            greaterThanOrEqualTo(3.0),
+            reason: '$mode ErwinPanelCard stroke vs surface contrast < 3.0:1',
+          );
         },
       );
     }
