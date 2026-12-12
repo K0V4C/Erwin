@@ -16,7 +16,7 @@ Erwin's shared expense engine strictly separates **accounting correctness** from
 | **Layer 2: Minimum-Transfer Settlement Solver** | Consumes a single currency's zero-sum net balance vector $b^{(c)}$ and emits a settlement transfer plan $T$ that zeroes every balance while minimizing $|T|$. | **Honest two-tier optimality:** Provably minimum $|T|$ when remaining active participants $N_{\text{rem}} \le N_{\text{exact}}$ (`exact_optimal`), and bounded deterministic heuristic when $N_{\text{rem}} > N_{\text{exact}}$ (`bounded_heuristic`). Zero residual balance is guaranteed in **both** tiers. | `#31` |
 
 **Why this separation matters:**
-- Layer 1 is exact, deterministic integer accounting: initializing $|P|$ participant balances takes $O(|P|)$; applying each already-validated event via sparse changed-entry updates takes $O(|U_e|)$ (where $|U_e|$ is the count of participants with non-zero payer/share entries in event $e$), while end-to-end event processing also reads and validates all $|I_e|$ supplied payer/share entries (including explicit zeros) and allocates over $|S_e|$ participating members ($O\!\left(|P| + \sum_{e \in E}(|I_e| + |S_e| + |U_e|)\right)$, plus $O(|S_e| \log |S_e|)$ per weighted/percentage expense for `allocateLargestRemainder`'s remainder sort; for two-person settlements $|I_e| = |U_e| = 2$, so each settlement is $O(1)$ end-to-end), independent of how users choose to settle up.
+- Layer 1 is exact, deterministic integer accounting: initializing $|P|$ participant balances takes $O(|P|)$; applying each already-validated event via sparse changed-entry updates takes $O(|U_e|)$ (where $|U_e|$ is the count of participants with non-zero payer/share entries in event $e$), while end-to-end event processing also reads and validates all $|I_e|$ supplied payer/share entries (including explicit zeros) and allocates over $|S_e|$ participating members ($O\!\left(|P| + \sum_{e \in E}(|I_e| + |S_e| + |U_e|)\right)$, plus $O(|S_e| \log |S_e|)$ per weighted/percentage expense for `allocateLargestRemainder`'s remainder sort and per equal split with $r > 0$ when unordered participant IDs are sorted canonically—or $O(|S_e|)$ if linear-time selection of the $r$ smallest `ParticipantId`s is used; for two-person settlements $|I_e| = |U_e| = 2$, so each settlement is $O(1)$ end-to-end), independent of how users choose to settle up.
 - Layer 2 solves an **NP-hard** combinatorial optimization problem. Separating it prevents heuristic transfer choices from ever corrupting balances and allows the UI to disclose solver optimality honestly without questioning balance accuracy.
 
 ---
@@ -81,7 +81,7 @@ All validation sums (`sum(p_i)`, `sum(o_i)`, `sum(w_i)`) MUST be accumulated in 
 
 1. **Equal split:**
    - Every participant $i \in S$ has weight $w_i = 1$ ($W = k$).
-   - Reduces to $q = \lfloor A / k \rfloor$, $r = A \bmod k$. All fractional remainders are equal ($r / k$), so deterministic `ParticipantId ASC` tie-breaking assigns $q + 1$ to the first $r$ participants in canonical `ParticipantId` order and $q$ to the remaining $k - r$.
+   - Reduces to $q = \lfloor A / k \rfloor$, $r = A \bmod k$. All fractional remainders are equal ($r / k$), so deterministic `ParticipantId ASC` tie-breaking assigns $q + 1$ to the first $r$ participants in canonical `ParticipantId` order and $q$ to the remaining $k - r$ (sorting unordered $S$ by `ParticipantId ASC` in $O(|S| \log |S|)$, or selecting the $r$ smallest `ParticipantId`s in $O(|S|)$ when $r > 0$).
    - Sum check: $r(q + 1) + (k - r)q = kq + r = A$.
 
 2. **Exact-amount split:**
@@ -113,7 +113,7 @@ A group ledger for currency $c$ is a sequence of validated events $e_1, e_2, \do
   1. Compute each candidate updated balance in `BigInt`: `next[i] = BigInt(b[i]) + delta[i]` for $i \in U_e$.
   2. Verify `BALANCE_MIN <= next[i] <= BALANCE_MAX` (`[-(2^63 - 1), +(2^63 - 1)]`) for **every** $i \in U_e$.
   3. If any $i \in U_e$ exceeds `[BALANCE_MIN, BALANCE_MAX]`, **reject the entire event atomically** with an overflow validation error and mutate zero balances.
-- **Layer 1 complexity:** Initializing balances for $|P|$ participants takes $O(|P|)$. Applying an already-validated event via sparse balance updates and overflow checks takes $O(|U_e|)$ per event ($O\!\left(|P| + \sum_{e \in E} |U_e|\right)$ across ledger events $E$). End-to-end ingestion additionally reads and validates every supplied payer/share entry in the event input (including explicit zeros, count $|I_e|$) and computes split allocations over its $|S_e|$ participating members, giving $O\!\left(|P| + \sum_{e \in E}(|I_e| + |S_e| + |U_e|)\right)$ end-to-end plus $O(|S_e| \log |S_e|)$ per weighted or percentage split event $e$ for `allocateLargestRemainder`'s remainder sort. For recorded two-person settlements, $|I_e| = |U_e| = 2$ and no allocation sort runs, so each settlement executes in $O(1)$ end-to-end rather than $\Theta(|P|)$.
+- **Layer 1 complexity:** Initializing balances for $|P|$ participants takes $O(|P|)$. Applying an already-validated event via sparse balance updates and overflow checks takes $O(|U_e|)$ per event ($O\!\left(|P| + \sum_{e \in E} |U_e|\right)$ across ledger events $E$). End-to-end ingestion additionally reads and validates every supplied payer/share entry in the event input (including explicit zeros, count $|I_e|$) and computes split allocations over its $|S_e|$ participating members, giving $O\!\left(|P| + \sum_{e \in E}(|I_e| + |S_e| + |U_e|)\right)$ end-to-end plus $O(|S_e| \log |S_e|)$ per weighted/percentage split (for `allocateLargestRemainder`'s remainder sort) and per equal split with $r > 0$ when unordered participant IDs are sorted canonically (or $O(|S_e|)$ with linear-time selection of the $r$ smallest `ParticipantId`s). For recorded two-person settlements, $|I_e| = |U_e| = 2$ and no allocation sort runs, so each settlement executes in $O(1)$ end-to-end rather than $\Theta(|P|)$.
 - All zero-sum conservation checks MUST fold in `BigInt` (`sum(BigInt(b[i])) == BigInt.zero`), never via modular fixed-width `int` addition.
 
 **Theorem 1 (Zero-Sum Conservation Invariant).** *For every currency $c$ and after every prefix $e_1, \dots, e_t$ of accepted ledger events,*
@@ -149,7 +149,7 @@ $$T_{\min} = m - k^*.$$
    $$|T| = |E_T| \ge \sum_{j=1}^{k} (|C_j| - 1) = m - k \ge m - k^*.$$
 2. **Upper bound ($T_{\min} \le m - k^*$):** Given any zero-sum partition $\{S_1, \dots, S_{k^*}\}$, each subset $S_j$ can be settled independently in at most $|S_j| - 1$ transfers: repeatedly match any debtor $u \in S_j$ ($b_u < 0$) with any creditor $v \in S_j$ ($b_v > 0$) for $\min(|b_u|, b_v)$. Each transfer zeroes at least one participant, and the final transfer zeroes the last two simultaneously (since $\sum_{i \in S_j} b_i = 0$). Summing over all $k^*$ subsets yields at most $\sum_{j=1}^{k^*} (|S_j| - 1) = m - k^*$ transfers. $\blacksquare$
 
-**Immediate Bounds:** Since no active participant has $b_i = 0$, every zero-sum subset has cardinality $|S_j| \ge 2$. Therefore $1 \le k^* \le \lfloor m / 2 \rfloor$, which implies:
+**Immediate Bounds (for $m > 0$):** When $m = 0$ (all balances already settled), the empty partition and empty plan give $k^* = T_{\min} = 0$. For $m > 0$, since no active participant has $b_i = 0$, every zero-sum subset has cardinality $|S_j| \ge 2$. Therefore $1 \le k^* \le \lfloor m / 2 \rfloor$, which implies:
 $$\left\lceil \frac{m}{2} \right\rceil \le T_{\min} \le m - 1.$$
 
 ### 3.2 NP-Hardness Proof Sketch
@@ -357,7 +357,7 @@ function settleDeterministicGreedy(balances: Map<ParticipantId, BigInt>):
 
 **Exact Complexity & Guarantees of Tier 2:**
 - **Stage 0 entry validation, zero-filtering & indexed pair cancellation:** $O(|P| + m_{\text{active}} \log m_{\text{active}})$ (including the $O(|P|)$ full-vector scan over settled and active entries).
-- **Bounded subset-search phase:** Strictly capped at `MAX_SUBSET_CHECKS = 5,000` `BigInt` sum evaluations ($O(1)$ bounded by the constant `5,000`).
+- **Bounded subset-search phase:** Strictly capped at `MAX_SUBSET_CHECKS = 5,000` `BigInt` sum evaluations (`MAX_SUBSET_CHECKS` bounds the subset-sum evaluation budget; removing peeled elements from a compact array can add up to $O(N_{\text{rem}})$ bookkeeping per peeled subset, bounded overall by $O(N_{\text{rem}}^2)$ and dominated by the combined bound below).
 - **Deterministic greedy fallback phase:** $O(N_{\text{rem}}^2)$ with linear scan (or $O(N_{\text{rem}} \log N_{\text{rem}})$ with two heaps).
 - **Combined end-to-end Tier 2 time complexity:** $O(|P| + m_{\text{active}} \log m_{\text{active}} + \text{MAX\_SUBSET\_CHECKS} + N_{\text{rem}}^2)$ (or $O(|P| + m_{\text{active}} \log m_{\text{active}} + \text{MAX\_SUBSET\_CHECKS} + N_{\text{rem}} \log N_{\text{rem}})$ with heaps). Benchmark target: `< 2 ms` for $N = 100$ on Dart AOT (benchmark target to be measured in `#31`, not a cross-platform guarantee).
 - **Space:** $O(m_{\text{active}})$.
