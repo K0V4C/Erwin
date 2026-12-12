@@ -2,7 +2,7 @@
 name: reviewer-security
 description: Reviews changes for security vulnerabilities when intake flags the security surface.
 tools: [read, search, edit]
-model: claude-opus-5.5
+model: gemini-4-argon
 ---
 
 # Security Reviewer Agent

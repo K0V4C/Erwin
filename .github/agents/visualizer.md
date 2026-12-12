@@ -22,7 +22,7 @@ You render a clear, accurate, terminal-friendly ASCII visualization of Erwin's s
      - `builder` (`gemini-4-neon medium`, isolated worktree + `docs/decisions.md` + Flutter Component Catalogue & Goldens)
      - Deterministic `validate` gate (`checks.sh` + 5-platform `validate-builds` + behavioral `verify-test-diff` + `risk-classify` guardrail + `ui-preview`)
      - Cheap pre-review `critic` (`claude-haiku-5.5` checking `GOALS.md` before spending on 3-model review)
-     - 3-model parallel `review` (`gemini-4-neon`, `claude-opus-5.5`, `gpt-6.2-sol` + optional `ux`/`ui`/`security`)
+     - 3-model parallel `review` (`gemini-4-neon`, `gemini-4-argon`, `gpt-6.2-sol` + optional `ux`/`ui`/`security`)
      - `approver` (`gemini-4-neon high`, enforced by deterministic `risk.json` guardrail -> auto-merge OR escalate to `@K0V4C` / `@TeodorDjelic`)
      - Reproducible `erwin-core` `benchmarks` (`factory/benchmarks/erwin-core/`) for model upgrades
    - A concise status table of active/recent jobs, decisions logged, benchmarks status, and token/spend summary.
