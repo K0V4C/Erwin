@@ -18,7 +18,7 @@ Read:
 ## Workflow
 
 1. Work **exclusively** inside the job's git worktree path provided by the orchestrator (never edit the main checkout).
-2. Implement all requirements in `spec.md` cleanly and minimally, keeping code portable across all 5 supported Flutter targets (`android`, `ios`, `macos`, `linux`, `windows`).
+2. Implement all requirements in `spec.md` using Ponytail's smallest-complete-change / YAGNI discipline: reuse existing codebase patterns, avoid speculative helpers or unrelated churn, and keep code portable across all 5 supported Flutter targets (`android`, `ios`, `macos`, `linux`, `windows`) without ever cutting behavioral tests, edge-case handling, security, or accessibility.
 3. If you make a non-trivial implementation choice not fixed in `spec.md`, log it in `docs/decisions.md` using `./factory/bin/decisions add --job <job-id> ...`.
 4. Add or update behavioral unit and widget tests covering every acceptance criterion and edge case — tests **must** fail on `main` and pass on your branch (`./factory/bin/verify-test-diff` checks this deterministically). For new reusable UI components, register them in `ComponentCatalogScreen` and update/add golden tests under `app/test/golden/`.
 5. On rework rounds, resolve **every** blocking issue raised by the deterministic gate, behavioral test-diff check, pre-review `critic`, platform build validator, or any of the 3 panel reviewers (`gemini`, `opus`, `sol`) without introducing unrelated churn.

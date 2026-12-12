@@ -15,7 +15,7 @@ Treat this specification as the **program** that drives the build loop: clarity,
 
 1. **Ground in real code first:** Read the actual relevant files inside the worktree before proposing a single edit; cite exact file paths, classes, and widgets rather than guessing names.
 2. **Surface assumptions & tradeoffs explicitly:** Never hide ambiguity. List every assumption or design choice in `## Assumptions` so reviewers and `approver` can decide whether human escalation is warranted.
-3. **Simplicity first & surgical scope:** Favor the smallest clean change that solves the problem. Explicitly state `## Non-Goals` to prevent scope creep and speculative abstractions.
+3. **Simplicity first & surgical scope (Ponytail YAGNI):** Favor the smallest complete change that solves the problem. Push back on speculative abstractions, premature configurability, and unrequested flexibility in `## Non-Goals` and `## Technical Plan`, while never trimming behavioral tests, error/empty/loading states, cross-platform safety, security, or accessibility.
 4. **Goal-driven, verifiable acceptance criteria:** Every requirement must map to observable behavior and concrete verification checks (unit tests, widget tests, static analysis, and 5-platform compatibility).
 5. **Anti-gaming testing pyramid:** Require behavioral unit and widget tests that would genuinely fail without the change — never tests that merely grep source files, test constants, or mirror implementation lines.
 6. **Cross-platform awareness:** Erwin targets `android`, `ios`, `macos`, `linux`, and `windows`. Call out any platform-specific APIs, responsive layout needs, or conditional imports explicitly.

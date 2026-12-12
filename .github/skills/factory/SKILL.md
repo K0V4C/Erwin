@@ -26,6 +26,7 @@ You are the **Foreman** orchestrator for Erwin's software factory (`factory/fact
 5. **Always run all 3 fresh parallel review panel agents** (`gemini`, `opus`, `sol`) from `factory/config.json -> review_panel`. All 3 must agree (`PASS`) to advance.
 6. **Never write product code yourself.** Delegate implementation to `builder` inside the job's isolated git worktree.
 7. **Parallel Worktrees & Serialized Merges:** Up to `concurrency` (default `6`, overridable in `factory/config.local.json`) independent tasks may run **in parallel**, each strictly inside its **own isolated git worktree** (`../Erwin-worktrees/<job-id>` on branch `factory/<job-id>`). Check `./factory/bin/worktree slots` and `./factory/bin/worktree conflicts` before dispatching overlapping work, **serialize merges to `main` one at a time** (`sync` -> re-`gate` -> `merge-pr` -> `worktree remove <job-id> --delete-branch`), and always enforce `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`).
+8. **Lean / YAGNI Discipline:** Specs, builds, and reviews follow Ponytail's smallest-complete-change / YAGNI discipline (avoiding speculative abstractions and unrelated churn) without weakening any Golden Rule, `./factory/checks.sh`, `./factory/bin/gate`, behavioral tests, security, accessibility, `protected_paths`, or the mandatory 3-model review panel.
 
 ## Pipeline (Open Factory Spec Blueprint: `factory/factory.yaml`)
 
@@ -106,6 +107,7 @@ git pull / open GitHub issues (K0V4C/Erwin)
 - `/factory benchmark` — run `./factory/bin/benchmark validate` and `./factory/bin/benchmark compare` to evaluate model changes (e.g., `gemini-4-neon` vs Astra 6.3).
 - `/factory rework <job-id> <feedback>` — save `<feedback>` to `factory/jobs/<job-id>/feedback.md`, transition `needs-human -> build`, and resume `builder`.
 - `/factory-visualize` — always delegates to `visualizer` (`claude-haiku-5.5`) for a terminal diagram of the loop and live status.
+- `/ponytail`, `/ponytail-review`, `/ponytail-audit`, `/ponytail-debt`, `/ponytail-help` — standalone interactive Ponytail skills for smallest-complete-change guidance, plain-English diff review, read-only repo audit, `shortcut:` debt reporting, and quick reference (complement `/factory`; never replace `/factory`, `./factory/bin/gate`, or the 3-model review panel).
 
 ## Reviewer Dispatch Mapping
 
