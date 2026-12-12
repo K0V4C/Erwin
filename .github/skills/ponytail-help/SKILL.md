@@ -27,7 +27,7 @@ Level sticks until changed or session end.
 | **ponytail** | `/ponytail` | Smallest-complete-change mode: least new code, clear replies that name skipped work and risks. |
 | **ponytail-review** | `/ponytail-review` | Quality review of a diff: bugs, security, load, missing tests, speed, what to cut. Each finding says what goes wrong and how to fix it. |
 | **ponytail-audit** | `/ponytail-audit` | Read-only quality and lean audit for the whole repo, ranked. |
-| **ponytail-debt** | `/ponytail-debt` | Harvest `shortcut:` comments into a tracked debt ledger for draining into `factory/backlog.md` or GitHub Issues. |
+| **ponytail-debt** | `/ponytail-debt` | Read-only ledger of `shortcut:` comments to track as follow-ups in `factory/backlog.md` or GitHub Issues. |
 | **ponytail-help** | `/ponytail-help` | This reference card. |
 
 ## Deactivate
@@ -42,4 +42,4 @@ Say "stop ponytail" or "normal mode". Resume anytime with `/ponytail`.
 
 ## More
 
-Upstream docs + examples: https://github.com/DietrichGebert/ponytail
+Upstream docs + examples: https://github.com/DietrichGebert/ponytail/tree/4b36f09c2754e7663f93afe1ee8b79b684e59356

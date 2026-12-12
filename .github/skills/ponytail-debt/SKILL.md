@@ -1,6 +1,6 @@
 ---
 name: ponytail-debt
-description: Read-only audit of shortcut comment markers into a tracked debt ledger so deferred items can be drained into factory/backlog.md or GitHub Issues.
+description: Read-only audit of shortcut comment markers into a debt ledger for reporting deferred items to track as follow-ups in factory/backlog.md or GitHub Issues.
 ---
 
 > **Provenance:** Vendored from [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail) at pinned commit `4b36f09c2754e7663f93afe1ee8b79b684e59356` (MIT License; see `.github/skills/ponytail/LICENSE`). Adapted minimally for Erwin's guardrails.
@@ -11,10 +11,12 @@ can't quietly become permanent.
 
 ## Scan
 
-Grep the repo for comment markers, skipping `.git` and everything the
+Grep the repo from the repository root for comment markers, skipping `.git` and everything the
 `.gitignore` files ignore (dependencies, build output, caches, in any stack):
 
-`git grep --no-index --exclude-standard -nE '(#|//|/[*]) ?(shortcut|ponytail):'`  (add other comment prefixes if your stack uses them)
+`git -C "$(git rev-parse --show-toplevel)" grep --no-index --exclude-standard -nE '(#|//|/[*])[[:space:]]*(shortcut|ponytail):'`  (add other comment prefixes if your stack uses them)
+
+Check the command exit code: `0` means markers were found, `1` means zero matches (clean ledger), and any exit code `>1` is a scan failure (report the error and do not claim a clean ledger).
 
 If the user names their own marker word, grep for that word instead.
 
@@ -43,5 +45,6 @@ Reads and reports only, changes nothing. One-shot.
 
 ## Erwin Guardrails
 
-- Use this skill to audit and drain `shortcut:` comments and convert deferred items into `factory/backlog.md` or GitHub Issues.
-- Erwin's ban on committed `TODO`/`FIXME` comments (`AGENTS.md`, `factory/stages/GOALS.md` G6) remains strictly enforced; never introduce `TODO`/`FIXME` comments in committed code.
+- This skill strictly inspects and reports only; it never modifies code, `factory/backlog.md`, or GitHub Issues directly.
+- Any creation of `factory/backlog.md` entries or GitHub Issues, and any removal or resolution of `shortcut:` comments, must happen in a separate authorized follow-up through Erwin's normal isolated git worktree, PR, `./factory/bin/gate`, and 3-model review flow.
+- Erwin's ban on committed `TODO`/`FIXME` comments (`AGENTS.md`, `factory/stages/GOALS.md` G6) remains strictly enforced; never introduce `TODO`/`FIXME` comments or untracked `shortcut:` deferrals in committed code.

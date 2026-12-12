@@ -103,3 +103,5 @@ One-shot report, changes no code.
 
 - Operates strictly as a read-only diagnostic audit and never edits files directly.
 - Any follow-up fixes resulting from audit findings must go through Erwin's isolated git worktree, PR, `./factory/bin/gate`, and 3-model review workflow, and never touch `protected_paths` (`factory/checks.sh`, `factory/config.json`, `factory/bin/`, `.githooks/`).
+- In Erwin, an untracked `shortcut:` (or older `ponytail:`) comment missing a `factory/backlog.md` reference or GitHub Issue (`#<issue>`) is a finding, not a decision.
+- Even a tracked `shortcut:` comment exempts only the documented tradeoff itself -- never independently actionable correctness, security, data-loss, accessibility, or missing-required-test findings.
