@@ -26,7 +26,7 @@ All future local storage, parser, network, authentication, and cloud-contract im
 
 ### 1.3 Auth, Access Control & Protocol Attacks
 - **Broken access control / IDOR (`#40`–`#45`, `#72`):** Enforce deny-by-default server-side per-user and per-tenant authorization on every query and mutation.
-- **CSRF, OAuth & SSRF (`#40`, `#44`, `#45`, `#72`):** Enforce CSRF defenses, OAuth PKCE with cryptographic `state` validation, and strict backend SSRF protections: enforce outbound scheme/host allowlists, perform post-DNS-resolution IP validation blocking IPv4/IPv6 private, loopback, link-local, CGNAT (`100.64.0.0/10`, `fc00::/7`, `fe80::/10`), and cloud-metadata ranges, and either disable redirects or re-validate every redirect hop against the same allowlist and IP filter.
+- **CSRF, OAuth & SSRF (`#40`, `#44`, `#45`, `#72`):** Enforce CSRF defenses, OAuth PKCE with cryptographic `state` validation, and strict backend SSRF protections: enforce outbound scheme/host allowlists, perform post-DNS-resolution IP validation blocking IPv4/IPv6 private, loopback, link-local, CGNAT (`100.64.0.0/10`, `fc00::/7`, `fe80::/10`), and cloud-metadata ranges, ensure destination host/IP validation holds through the actual network connection (including retries and permitted redirects) so an unchecked second DNS resolution (DNS rebinding) cannot bypass the IP policy, and either disable redirects or re-validate every redirect hop against the same allowlist and IP filter.
 - **Replay & tampering (`#40`–`#42`):** Distinguish AEAD nonce uniqueness at encryption time from receiver-side replay detection (a previously valid ciphertext still authenticates). Bind record and version context in AEAD Additional Authenticated Data (AAD), enforce unique nonces/single-use tokens, require receivers to reject stale or duplicate state updates using authenticated freshness/version checks (consistent with [`docs/research/post-quantum-cloud-security.md`](research/post-quantum-cloud-security.md), `#15`), and reject protocol or key-epoch downgrades.
 - **Brute-force, credential stuffing & timing attacks:** Apply rate limiting, backoff/lockout, anti-enumeration responses, and constant-time comparison for all secrets, password hashes, and tokens.
 - **Session hijacking & fixation:** Generate tokens with a CSPRNG, rotate sessions on authentication/privilege changes, store tokens in native OS keystores on native targets (`android`, `ios`, `macos`, `linux`, `windows` — never plaintext preferences), avoid persisting reusable session secrets in script-readable browser storage (`localStorage`/`sessionStorage`) on `web` using a provider-neutral session mechanism, and support immediate server-side revocation.
@@ -47,9 +47,10 @@ Cloud account and sync architectures (`#40`, `#41`, `#42`, `#72`) must ensure th
 ### 2.1 Salted Unretrievable Password Hashing & Auth-Secret Separation
 - Never store plaintext or reversibly encrypted passwords.
 - Hash server-received authentication secrets with memory-hard salted **Argon2id** (`RFC 9106`) using a unique per-user CSPRNG salt (>= 16 bytes), versioned cost parameters, and constant-time verification. Use vetted `scrypt` only where Argon2id is unavailable.
-- **Auth-secret vs. Vault-KEK separation:** If a password or passphrase ever wraps a Data Encryption Key (DEK), the client **MUST NEVER** transmit the raw password or any KEK-deriving material to the server. Enforce either:
+- **Auth-secret vs. Vault-KEK separation:** If a password or passphrase ever wraps a Data Encryption Key (DEK), the client **MUST NEVER** transmit the raw password or any KEK-deriving material to the server. Enforce one of:
   1. An independent randomly generated 256-bit vault key decoupled from login authentication, **or**
-  2. Client-side domain-separated derivation (distinct KDF salts/domains for `AuthSecret` vs. `VaultKEK`) or a vetted PAKE (e.g., `OPAQUE` or `SRP`), while still hashing the server-received `AuthSecret` with salted `Argon2id` server-side.
+  2. Client-side domain-separated derivation (distinct KDF salts/domains for `AuthSecret` vs. `VaultKEK`), hashing the server-received `AuthSecret` with salted `Argon2id` server-side, **or**
+  3. A vetted PAKE (e.g., `OPAQUE` or `SRP`) storing only its vetted registration record with password hardening (e.g., `Argon2id` or the protocol's vetted memory-hard KDF), with no additional reusable authentication secret sent to the server and no vault-key derivation material exposed.
 
 ### 2.2 Client-Side AEAD Financial Data Encryption
 - Encrypt sensitive synced financial payloads client-side with 256-bit AEAD: **`XChaCha20-Poly1305` preferred** for offline-first multi-device writes; **`AES-256-GCM`** only where strict `(key, nonce)` uniqueness is guaranteed across devices, edits, retries, and restores.
@@ -74,7 +75,7 @@ Cloud account and sync architectures (`#40`, `#41`, `#42`, `#72`) must ensure th
 
 ### 3.1 Secure Password Reset & Zero-Knowledge Key Recovery (`#40`, `#72`)
 - Issue high-entropy CSPRNG, single-use, short-lived reset tokens stored **only as cryptographic hashes** and verified in constant time.
-- Rate-limit requests with anti-enumeration responses; consume tokens atomically, invalidate prior reset tokens, and **revoke all active sessions** upon reset.
+- Rate-limit requests with anti-enumeration responses; execute password reset in a single atomic transaction that verifies and consumes a still-current reset token, updates the credential, invalidates all remaining reset tokens, and **invalidates all pre-reset sessions**.
 - Preserve auth-secret vs. vault-KEK separation (§2.1) during reset and **never** use operator-recoverable vault-key escrow (including wrapped escrow). Account password reset does **not** restore vault access without a user-held recovery key or another authorized device; pair reset with user-held recovery (e.g., a high-entropy **Recovery Key** that re-wraps the DEK client-side), display clear UX warnings if the recovery key is lost, and allow cloud-vault re-provisioning to start a new vault **only after explicit user confirmation without erasing local data**.
 
 ### 3.2 Secure Email Change (`#40`, `#72`)
@@ -82,7 +83,7 @@ Cloud account and sync architectures (`#40`, `#41`, `#42`, `#72`) must ensure th
 - Verify ownership of the **new** email via a CSPRNG, single-use, short-lived **hashed** token strictly bound to `(user_id, pending_new_email)` (rate-limited, constant-time verify, anti-enumeration responses).
 - Invalidate prior pending email-change tokens whenever a new change is requested or canceled via the old-email security alert.
 - Send an immediate security notification and revocation alert to the **old** email address.
-- Apply the email update atomically after verification, cleanly refresh/revoke active sessions without exposing plaintext financial data, and decouple KDF salts and `key_id` identifiers from mutable email addresses.
+- Confirm and apply the email update in a single atomic transaction that verifies and consumes the still-current pending token alongside the address update (preventing races with replacement or cancellation), cleanly refresh/revoke active sessions without exposing plaintext financial data, and decouple KDF salts and `key_id` identifiers from mutable email addresses.
 
 ---
 
