@@ -90,14 +90,15 @@ void main() {
     });
 
     test(
-      'maps POSIX (EACCES/EPERM/EROFS) and Windows (ERROR_ACCESS_DENIED) codes '
-      'to StoragePermissionError',
+      'maps OS-specific permission errno codes accurately on POSIX and Windows',
       () async {
         final dir = await createTempDir();
 
-        for (final osCode in <int>[1, 5, 13, 19, 30]) {
+        // POSIX: EPERM (1), EACCES (13), EROFS (30) -> StoragePermissionError.
+        for (final osCode in <int>[1, 13, 30]) {
           final backend = FileStorageBackend(
             directory: dir,
+            isWindows: false,
             replaceFile: (File tempFile, String targetPath) async {
               throw FileSystemException(
                 'Permission denied',
@@ -106,10 +107,71 @@ void main() {
               );
             },
           );
-
           await expectLater(
             backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
             throwsA(isA<StoragePermissionError>()),
+            reason: 'POSIX code $osCode should map to StoragePermissionError',
+          );
+        }
+
+        // POSIX: EIO (5), ENODEV (19) -> StorageIoError (not permission).
+        for (final osCode in <int>[5, 19]) {
+          final backend = FileStorageBackend(
+            directory: dir,
+            isWindows: false,
+            replaceFile: (File tempFile, String targetPath) async {
+              throw FileSystemException(
+                'I/O error',
+                targetPath,
+                OSError('I/O', osCode),
+              );
+            },
+          );
+          await expectLater(
+            backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
+            throwsA(isA<StorageIoError>()),
+            reason: 'POSIX code $osCode should map to StorageIoError',
+          );
+        }
+
+        // Windows: ERROR_ACCESS_DENIED (5), ERROR_WRITE_PROTECT (19) -> StoragePermissionError.
+        for (final osCode in <int>[5, 19]) {
+          final backend = FileStorageBackend(
+            directory: dir,
+            isWindows: true,
+            replaceFile: (File tempFile, String targetPath) async {
+              throw FileSystemException(
+                'Access denied',
+                targetPath,
+                OSError('Denied', osCode),
+              );
+            },
+          );
+          await expectLater(
+            backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
+            throwsA(isA<StoragePermissionError>()),
+            reason: 'Windows code $osCode should map to StoragePermissionError',
+          );
+        }
+
+        // Windows: ERROR_INVALID_FUNCTION (1), ERROR_INVALID_DATA (13),
+        // ERROR_READ_FAULT (30) -> StorageIoError (not permission).
+        for (final osCode in <int>[1, 13, 30]) {
+          final backend = FileStorageBackend(
+            directory: dir,
+            isWindows: true,
+            replaceFile: (File tempFile, String targetPath) async {
+              throw FileSystemException(
+                'Read fault',
+                targetPath,
+                OSError('Fault', osCode),
+              );
+            },
+          );
+          await expectLater(
+            backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
+            throwsA(isA<StorageIoError>()),
+            reason: 'Windows code $osCode should map to StorageIoError',
           );
         }
       },
@@ -128,7 +190,7 @@ void main() {
       expect(await file.length(), 0);
     });
 
-    test('rejects path traversal, separators, control chars, and Windows reserved filenames', () async {
+    test('rejects path traversal, separators, colons, control chars, and Windows reserved filenames', () async {
       final dir = await createTempDir();
       const invalidNames = <String>[
         '',
@@ -137,6 +199,8 @@ void main() {
         '../escape.json',
         'sub/store.json',
         r'sub\store.json',
+        'C:store.json',
+        'store.json:ads',
         'store\x00.json',
         'CON',
         'nul.json',
@@ -166,8 +230,13 @@ void main() {
       try {
         await Link(linkPath).create(outsideFile.path);
       } on FileSystemException {
-        // Symlink creation may require elevated privileges on some Windows setups.
-        return;
+        if (Platform.isWindows) {
+          markTestSkipped(
+            'Symlink creation requires elevated privileges on Windows.',
+          );
+          return;
+        }
+        rethrow;
       }
 
       final backend = FileStorageBackend(directory: dir);
@@ -177,6 +246,94 @@ void main() {
         throwsA(isA<StorageIoError>()),
       );
       expect(await outsideFile.readAsString(), '{}');
+    });
+
+    test('rejects redirected symlinked parent directory on read and write', () async {
+      final root = await createTempDir();
+      final outsideDir = Directory(
+        '${root.path}${Platform.pathSeparator}outside',
+      );
+      await outsideDir.create();
+      final outsideFile = File(
+        '${outsideDir.path}${Platform.pathSeparator}${FileStorageBackend.defaultFileName}',
+      );
+      await outsideFile.writeAsString('{"outside":true}');
+
+      final symlinkDirPath =
+          '${root.path}${Platform.pathSeparator}redirected_parent';
+      try {
+        await Link(symlinkDirPath).create(outsideDir.path);
+      } on FileSystemException {
+        if (Platform.isWindows) {
+          markTestSkipped(
+            'Directory symlink creation requires elevated privileges on Windows.',
+          );
+          return;
+        }
+        rethrow;
+      }
+
+      final backend = FileStorageBackend(directory: Directory(symlinkDirPath));
+      await expectLater(backend.readRaw(), throwsA(isA<StorageIoError>()));
+      await expectLater(
+        backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
+        throwsA(isA<StorageIoError>()),
+      );
+      expect(await outsideFile.readAsString(), '{"outside":true}');
+    });
+
+    test('rejects non-regular directory at storage target path on read and write', () async {
+      final dir = await createTempDir();
+      final targetDir = Directory(
+        '${dir.path}${Platform.pathSeparator}${FileStorageBackend.defaultFileName}',
+      );
+      await targetDir.create();
+
+      final backend = FileStorageBackend(directory: dir);
+      await expectLater(backend.readRaw(), throwsA(isA<StorageIoError>()));
+      await expectLater(
+        backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
+        throwsA(isA<StorageIoError>()),
+      );
+      expect(await targetDir.exists(), isTrue);
+    });
+
+    test('failed directory lookup propagates StoragePermissionError instead of returning null or initializing fresh store', () async {
+      if (Platform.isWindows) {
+        markTestSkipped('POSIX chmod 000 permission test is POSIX-only.');
+        return;
+      }
+      // Skip if running as root where chmod 000 does not deny access.
+      final uidResult = await Process.run('id', <String>['-u']);
+      if (uidResult.stdout.toString().trim() == '0') {
+        markTestSkipped('Running as root bypasses chmod 000 checks.');
+        return;
+      }
+
+      final root = await createTempDir();
+      final lockedDir = Directory(
+        '${root.path}${Platform.pathSeparator}locked',
+      );
+      await lockedDir.create();
+      addTearDown(() async {
+        await Process.run('chmod', <String>['700', lockedDir.path]);
+      });
+
+      final chmodResult = await Process.run('chmod', <String>[
+        '000',
+        lockedDir.path,
+      ]);
+      expect(chmodResult.exitCode, 0);
+
+      final backend = FileStorageBackend(directory: lockedDir);
+      await expectLater(
+        backend.readRaw(),
+        throwsA(isA<StoragePermissionError>()),
+      );
+
+      final store = LocalStore(backend: backend);
+      await expectLater(store.open(), throwsA(isA<StoragePermissionError>()));
+      expect(store.isOpen, isFalse);
     });
   });
 }

@@ -8,7 +8,7 @@ Erwin is a Flutter application under `app/` built with an AI-first Software Fact
 
 ```
 lib/
-  main.dart                 Entrypoint (calls runApp(const ErwinApp()))
+  main.dart                 Entrypoint (initializes AppStorage.platformDefault(), awaits tryOpen(), calls runApp(ErwinApp(storage: storage)))
   app.dart                  Root MaterialApp shell and routing setup
   core/
     domain/                 Immutable pure-Dart financial primitives (Money, CurrencyCode, EntityId, LocalDate, PeriodInterval)

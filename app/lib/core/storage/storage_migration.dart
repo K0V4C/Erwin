@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'storage_error.dart';
 import 'storage_snapshot.dart';
 
@@ -122,7 +124,7 @@ final class StorageMigration {
 
   final int fromVersion;
   final int toVersion;
-  final void Function(StorageTransaction tx) migrate;
+  final FutureOr<void> Function(StorageTransaction tx) migrate;
 }
 
 /// Validates and executes ordered forward schema migrations on an isolated
@@ -148,11 +150,11 @@ final class StorageMigrationRunner {
     return indexed;
   }
 
-  StorageSnapshot migrate({
+  Future<StorageSnapshot> migrate({
     required StorageSnapshot snapshot,
     required int targetSchemaVersion,
     required DateTime Function() now,
-  }) {
+  }) async {
     if (snapshot.schemaVersion == targetSchemaVersion) {
       return snapshot;
     }
@@ -179,7 +181,7 @@ final class StorageMigrationRunner {
 
       final tx = DraftStorageTransaction(draftCollections);
       try {
-        step.migrate(tx);
+        await step.migrate(tx);
       } on StorageMigrationError {
         rethrow;
       } on Object catch (error) {

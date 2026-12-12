@@ -66,10 +66,6 @@ final class AppStorage {
     );
   }
 
-  KeyValueRepository keyValueRepository({required String collection}) {
-    return LocalKeyValueRepository(store: store, collection: collection);
-  }
-
   Future<void> open() async {
     await store.open();
     _startupError = null;

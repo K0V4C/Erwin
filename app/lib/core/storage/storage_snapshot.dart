@@ -11,6 +11,7 @@ const int kMaxJsonNestingDepth = 32;
 const int kMaxStoragePayloadBytes = 32 * 1024 * 1024;
 
 final RegExp _collectionNamePattern = RegExp(r'^[a-z][a-z0-9_]{0,63}$');
+final RegExp _positiveIntegerTokenPattern = RegExp(r'^[1-9][0-9]*$');
 
 const Set<String> _windowsReservedDeviceNames = <String>{
   'CON',
@@ -85,11 +86,12 @@ void validateStorageFileName(String fileName) {
       fileName == '..' ||
       fileName.contains('..') ||
       fileName.contains('/') ||
-      fileName.contains('\\')) {
+      fileName.contains('\\') ||
+      fileName.contains(':')) {
     throw ArgumentError.value(
       fileName,
       'fileName',
-      'Storage file name must not contain path separators or traversal segments.',
+      'Storage file name must not contain path separators, colons, or traversal segments.',
     );
   }
   if (fileName.trim() != fileName || fileName.endsWith('.')) {
@@ -223,22 +225,21 @@ final class StorageSnapshot {
   final DateTime updatedAtUtc;
   final Map<String, Map<String, Map<String, Object?>>> collections;
 
-  StorageSnapshot deepCopy({int? schemaVersion, DateTime? updatedAtUtc}) {
-    return StorageSnapshot(
-      schemaVersion: schemaVersion ?? this.schemaVersion,
-      updatedAtUtc: (updatedAtUtc ?? this.updatedAtUtc).toUtc(),
-      collections: collections,
-    );
-  }
-
-  Uint8List encode() {
+  Uint8List encode({int maxPayloadBytes = kMaxStoragePayloadBytes}) {
     final envelope = <String, Object?>{
       'format': kStorageEnvelopeFormat,
       'schemaVersion': schemaVersion,
       'updatedAtUtc': updatedAtUtc.toUtc().toIso8601String(),
       'collections': collections,
     };
-    return Uint8List.fromList(utf8.encode(jsonEncode(envelope)));
+    final bytes = Uint8List.fromList(utf8.encode(jsonEncode(envelope)));
+    if (bytes.length > maxPayloadBytes) {
+      throw const StorageIoError(
+        'Encoded store snapshot exceeds maximum allowed payload size.',
+        operation: 'write',
+      );
+    }
+    return bytes;
   }
 
   /// Decodes and validates a persisted UTF-8 JSON envelope.
@@ -249,11 +250,12 @@ final class StorageSnapshot {
   static StorageSnapshot decode(
     Uint8List bytes, {
     required int maxSupportedSchemaVersion,
+    int maxPayloadBytes = kMaxStoragePayloadBytes,
   }) {
     if (bytes.isEmpty) {
       throw const StorageCorruptionError('Persisted store is empty.');
     }
-    if (bytes.length > kMaxStoragePayloadBytes) {
+    if (bytes.length > maxPayloadBytes) {
       throw const StorageCorruptionError(
         'Persisted store exceeds maximum allowed payload size.',
       );
@@ -291,8 +293,12 @@ final class StorageSnapshot {
       );
     }
 
+    final schemaVersionToken = _extractTopLevelSchemaVersionToken(text);
     final rawVersion = decoded['schemaVersion'];
-    if (rawVersion is! int || rawVersion < 1) {
+    if (schemaVersionToken == null ||
+        !_positiveIntegerTokenPattern.hasMatch(schemaVersionToken) ||
+        rawVersion is! int ||
+        rawVersion < 1) {
       throw const StorageCorruptionError(
         'Persisted store has an invalid schemaVersion.',
       );
@@ -390,4 +396,135 @@ final class StorageSnapshot {
       collections: validatedCollections,
     );
   }
+}
+
+/// Extracts the raw JSON value token for the top-level `"schemaVersion"` field
+/// from syntactically valid JSON object text so dart2js/Web rejects decimal or
+/// exponent tokens (`1.0`, `1e0`) identically to native Dart.
+String? _extractTopLevelSchemaVersionToken(String text) {
+  final length = text.length;
+  var pos = _skipJsonWhitespace(text, 0);
+  if (pos >= length || text.codeUnitAt(pos) != 0x7b) {
+    return null;
+  }
+  pos = _skipJsonWhitespace(text, pos + 1);
+  if (pos < length && text.codeUnitAt(pos) == 0x7d) {
+    return null;
+  }
+
+  String? token;
+  while (pos < length) {
+    if (text.codeUnitAt(pos) != 0x22) {
+      return null;
+    }
+    final keyEnd = _scanJsonStringEnd(text, pos);
+    if (keyEnd < 0) {
+      return null;
+    }
+    final key = jsonDecode(text.substring(pos, keyEnd));
+    pos = _skipJsonWhitespace(text, keyEnd);
+    if (pos >= length || text.codeUnitAt(pos) != 0x3a) {
+      return null;
+    }
+    pos = _skipJsonWhitespace(text, pos + 1);
+    final valueStart = pos;
+    pos = _scanJsonValueEnd(text, pos);
+    if (pos < 0) {
+      return null;
+    }
+    if (key == 'schemaVersion') {
+      token = text.substring(valueStart, pos);
+    }
+    pos = _skipJsonWhitespace(text, pos);
+    if (pos >= length) {
+      return null;
+    }
+    final next = text.codeUnitAt(pos);
+    if (next == 0x7d) {
+      break;
+    }
+    if (next != 0x2c) {
+      return null;
+    }
+    pos = _skipJsonWhitespace(text, pos + 1);
+  }
+  return token;
+}
+
+int _skipJsonWhitespace(String text, int start) {
+  var pos = start;
+  while (pos < text.length) {
+    final c = text.codeUnitAt(pos);
+    if (c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d) {
+      pos++;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
+int _scanJsonStringEnd(String text, int start) {
+  var pos = start + 1;
+  while (pos < text.length) {
+    final c = text.codeUnitAt(pos);
+    if (c == 0x5c) {
+      pos += 2;
+      continue;
+    }
+    if (c == 0x22) {
+      return pos + 1;
+    }
+    pos++;
+  }
+  return -1;
+}
+
+int _scanJsonValueEnd(String text, int start) {
+  if (start >= text.length) {
+    return -1;
+  }
+  final first = text.codeUnitAt(start);
+  if (first == 0x22) {
+    return _scanJsonStringEnd(text, start);
+  }
+  if (first == 0x7b || first == 0x5b) {
+    var depth = 0;
+    var pos = start;
+    while (pos < text.length) {
+      final c = text.codeUnitAt(pos);
+      if (c == 0x22) {
+        pos = _scanJsonStringEnd(text, pos);
+        if (pos < 0) {
+          return -1;
+        }
+        continue;
+      }
+      if (c == 0x7b || c == 0x5b) {
+        depth++;
+      } else if (c == 0x7d || c == 0x5d) {
+        depth--;
+        if (depth == 0) {
+          return pos + 1;
+        }
+      }
+      pos++;
+    }
+    return -1;
+  }
+  var pos = start;
+  while (pos < text.length) {
+    final c = text.codeUnitAt(pos);
+    if (c == 0x20 ||
+        c == 0x09 ||
+        c == 0x0a ||
+        c == 0x0d ||
+        c == 0x2c ||
+        c == 0x7d ||
+        c == 0x5d) {
+      return pos;
+    }
+    pos++;
+  }
+  return pos;
 }

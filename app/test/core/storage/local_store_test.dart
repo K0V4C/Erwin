@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -288,6 +289,130 @@ void main() {
         throwsArgumentError,
       );
     });
+
+    test('async migration steps are awaited strictly in order', () async {
+      final backend = InMemoryStorageBackend();
+      final v1Store = LocalStore(backend: backend, targetSchemaVersion: 1);
+      await v1Store.open();
+      await v1Store.put('accounts', 'a1', <String, Object?>{'v': 1});
+      await v1Store.close();
+
+      final step1Gate = Completer<void>();
+      final events = <String>[];
+
+      final v3Store = LocalStore(
+        backend: backend,
+        targetSchemaVersion: 3,
+        migrations: <StorageMigration>[
+          StorageMigration(
+            fromVersion: 1,
+            toVersion: 2,
+            migrate: (StorageTransaction tx) async {
+              events.add('1->2:start');
+              await step1Gate.future;
+              tx.put('accounts', 'a1', <String, Object?>{'v': 2});
+              events.add('1->2:end');
+            },
+          ),
+          StorageMigration(
+            fromVersion: 2,
+            toVersion: 3,
+            migrate: (StorageTransaction tx) {
+              events.add('2->3');
+              final current = tx.get('accounts', 'a1')!['v']! as int;
+              expect(current, 2);
+              tx.put('accounts', 'a1', <String, Object?>{'v': 3});
+            },
+          ),
+        ],
+      );
+
+      final openFuture = v3Store.open();
+      await Future<void>.delayed(Duration.zero);
+      expect(events, <String>['1->2:start']);
+      step1Gate.complete();
+
+      await openFuture;
+      expect(events, <String>['1->2:start', '1->2:end', '2->3']);
+      expect(v3Store.schemaVersion, 3);
+      expect((await v3Store.get('accounts', 'a1'))!['v'], 3);
+    });
+
+    test('async migration failure after suspension preserves original bytes '
+        'and leaves store unopened', () async {
+      final backend = InMemoryStorageBackend();
+      final v1Store = LocalStore(backend: backend, targetSchemaVersion: 1);
+      await v1Store.open();
+      await v1Store.put('accounts', 'a1', <String, Object?>{'v': 1});
+      await v1Store.close();
+      final beforeBytes = backend.rawBytesSnapshot!;
+
+      final v2Store = LocalStore(
+        backend: backend,
+        targetSchemaVersion: 2,
+        migrations: <StorageMigration>[
+          StorageMigration(
+            fromVersion: 1,
+            toVersion: 2,
+            migrate: (StorageTransaction tx) async {
+              tx.put('accounts', 'a1', <String, Object?>{'v': 99});
+              await Future<void>.delayed(Duration.zero);
+              throw StateError('async failure after suspension');
+            },
+          ),
+        ],
+      );
+
+      await expectLater(
+        v2Store.open(),
+        throwsA(
+          isA<StorageMigrationError>()
+              .having((StorageMigrationError e) => e.fromVersion, 'from', 1)
+              .having((StorageMigrationError e) => e.toVersion, 'to', 2),
+        ),
+      );
+      expect(v2Store.isOpen, isFalse);
+      expect(backend.rawBytesSnapshot, equals(beforeBytes));
+    });
+
+    test(
+      're-entrant call into LocalStore during migration fails safely',
+      () async {
+        final backend = InMemoryStorageBackend();
+        final v1Store = LocalStore(backend: backend, targetSchemaVersion: 1);
+        await v1Store.open();
+        await v1Store.close();
+        final beforeBytes = backend.rawBytesSnapshot!;
+
+        late final LocalStore v2Store;
+        v2Store = LocalStore(
+          backend: backend,
+          targetSchemaVersion: 2,
+          migrations: <StorageMigration>[
+            StorageMigration(
+              fromVersion: 1,
+              toVersion: 2,
+              migrate: (StorageTransaction tx) async {
+                await v2Store.get('accounts', 'a1');
+              },
+            ),
+          ],
+        );
+
+        await expectLater(
+          v2Store.open(),
+          throwsA(
+            isA<StorageMigrationError>().having(
+              (StorageMigrationError e) => e.cause,
+              'cause',
+              isA<StorageStateError>(),
+            ),
+          ),
+        );
+        expect(v2Store.isOpen, isFalse);
+        expect(backend.rawBytesSnapshot, equals(beforeBytes));
+      },
+    );
   });
 
   group('LocalStore transactions & concurrency', () {
@@ -355,24 +480,126 @@ void main() {
       expect(inner.rawBytesSnapshot, equals(committedBytes));
     });
 
-    test('concurrent async transactions serialize in FIFO order without lost updates', () async {
+    test('concurrent async transactions serialize in exact FIFO enqueue order '
+        'without lost updates', () async {
       final store = LocalStore.inMemory();
       await store.open();
-      await store.put('counters', 'c1', <String, Object?>{'value': 0});
+      await store.put('log', 'seq', <String, Object?>{'entries': <Object?>[]});
 
       final futures = List<Future<void>>.generate(10, (int index) {
         return store.transaction<void>((StorageTransaction tx) async {
-          final current = (tx.get('counters', 'c1')!['value']! as int);
-          await Future<void>.delayed(
-            Duration(milliseconds: index.isEven ? 2 : 0),
+          final entries = List<Object?>.from(
+            tx.get('log', 'seq')!['entries']! as List<Object?>,
           );
-          tx.put('counters', 'c1', <String, Object?>{'value': current + 1});
+          // Give earlier tasks longer delays so out-of-order execution would fail.
+          await Future<void>.delayed(Duration(milliseconds: (10 - index) % 4));
+          entries.add('op$index');
+          tx.put('log', 'seq', <String, Object?>{'entries': entries});
         });
       });
 
       await Future.wait<void>(futures);
-      expect((await store.get('counters', 'c1'))!['value'], 10);
+      final stored = await store.get('log', 'seq');
+      expect(stored!['entries'], List<String>.generate(10, (int i) => 'op$i'));
     });
+
+    test(
+      'queued close() runs after prior writes and rejects subsequent writes',
+      () async {
+        final backend = InMemoryStorageBackend();
+        final store = LocalStore(backend: backend);
+        await store.open();
+
+        final writeGate = Completer<void>();
+        final beforeClose = store.transaction<void>((
+          StorageTransaction tx,
+        ) async {
+          await writeGate.future;
+          tx.put('accounts', 'a1', <String, Object?>{'balance': 42});
+        });
+        final closeFuture = store.close();
+        final afterClose = store.put('accounts', 'a2', <String, Object?>{
+          'balance': 99,
+        });
+
+        writeGate.complete();
+        await beforeClose;
+        await closeFuture;
+        await expectLater(afterClose, throwsA(isA<StorageStateError>()));
+        expect(store.isClosed, isTrue);
+
+        final reopened = LocalStore(backend: backend);
+        await reopened.open();
+        expect((await reopened.get('accounts', 'a1'))!['balance'], 42);
+        expect(await reopened.get('accounts', 'a2'), isNull);
+      },
+    );
+
+    test(
+      'symmetric payload cap accepts writes at the boundary and rejects '
+      'oversized commits without mutating persisted or in-memory state',
+      () async {
+        final inner = InMemoryStorageBackend();
+        final backend = _FailingStorageBackend(inner);
+        final fixedNow = DateTime.utc(2026, 12, 12, 18, 0);
+
+        // Compute exact serialized byte length for an accepted payload.
+        final baselineSnapshot = StorageSnapshot(
+          schemaVersion: 1,
+          updatedAtUtc: fixedNow,
+          collections: <String, Map<String, Map<String, Object?>>>{
+            'notes': <String, Map<String, Object?>>{
+              'n1': <String, Object?>{'text': 'exact-fit-payload'},
+            },
+          },
+        );
+        final exactLimit = baselineSnapshot.encode().length;
+
+        final store = LocalStore(
+          backend: backend,
+          now: () => fixedNow,
+          maxPayloadBytes: exactLimit,
+        );
+        await store.open();
+        await store.put('notes', 'n1', <String, Object?>{
+          'text': 'exact-fit-payload',
+        });
+
+        final bytesAtBoundary = inner.rawBytesSnapshot!;
+        expect(bytesAtBoundary.length, exactLimit);
+        final writesBeforeOverflow = backend.writeCount;
+
+        // 1 byte over the limit must fail before calling writeRaw.
+        await expectLater(
+          store.put('notes', 'n1', <String, Object?>{
+            'text': 'exact-fit-payload!',
+          }),
+          throwsA(
+            isA<StorageIoError>().having(
+              (StorageIoError e) => e.toString(),
+              'toString',
+              isNot(contains('exact-fit-payload!')),
+            ),
+          ),
+        );
+        expect(backend.writeCount, writesBeforeOverflow);
+        expect(inner.rawBytesSnapshot, equals(bytesAtBoundary));
+        expect((await store.get('notes', 'n1'))!['text'], 'exact-fit-payload');
+        await store.close();
+
+        // Reopening with the same limit succeeds and preserves boundary data.
+        final reopened = LocalStore(
+          backend: inner,
+          now: () => fixedNow,
+          maxPayloadBytes: exactLimit,
+        );
+        await reopened.open();
+        expect(
+          (await reopened.get('notes', 'n1'))!['text'],
+          'exact-fit-payload',
+        );
+      },
+    );
 
     test('nested transaction fails fast with StorageStateError', () async {
       final store = LocalStore.inMemory();
@@ -411,6 +638,18 @@ void main() {
             'updatedAtUtc': '2026-12-12T18:00:00.000Z',
             'collections': <String, Object?>{},
           }),
+        ),
+      ),
+      'decimal schemaVersion (1.0)': Uint8List.fromList(
+        utf8.encode(
+          '{"format":"erwin.local_store","schemaVersion":1.0,'
+          '"updatedAtUtc":"2026-12-12T18:00:00.000Z","collections":{}}',
+        ),
+      ),
+      'exponent schemaVersion (1e0)': Uint8List.fromList(
+        utf8.encode(
+          '{"format":"erwin.local_store","schemaVersion":1e0,'
+          '"updatedAtUtc":"2026-12-12T18:00:00.000Z","collections":{}}',
         ),
       ),
       'invalid updatedAtUtc': Uint8List.fromList(
@@ -590,5 +829,22 @@ void main() {
         }
       },
     );
+
+    test('nested record containing decimal schemaVersion field opens cleanly '
+        'when top-level schemaVersion is an integer token', () async {
+      final rawBytes = Uint8List.fromList(
+        utf8.encode(
+          '{"collections":{"notes":{"n1":{"schemaVersion":1.0,"note":"ok"}}},'
+          '"format":"erwin.local_store","schemaVersion":1,'
+          '"updatedAtUtc":"2026-12-12T18:00:00.000Z"}',
+        ),
+      );
+      final backend = InMemoryStorageBackend(initialBytes: rawBytes);
+      final store = LocalStore(backend: backend);
+
+      await store.open();
+      expect(store.schemaVersion, 1);
+      expect((await store.get('notes', 'n1'))!['note'], 'ok');
+    });
   });
 }

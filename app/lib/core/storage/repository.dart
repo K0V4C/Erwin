@@ -77,13 +77,12 @@ final class LocalEntityRepository<T> implements EntityRepository<T> {
   @override
   Future<void> saveAll(Map<EntityId, T> entities) async {
     if (entities.isEmpty) {
+      await _store.transaction<void>((_) {});
       return;
     }
     final encodedEntries = <String, Map<String, Object?>>{};
     for (final entry in entities.entries) {
-      encodedEntries[entry.key.value] = cloneJsonRecord(
-        _codec.toJson(entry.value),
-      );
+      encodedEntries[entry.key.value] = _codec.toJson(entry.value);
     }
     await _store.transaction<void>((StorageTransaction tx) {
       for (final entry in encodedEntries.entries) {

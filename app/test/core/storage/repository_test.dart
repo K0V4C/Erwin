@@ -158,6 +158,37 @@ void main() {
       },
     );
 
+    test(
+      'saveAll({}) enforces store lifecycle state without writing',
+      () async {
+        final inner = InMemoryStorageBackend();
+        final backend = _FailNextWriteBackend(inner);
+        final store = LocalStore(backend: backend);
+        final repo = LocalEntityRepository<_ExpenseRecord>(
+          store: store,
+          collection: 'expenses',
+          codec: const _ExpenseCodec(),
+        );
+
+        // Unopened store must throw StorageStateError even for empty map.
+        await expectLater(
+          repo.saveAll(<EntityId, _ExpenseRecord>{}),
+          throwsA(isA<StorageStateError>()),
+        );
+
+        await store.open();
+        backend.failNextWrite = true;
+        // Open store performs zero writes for empty map.
+        await repo.saveAll(<EntityId, _ExpenseRecord>{});
+
+        await store.close();
+        await expectLater(
+          repo.saveAll(<EntityId, _ExpenseRecord>{}),
+          throwsA(isA<StorageStateError>()),
+        );
+      },
+    );
+
     test('record-level corruption throws StorageCorruptionError without deleting record', () async {
       final store = LocalStore.inMemory();
       await store.open();

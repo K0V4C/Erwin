@@ -2,9 +2,23 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:erwin/app.dart';
+import 'package:erwin/core/domain/domain.dart';
+import 'package:erwin/core/navigation/navigation.dart';
 import 'package:erwin/core/storage/storage.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+final class _LabelCodec implements EntityCodec<String> {
+  const _LabelCodec();
+
+  @override
+  Map<String, Object?> toJson(String entity) => <String, Object?>{
+    'label': entity,
+  };
+
+  @override
+  String fromJson(Map<String, Object?> json) => json['label']! as String;
+}
 
 void main() {
   group('StorageScope & AppStorage widget integration', () {
@@ -15,25 +29,26 @@ void main() {
         await storage.open();
         addTearDown(storage.close);
 
-        AppStorage? captured;
-        await tester.pumpWidget(
-          StorageScope(
-            storage: storage,
-            child: Builder(
-              builder: (BuildContext context) {
-                captured = StorageScope.of(context);
-                return const SizedBox.shrink();
-              },
-            ),
-          ),
-        );
+        await tester.pumpWidget(ErwinApp(storage: storage));
 
-        expect(captured, same(storage));
-        expect(captured!.isReady, isTrue);
-        await captured!.settings.set('ui', <String, Object?>{'theme': 'dark'});
+        final shellElement = tester.element(find.byType(ErwinNavigationShell));
+        final resolved = StorageScope.of(shellElement);
+
+        expect(resolved, same(storage));
+        expect(resolved.isReady, isTrue);
+
+        await resolved.settings.set('ui', <String, Object?>{'theme': 'dark'});
         expect(await storage.settings.get('ui'), <String, Object?>{
           'theme': 'dark',
         });
+
+        final repo = resolved.entityRepository<String>(
+          collection: 'labels',
+          codec: const _LabelCodec(),
+        );
+        final id = EntityId.generate();
+        await repo.save(id, 'Savings');
+        expect(await repo.getById(id), 'Savings');
       },
     );
 

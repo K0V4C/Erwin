@@ -9,20 +9,33 @@ enum _StoreLifecycle { unopened, open, closed }
 
 /// Offline-first, versioned local persistence engine with deterministic
 /// forward schema migrations and atomic transaction commits.
+///
+/// Async operations are serialized in FIFO order per [LocalStore] instance.
+/// Atomic file replacement does not coordinate concurrent writers across
+/// independent store instances, OS processes, or browser tabs.
 final class LocalStore {
   LocalStore({
     required this._backend,
     int targetSchemaVersion = kCurrentStorageSchemaVersion,
     List<StorageMigration> migrations = const <StorageMigration>[],
     DateTime Function()? now,
+    int maxPayloadBytes = kMaxStoragePayloadBytes,
   }) : _targetSchemaVersion = targetSchemaVersion,
        _migrationRunner = StorageMigrationRunner(migrations),
-       _now = now ?? _defaultNow {
+       _now = now ?? _defaultNow,
+       _maxPayloadBytes = maxPayloadBytes {
     if (targetSchemaVersion < 1) {
       throw ArgumentError.value(
         targetSchemaVersion,
         'targetSchemaVersion',
         'Target schema version must be >= 1.',
+      );
+    }
+    if (maxPayloadBytes < 1) {
+      throw ArgumentError.value(
+        maxPayloadBytes,
+        'maxPayloadBytes',
+        'Maximum payload bytes must be >= 1.',
       );
     }
   }
@@ -33,12 +46,14 @@ final class LocalStore {
     List<StorageMigration> migrations = const <StorageMigration>[],
     InMemoryStorageBackend? backend,
     DateTime Function()? now,
+    int maxPayloadBytes = kMaxStoragePayloadBytes,
   }) {
     return LocalStore(
       backend: backend ?? InMemoryStorageBackend(),
       targetSchemaVersion: targetSchemaVersion,
       migrations: migrations,
       now: now,
+      maxPayloadBytes: maxPayloadBytes,
     );
   }
 
@@ -48,6 +63,7 @@ final class LocalStore {
   final int _targetSchemaVersion;
   final StorageMigrationRunner _migrationRunner;
   final DateTime Function() _now;
+  final int _maxPayloadBytes;
   final Object _txZoneKey = Object();
 
   _StoreLifecycle _lifecycle = _StoreLifecycle.unopened;
@@ -57,8 +73,6 @@ final class LocalStore {
   bool get isOpen => _lifecycle == _StoreLifecycle.open;
 
   bool get isClosed => _lifecycle == _StoreLifecycle.closed;
-
-  int get targetSchemaVersion => _targetSchemaVersion;
 
   int? get schemaVersion => _snapshot?.schemaVersion;
 
@@ -81,7 +95,9 @@ final class LocalStore {
           schemaVersion: _targetSchemaVersion,
           updatedAtUtc: _now().toUtc(),
         );
-        await _backend.writeRaw(fresh.encode());
+        await _backend.writeRaw(
+          fresh.encode(maxPayloadBytes: _maxPayloadBytes),
+        );
         _snapshot = fresh;
         _lifecycle = _StoreLifecycle.open;
         return;
@@ -90,23 +106,21 @@ final class LocalStore {
       final decoded = StorageSnapshot.decode(
         raw,
         maxSupportedSchemaVersion: _targetSchemaVersion,
+        maxPayloadBytes: _maxPayloadBytes,
       );
 
       if (decoded.schemaVersion < _targetSchemaVersion) {
-        final migrated = _migrationRunner.migrate(
-          snapshot: decoded,
-          targetSchemaVersion: _targetSchemaVersion,
-          now: _now,
+        final migrated = await runZoned<Future<StorageSnapshot>>(
+          () => _migrationRunner.migrate(
+            snapshot: decoded,
+            targetSchemaVersion: _targetSchemaVersion,
+            now: _now,
+          ),
+          zoneValues: <Object, Object?>{_txZoneKey: true},
         );
         try {
-          await _backend.writeRaw(migrated.encode());
-        } on StorageError catch (error) {
-          throw StorageMigrationError(
-            'Failed to commit migrated store snapshot.',
-            fromVersion: decoded.schemaVersion,
-            toVersion: _targetSchemaVersion,
-            cause: error,
-          );
+          final encoded = migrated.encode(maxPayloadBytes: _maxPayloadBytes);
+          await _backend.writeRaw(encoded);
         } on Object catch (error) {
           throw StorageMigrationError(
             'Failed to commit migrated store snapshot.',
@@ -202,7 +216,8 @@ final class LocalStore {
         updatedAtUtc: _now().toUtc(),
         collections: draftCollections,
       );
-      await _backend.writeRaw(nextSnapshot.encode());
+      final encoded = nextSnapshot.encode(maxPayloadBytes: _maxPayloadBytes);
+      await _backend.writeRaw(encoded);
       _snapshot = nextSnapshot;
       return result;
     });
