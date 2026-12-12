@@ -279,7 +279,7 @@ class PrMonitorSkillTests(unittest.TestCase):
         self.call_log = self.work_dir / "calls.jsonl"
 
     def _run_snapshot(
-        self, fixture: dict, state_file: Path | None = None
+        self, fixture: dict, state_file: Path | None = None, extra_env: dict[str, str] | None = None
     ) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
         fixture_path = self.work_dir / "fixture.json"
         fixture_path.write_text(json.dumps(fixture, ensure_ascii=False), encoding="utf-8")
@@ -291,6 +291,8 @@ class PrMonitorSkillTests(unittest.TestCase):
         env["PR_MONITOR_CALL_LOG"] = str(self.call_log)
         env["PR_MONITOR_GH_CMD"] = json.dumps([sys.executable, str(self.gh_stub)])
         env["PR_MONITOR_GIT_CMD"] = json.dumps([sys.executable, str(self.git_stub)])
+        if extra_env:
+            env.update(extra_env)
         cmd = [sys.executable, "-", str(self.work_dir)]
         if state_file is not None:
             cmd.extend(["--state-file", str(state_file)])
@@ -311,10 +313,12 @@ class PrMonitorSkillTests(unittest.TestCase):
         return res, calls
 
     def test_snapshot_detects_change_when_only_issue_101_changes_and_persists_state(self) -> None:
-        state_path = self.work_dir / "state.json"
+        state_path = self.work_dir / "nested-state" / "state.json"
         fixture = build_base_fixture(num_issues=101, num_prs=1)
         fixture["issues"][0]["labels"] = [{"name": "café-🚀"}]
-        res_before, calls_before = self._run_snapshot(fixture, state_file=state_path)
+        res_before, calls_before = self._run_snapshot(
+            fixture, state_file=state_path, extra_env={"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0"}
+        )
         self.assertEqual(res_before.returncode, 0, msg=res_before.stderr)
         digest_before = res_before.stdout.strip()
         self.assertEqual(len(digest_before), 64)
@@ -383,10 +387,15 @@ class PrMonitorSkillTests(unittest.TestCase):
             }
             for i in range(1, 102)
         ]
-        fixture["pr_gql"]["1"]["reviewThreads"] = [{"id": "PRRT_1", "isResolved": False}]
+        fixture["pr_gql"]["1"]["reviewThreads"] = [
+            {"id": f"PRRT_{i}", "isResolved": False} for i in range(1, 102)
+        ]
         fixture["thread_comments"]["PRRT_1"] = [
             {"databaseId": 1000 + i, "updatedAt": "2026-12-01T00:00:00Z", "author": {"login": "TeodorDjelic"}}
             for i in range(1, 102)
+        ]
+        fixture["thread_comments"]["PRRT_101"] = [
+            {"databaseId": 9101, "updatedAt": "2026-12-01T00:00:00Z", "author": {"login": "TeodorDjelic"}}
         ]
         fixture["commit_checks"]["head-sha-1"] = [
             {
@@ -404,7 +413,8 @@ class PrMonitorSkillTests(unittest.TestCase):
         digest_base = res_base.stdout.strip()
         self.assertTrue(any("c=100" in c["args"] and "tid=PRRT_1" in c["args"] for c in calls_base))
         self.assertTrue(any("c=100" in c["args"] and "oid=head-sha-1" in c["args"] for c in calls_base))
-        self.assertEqual(sum(1 for c in calls_base if "c=100" in c["args"] and "n=1" in c["args"]), 2)
+        # reviews, top-level comments, and outer reviewThreads each fetch page 2 (c=100) for n=1
+        self.assertEqual(sum(1 for c in calls_base if "c=100" in c["args"] and "n=1" in c["args"]), 3)
 
         fixture["thread_comments"]["PRRT_1"][100]["updatedAt"] = "2026-12-03T12:00:00Z"
         res_thread_changed, _ = self._run_snapshot(fixture)
@@ -412,11 +422,17 @@ class PrMonitorSkillTests(unittest.TestCase):
         digest_thread_changed = res_thread_changed.stdout.strip()
         self.assertNotEqual(digest_base, digest_thread_changed)
 
+        fixture["pr_gql"]["1"]["reviewThreads"][100]["isResolved"] = True
+        res_thread_101_changed, _ = self._run_snapshot(fixture)
+        self.assertEqual(res_thread_101_changed.returncode, 0, msg=res_thread_101_changed.stderr)
+        digest_thread_101_changed = res_thread_101_changed.stdout.strip()
+        self.assertNotEqual(digest_thread_changed, digest_thread_101_changed)
+
         fixture["pr_gql"]["1"]["reviews"][100]["state"] = "APPROVED"
         res_review_changed, _ = self._run_snapshot(fixture)
         self.assertEqual(res_review_changed.returncode, 0, msg=res_review_changed.stderr)
         digest_review_changed = res_review_changed.stdout.strip()
-        self.assertNotEqual(digest_thread_changed, digest_review_changed)
+        self.assertNotEqual(digest_thread_101_changed, digest_review_changed)
 
         fixture["pr_gql"]["1"]["comments"][100]["updatedAt"] = "2026-12-04T09:00:00Z"
         res_top_comment_changed, _ = self._run_snapshot(fixture)
@@ -443,11 +459,22 @@ class PrMonitorSkillTests(unittest.TestCase):
         self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], prior_hash)
 
         fixture_mid_push = build_base_fixture(num_issues=2, num_prs=1)
+        fixture_mid_push["pr_gql"]["1"]["reviews"] = [
+            {
+                "id": f"PRR_{i}",
+                "state": "COMMENTED",
+                "submittedAt": "2026-12-01T00:00:00Z",
+                "updatedAt": "2026-12-01T00:00:00Z",
+                "author": {"login": "TeodorDjelic"},
+                "commit": {"oid": "head-sha-1"},
+            }
+            for i in range(1, 102)
+        ]
         fixture_mid_push["pr_gql"]["1"]["mid_snapshot_head_sha"] = "head-sha-1-pushed-mid-pagination"
         res_mid_push, calls_mid_push = self._run_snapshot(fixture_mid_push, state_file=state_path)
         self.assertNotEqual(res_mid_push.returncode, 0)
         self.assertEqual(res_mid_push.stdout.strip(), "")
-        self.assertGreater(len(calls_mid_push), 0)
+        self.assertTrue(any("c=100" in c["args"] and "n=1" in c["args"] for c in calls_mid_push))
         self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["last_snapshot_hash"], prior_hash)
 
         fixture_checks_oid = build_base_fixture(num_issues=2, num_prs=1)
