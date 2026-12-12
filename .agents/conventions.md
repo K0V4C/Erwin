@@ -26,6 +26,12 @@
 - Conventional commit messages: `type(scope): concise summary`.
 - All commits and pushes must pass `./factory/checks.sh`.
 
+## Compliance
+
+- Erwin must **never** implement live trading, live buying, or live selling of stocks or cryptocurrencies.
+- Erwin must **never** facilitate illegal activities.
+- Investment features remain strictly informational/read-only tracking and analytics (no brokerage/exchange order-execution or trade-placement APIs).
+
 ## Cost Impact & PR Governance
 
 - Every job's `build.md` and published PR description MUST include a `## Cost Impact` section alongside Erwin's automatic AI factory token/USD spend tracking (`./factory/bin/usage` and the PR `Token & Spend Summary` footer):
