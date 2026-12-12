@@ -1,0 +1,276 @@
+import 'dart:io';
+
+import 'package:erwin/core/theme/app_theme.dart';
+import 'package:erwin/core/widgets/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+void main() {
+  Future<void> pumpShowcase(
+    WidgetTester tester, {
+    required ThemeData theme,
+    required Size viewport,
+    VoidCallback? onPanelTap,
+    VoidCallback? onPastelTap,
+    VoidCallback? onHeaderAction,
+    VoidCallback? onEmptyAction,
+    VoidCallback? onErrorRetry,
+  }) async {
+    tester.view.physicalSize = viewport;
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: Scaffold(
+          body: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                ErwinSectionHeader(
+                  title: 'Portfolio Overview',
+                  actionLabel: 'Manage',
+                  onActionPressed: onHeaderAction ?? () {},
+                ),
+                const SizedBox(height: 8),
+                ErwinPanelCard(
+                  onTap: onPanelTap ?? () {},
+                  child: const Text('Panel content'),
+                ),
+                const SizedBox(height: 8),
+                ErwinPastelCard(
+                  tone: ErwinPastelTone.teal,
+                  icon: Icons.account_balance_wallet_outlined,
+                  title: 'Cash Reserve',
+                  value: r'$12,450',
+                  subtitle: '+2.4% this month',
+                  onTap: onPastelTap ?? () {},
+                ),
+                const SizedBox(height: 8),
+                const ErwinPastelCard(
+                  tone: ErwinPastelTone.purple,
+                  title: 'Equities',
+                  value: r'$48,920',
+                ),
+                const SizedBox(height: 8),
+                const ErwinPastelCard(
+                  tone: ErwinPastelTone.yellow,
+                  title: 'Dividends',
+                  value: r'$1,280',
+                ),
+                const SizedBox(height: 8),
+                const ErwinStateView.loading(
+                  title: 'Syncing',
+                  message: 'Fetching latest prices',
+                  progress: 0.5,
+                ),
+                const SizedBox(height: 8),
+                ErwinStateView.empty(
+                  title: 'No holdings yet',
+                  message: 'Add your first holding to begin.',
+                  actionLabel: 'Add holding',
+                  onAction: onEmptyAction ?? () {},
+                ),
+                const SizedBox(height: 8),
+                ErwinStateView.error(
+                  title: 'Sync failed',
+                  message: 'Network unavailable.',
+                  onAction: onErrorRetry ?? () {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  group('Erwin core widgets responsive & theme matrix', () {
+    final List<(String, ThemeData Function())> themes =
+        <(String, ThemeData Function())>[
+          ('light', AppTheme.light),
+          ('dark', AppTheme.dark),
+        ];
+    final List<(String, Size)> viewports = <(String, Size)>[
+      ('narrow 390x844', const Size(390, 844)),
+      ('wide 1280x800', const Size(1280, 800)),
+    ];
+
+    for (final (String themeName, ThemeData Function() buildTheme) in themes) {
+      for (final (String vpName, Size viewport) in viewports) {
+        testWidgets(
+          'renders all 4 primitives without overflow in $themeName on $vpName',
+          (WidgetTester tester) async {
+            await pumpShowcase(tester, theme: buildTheme(), viewport: viewport);
+
+            expect(tester.takeException(), isNull);
+            expect(find.byType(ErwinSectionHeader), findsOneWidget);
+            expect(find.byType(ErwinPanelCard), findsOneWidget);
+            expect(find.byType(ErwinPastelCard), findsNWidgets(3));
+            expect(find.byType(ErwinStateView), findsNWidgets(3));
+          },
+        );
+      }
+    }
+  });
+
+  group('Erwin core widgets interactions & tap targets', () {
+    testWidgets(
+      'interactive controls enforce >= 48x48dp targets and fire callbacks',
+      (WidgetTester tester) async {
+        int panelTaps = 0;
+        int pastelTaps = 0;
+        int headerTaps = 0;
+        int emptyTaps = 0;
+        int errorTaps = 0;
+
+        await pumpShowcase(
+          tester,
+          theme: AppTheme.light(),
+          viewport: const Size(390, 1400),
+          onPanelTap: () => panelTaps++,
+          onPastelTap: () => pastelTaps++,
+          onHeaderAction: () => headerTaps++,
+          onEmptyAction: () => emptyTaps++,
+          onErrorRetry: () => errorTaps++,
+        );
+
+        final Finder headerButton = find.widgetWithText(TextButton, 'Manage');
+        final Finder panelCard = find.byType(ErwinPanelCard);
+        final Finder tealPastel = find.ancestor(
+          of: find.text('Cash Reserve'),
+          matching: find.byType(ErwinPastelCard),
+        );
+        final Finder emptyButton = find.widgetWithText(
+          OutlinedButton,
+          'Add holding',
+        );
+        final Finder retryButton = find.widgetWithText(FilledButton, 'Retry');
+
+        for (final Finder finder in <Finder>[
+          headerButton,
+          panelCard,
+          tealPastel,
+          emptyButton,
+          retryButton,
+        ]) {
+          final Size size = tester.getSize(finder);
+          expect(size.width, greaterThanOrEqualTo(48.0));
+          expect(size.height, greaterThanOrEqualTo(48.0));
+        }
+
+        await tester.tap(headerButton);
+        await tester.tap(panelCard);
+        await tester.tap(tealPastel);
+        await tester.tap(emptyButton);
+        await tester.tap(retryButton);
+        await tester.pumpAndSettle();
+
+        expect(headerTaps, 1);
+        expect(panelTaps, 1);
+        expect(pastelTaps, 1);
+        expect(emptyTaps, 1);
+        expect(errorTaps, 1);
+      },
+    );
+
+    testWidgets('ErwinPastelCard applies ErwinTokens colors for each tone', (
+      WidgetTester tester,
+    ) async {
+      for (final (ThemeData theme, ErwinTokens expectedTokens)
+          in <(ThemeData, ErwinTokens)>[
+            (AppTheme.light(), ErwinTokens.light),
+            (AppTheme.dark(), ErwinTokens.dark),
+          ]) {
+        await pumpShowcase(
+          tester,
+          theme: theme,
+          viewport: const Size(390, 1000),
+        );
+
+        final Material tealMaterial = tester.widget<Material>(
+          find.descendant(
+            of: find.ancestor(
+              of: find.text('Cash Reserve'),
+              matching: find.byType(ErwinPastelCard),
+            ),
+            matching: find.byType(Material),
+          ),
+        );
+        final Material purpleMaterial = tester.widget<Material>(
+          find.descendant(
+            of: find.ancestor(
+              of: find.text('Equities'),
+              matching: find.byType(ErwinPastelCard),
+            ),
+            matching: find.byType(Material),
+          ),
+        );
+        final Material yellowMaterial = tester.widget<Material>(
+          find.descendant(
+            of: find.ancestor(
+              of: find.text('Dividends'),
+              matching: find.byType(ErwinPastelCard),
+            ),
+            matching: find.byType(Material),
+          ),
+        );
+
+        expect(tealMaterial.color, expectedTokens.pastelTeal);
+        expect(purpleMaterial.color, expectedTokens.pastelPurple);
+        expect(yellowMaterial.color, expectedTokens.pastelYellow);
+      }
+    });
+  });
+
+  group('Design token discipline guard', () {
+    test('lib/core/widgets/ and lib/features/ contain zero hardcoded Color(0x...) or fontSize: literals', () {
+      final List<Directory> directories = <Directory>[
+        Directory('lib/core/widgets'),
+        Directory('lib/features'),
+      ];
+      final RegExp forbiddenColor = RegExp(r'Color\(0x');
+      final RegExp forbiddenFontSize = RegExp(r'fontSize\s*:');
+      final RegExp forbiddenMaterialImport = RegExp(
+        r'package:flutter/material\.dart',
+      );
+
+      int scannedFiles = 0;
+      for (final Directory dir in directories) {
+        expect(
+          dir.existsSync(),
+          isTrue,
+          reason: 'Expected directory ${dir.path} to exist',
+        );
+        for (final FileSystemEntity entity in dir.listSync(recursive: true)) {
+          if (entity is! File || !entity.path.endsWith('.dart')) {
+            continue;
+          }
+          scannedFiles++;
+          final String source = entity.readAsStringSync();
+          expect(
+            forbiddenColor.hasMatch(source),
+            isFalse,
+            reason: 'Found hardcoded Color(0x...) literal in ${entity.path}',
+          );
+          expect(
+            forbiddenFontSize.hasMatch(source),
+            isFalse,
+            reason: 'Found ad-hoc fontSize: literal in ${entity.path}',
+          );
+          expect(
+            forbiddenMaterialImport.hasMatch(source),
+            isFalse,
+            reason:
+                'Found forbidden package:flutter/material.dart import in ${entity.path}',
+          );
+        }
+      }
+      expect(scannedFiles, greaterThanOrEqualTo(6));
+    });
+  });
+}

@@ -5,7 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 void main() {
   Future<void> pumpCatalog(WidgetTester tester, ThemeData theme) async {
-    tester.view.physicalSize = const Size(420, 720);
+    tester.view.physicalSize = const Size(640, 1520);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
