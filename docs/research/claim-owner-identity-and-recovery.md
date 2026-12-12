@@ -11,7 +11,7 @@
 
 **Observed Repository Facts:** Issue `#68` (*Research: Choose a messaging board for the Erwin team and factory agents*) entered `spec-approval`, posted its spec via `factory/bin/github request-spec-signoff`, applied `factory:spec-review`, and retained its remote lease at `refs/heads/factory-claims/issue-68`.
 
-Under the current v1 schema (`factory/bin/issue_claim.py:new_record` and `git`), the remote claim commit stores only an empty tree, hardcoded commit author/committer `Erwin Factory <factory@localhost>`, and a JSON message:
+Under the current v1 schema (`factory/bin/issue_claim.py:new_record` and `git`), the remote claim commit stores only an empty tree, hardcoded commit author/committer `Erwin Factory <factory@localhost>`, and a JSON message (where `head` is always `cfg.branch_prefix + job` = `factory/<job-id>`, and `dispatch` generates `<job-id>` as `issue-<N>-<32-hex>`):
 
 ```json
 {
@@ -122,6 +122,7 @@ Rich operational state (`factory/jobs/<job-id>/job.json`, `factory/jobs/.claims/
 | **Scored (1–5)** | **S3. Offline / Token Resilience** | Graceful degradation when `/user` fails, network drops, or App/PAT tokens lack user endpoints. |
 | **Scored (1–5)** | **S4. Operational Simplicity & Cost** | Minimal API calls, zero new external services, low maintenance overhead for a 2-owner repo. |
 | **Scored (1–5)** | **S5. Late-Write & Duplicate Safety** | Prevents duplicate intake/PR/merge/comment actions across crashes and handoffs. |
+| **Scored (1–5)** | **S6. Privacy Minimization** | Exposes the minimum public identity fields needed on world-readable refs/comments (e.g., numeric `actor_id` / App slug vs. personal `login`) while preserving H3. |
 
 ---
 
@@ -136,7 +137,7 @@ Rich operational state (`factory/jobs/<job-id>/job.json`, `factory/jobs/.claims/
   - *Owning checkout:* `.dispatch/<N>.json`, `.claims/<hash>.json` (`phase="acquired"`, `job_write_intent`), and (after init) `job.json` (`stage="intake"`, `dispatch_intent`).
 - **How a Successor Recovers & Prevents Duplicate Actions:**
   - *Same checkout:* Inspect `job claim-status <N>` and `job.json`; if `dispatch_intent` is unset, re-run `dispatch` / `job resume`; if set, verify no intake comment/artifact exists before manually continuing or releasing via `claim-release` (same-checkout path succeeds because `never_admitted` or `local_evidence` is true).
-  - *Lost checkout (proposed recovery):* Confirm responsible actor stopped the old worker/children, verify zero remote branch (`factory/issue-<N>-*`) and zero PRs exist for `head`/`claim_sha`, record an auditable operator handoff/release check (explicit pre-PR lost-checkout confirmation rather than silent bypass), conditionally delete `--force-with-lease=<ref>:<sha>`, then let a fresh `job_id` admit cleanly.
+  - *Lost checkout (proposed recovery):* Confirm responsible actor stopped the old worker/children, verify zero remote branch (`refs/heads/<head>`, i.e., `refs/heads/factory/<job-id>` from the claim commit's `head` field) and zero PRs exist for `head`/`claim_sha`, record an auditable operator handoff/release check (explicit pre-PR lost-checkout confirmation rather than silent bypass), conditionally delete `--force-with-lease=<ref>:<sha>`, then let a fresh `job_id` admit cleanly.
 
 ### 5.2 Coordinator Disappearing During `spec-approval` (`#68` Case Study)
 
@@ -168,7 +169,7 @@ Rich operational state (`factory/jobs/<job-id>/job.json`, `factory/jobs/.claims/
   - `cleanup` writes `phase="cleanup"` before `--force-with-lease=<ref>:<sha>` deletion (`blocked-cleanup` after 3 retries) and never recreates a deleted ref.
   - **Gap:** If the owning checkout is lost mid-flight while the PR is still open (unmerged, unclosed), foreign `claim-release` is blocked until a human explicitly merges or closes the PR and settles the issue—which is *intentionally safe*, but opaque attribution makes it harder to know which operator has the local `github-effects.json` WAL to inspect first.
 - **What an Operator Sees:**
-  - *Remote:* Pushed `factory/<job-id>` branch, 0 or 1 claim-bound PR (`<!-- erwin-claim:<sha> -->`), PR `open`/`merged`/`closed` state, issue `open`/`closed` state, and attributed claim ref.
+  - *Remote:* Pushed branch `refs/heads/<head>` (`factory/<job-id>`), 0 or 1 claim-bound PR (`<!-- erwin-claim:<sha> -->`), PR `open`/`merged`/`closed` state, issue `open`/`closed` state, and attributed claim ref.
   - *Owning checkout:* `github-effects.json` pending key (`publish`, `create-pr`, `merge`, `close`, `merge-disposition-checks`), `job.json` (`pr_number`, `merge_sha`, `stage`), `.claims/<hash>.json` (`phase`).
 - **How a Successor Recovers & Prevents Duplicate Actions:**
   - *Same checkout:* Re-run `github create-pr` (idempotent when PR exists with matching `sha`), `github merge-pr` (reconciles merged PR without replaying `PUT /merge`), or `job cleanup` (finishes disposition + ref deletion + worktree teardown).
@@ -190,11 +191,12 @@ Rich operational state (`factory/jobs/<job-id>/job.json`, `factory/jobs/.claims/
 2. **Non-Authoritative Paused-Job Visibility:** Include attributed actor + `claim_sha` prefix + `watcher_mode` (`persistent-coordinator` vs. `manual-resume`) in existing `request-spec-signoff` and `escalate` issue comments (zero extra Git ref writes, preserving immutable `sha` fencing).
 3. **Scoped Pre-PR Lost-Checkout Recovery:** Extend `github recovery-status` / `job claim-release` with an explicit, opt-in pre-PR foreign-recovery mode (e.g., `--confirm-no-pr`) that succeeds **only** when: (a) remote claim matches `--expected-sha`, (b) zero PRs exist for `head`, (c) zero remote `refs/heads/<head>` branch exists (or operator explicitly verifies no unmerged commits), and (d) operator attests `--worker-stopped --operations-reconciled` (and issue is either parked/closed or explicitly marked for handoff). Never bypasses `cmd_recovery_status` when a PR or pushed branch exists.
 
-| Alternative | Pros vs. C5-Lite | Cons / Why Not Provisional Default |
-| --- | --- | --- |
-| **C4 Only (No pre-PR recovery / no watcher hint)** | Smaller diff; zero change to `cmd_recovery_status`. | Leaves the `#68` lost-checkout `spec-approval` dead-end and approval-watcher ambiguity unresolved. |
-| **Mandatory GitHub App Only** | Clean bot attribution (`erwin-factory[bot]`), decoupled from personal accounts. | High setup/key-rotation overhead for 2 maintainers; still cannot distinguish two checkouts using the same App without `owner`+`run`+`sha`. |
-| **Mutable Heartbeat Claim Ref** | Live timestamp on Git ref. | Breaks immutable `sha` fencing (`job.json`, `<!-- erwin-claim:<sha> -->`), adds ref churn, and risks creeping toward age-based stealing. |
+| Candidate | Hard Invariants (H1–H5) | S1 Attr. | S2 Pre-PR | S3 Offline | S4 Ops/Cost | S5 Late-Write | S6 Privacy Min. | Key Tradeoff |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **C5-Lite (Provisional)** | **Pass** | 5 | 5 | 5 | 4 | 5 | 4 | Best overall balance; S6 is 4 (public `login`+`id` in ref; rises to 5 if owners choose numeric `id`/App slug in §6.4 #1). |
+| **C4 Only (No pre-PR / watcher)** | **Pass** | 4 | 1 | 5 | 5 | 4 | 4 | Smaller diff, but leaves the `#68` lost-checkout `spec-approval` dead-end and approval-watcher ambiguity unresolved. |
+| **Mandatory GitHub App Only** | **Pass** (with `owner`+`run`) | 4 | 1 | 3 | 2 | 4 | 5 | Highest privacy minimization (`app[bot]`, no personal handle), but high setup/key-rotation overhead and still needs `owner`+`run`+`sha` for same-App clones. |
+| **Mutable Heartbeat Claim Ref** | **Fail (H1)** | 4 | 2 | 3 | 2 | 1 | 4 | Breaks immutable `sha` fencing (`job.json`, `<!-- erwin-claim:<sha> -->`), adds ref churn, and risks creeping toward age-based stealing. |
 
 ### 6.2 Rollout & Rollback Plan (Future Implementation)
 
@@ -224,4 +226,6 @@ To be implemented in the single follow-up implementation issue (not in this rese
 
 ### 6.5 Post-Merge Follow-Up Sequence
 
-Per Issue `#69`: this PR makes **zero** code, config, or claim changes and opens **zero** implementation tickets. Once `@K0V4C` and `@TeodorDjelic` review and merge this research PR (resolving §6.4), the persistent factory coordinator will open **one** linked implementation issue grounded in the accepted findings and carry it through implementation and review.
+Verbatim from Issue `#69`:
+
+> Sequence: once the research PR is reviewed and merged, the persistent factory coordinator should open one linked implementation issue based on the accepted findings and carry it through implementation and review; no premature implementation ticket or code changes in this research PR.
