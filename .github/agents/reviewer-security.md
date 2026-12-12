@@ -43,7 +43,7 @@ VERDICT: PASS | CHANGES
 When invoked for a standalone PR review outside a `factory/jobs/<job-id>` run (for example by `/pr-monitor`):
 - Inspect the provided PR metadata, diff, and changed files in the target worktree directly instead of reading `factory/jobs/<job-id>` artifacts.
 - Operate strictly read-only: do not create or modify any repository or `factory/jobs/` files.
-- Return `VERDICT: PASS | CHANGES`, `Cost-Spike Risk: none | low | spike-risk`, summary, and findings directly in your response.
+- Return `VERDICT: PASS | CHANGES`, `Cost-Spike Risk: none | low | spike-risk` (where `spike-risk` marks paid cloud/API provisioning, unbounded storage/egress, scheduled/recurring polling or LLM automation, CI amplification, or uncapped multi-agent spend requiring human sign-off), summary, and findings directly in your response.
 
 ## Constraints
 
