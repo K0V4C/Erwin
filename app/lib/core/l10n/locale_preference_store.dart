@@ -43,9 +43,19 @@ final class SharedPreferencesLocalePreferenceStore
   Future<void> savePreferredLocaleTag(String? localeTag) async {
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     if (localeTag == null || localeTag.isEmpty) {
-      await prefs.remove(preferenceKey);
+      final bool removed = await prefs.remove(preferenceKey);
+      if (!removed) {
+        throw StateError(
+          'Failed to clear persisted locale preference "$preferenceKey".',
+        );
+      }
       return;
     }
-    await prefs.setString(preferenceKey, localeTag);
+    final bool saved = await prefs.setString(preferenceKey, localeTag);
+    if (!saved) {
+      throw StateError(
+        'Failed to persist locale preference "$localeTag" under "$preferenceKey".',
+      );
+    }
   }
 }

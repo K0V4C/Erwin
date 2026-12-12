@@ -26,23 +26,26 @@ final class LocaleController extends ChangeNotifier {
   ErwinLocaleOption? _preferredOption;
   List<Locale> _systemLocales;
   late ResolvedLocale _resolvedLocale;
+  late ResolvedLocale _resolvedSystemLocale;
   late FormatService _formatService;
   bool _isLoaded = false;
   bool _isDisposed = false;
   Object? _lastPersistenceError;
   int _mutationVersion = 0;
+  Future<void> _persistenceQueue = Future<void>.value();
 
   ErwinLocaleOption? get preferredOption => _preferredOption;
   List<Locale> get systemLocales => _systemLocales;
   ResolvedLocale get resolvedLocale => _resolvedLocale;
+  ResolvedLocale get resolvedSystemLocale => _resolvedSystemLocale;
   FormatService get formatService => _formatService;
   bool get isLoaded => _isLoaded;
   Object? get lastPersistenceError => _lastPersistenceError;
 
   /// Loads persisted locale preference and initializes `intl` date formatting.
   ///
-  /// Stale or unshipped persisted tags are cleared automatically. Storage
-  /// failures are captured in [lastPersistenceError] without throwing.
+  /// Stale, empty, or unshipped persisted tags are cleared automatically.
+  /// Storage failures are captured in [lastPersistenceError] without throwing.
   Future<void> load() async {
     final int startVersion = _mutationVersion;
     try {
@@ -51,21 +54,22 @@ final class LocaleController extends ChangeNotifier {
       // Date formatting falls back safely if locale tables fail to load.
     }
 
+    bool shouldClearStoredTag = false;
     try {
       final String? storedTag = await _store.loadPreferredLocaleTag();
       if (_isDisposed) {
         return;
       }
       if (_mutationVersion == startVersion) {
-        if (storedTag != null && storedTag.isNotEmpty) {
-          final ErwinLocaleOption? option = ErwinLocaleOption.fromTag(
-            storedTag,
-          );
+        if (storedTag != null) {
+          final ErwinLocaleOption? option = storedTag.isEmpty
+              ? null
+              : ErwinLocaleOption.fromTag(storedTag);
           if (option != null) {
             _preferredOption = option;
           } else {
             _preferredOption = null;
-            await _store.savePreferredLocaleTag(null);
+            shouldClearStoredTag = true;
           }
         } else {
           _preferredOption = null;
@@ -76,48 +80,86 @@ final class LocaleController extends ChangeNotifier {
       if (_isDisposed) {
         return;
       }
-      _lastPersistenceError = error;
+      if (_mutationVersion == startVersion) {
+        _lastPersistenceError = error;
+      }
     }
 
     _isLoaded = true;
     _recompute();
     _notifySafely();
+
+    if (shouldClearStoredTag && _mutationVersion == startVersion) {
+      await _enqueuePersistence(
+        version: startVersion,
+        action: () => _store.savePreferredLocaleTag(null),
+      );
+    }
   }
 
   /// Updates the explicit user locale preference (`null` = follow system).
   ///
   /// Updates UI state synchronously before persisting so the app switches
-  /// immediately without restart or flicker.
+  /// immediately without restart or flicker. Writes are serialized in intent
+  /// order so an earlier slow save can never overwrite a later selection.
   Future<void> setLocaleOption(ErwinLocaleOption? option) async {
-    _mutationVersion++;
+    final int version = ++_mutationVersion;
     _preferredOption = option;
     _lastPersistenceError = null;
     _recompute();
     _notifySafely();
 
-    try {
-      await _store.savePreferredLocaleTag(option?.tag);
-    } catch (error) {
-      if (_isDisposed) {
-        return;
-      }
-      _lastPersistenceError = error;
+    await _enqueuePersistence(
+      version: version,
+      action: () => _store.savePreferredLocaleTag(option?.tag),
+    );
+  }
+
+  /// Updates the current OS locale priority list and notifies listeners if
+  /// either the active resolved locale or the OS-resolved system locale
+  /// changes.
+  void updateSystemLocales(List<Locale> locales) {
+    _systemLocales = List<Locale>.unmodifiable(locales);
+    final ResolvedLocale previousLocale = _resolvedLocale;
+    final ResolvedLocale previousSystemLocale = _resolvedSystemLocale;
+    _recompute();
+    if (_resolvedLocale != previousLocale ||
+        _resolvedSystemLocale != previousSystemLocale) {
       _notifySafely();
     }
   }
 
-  /// Updates the current OS locale priority list and notifies listeners if the
-  /// resolved locale changes.
-  void updateSystemLocales(List<Locale> locales) {
-    _systemLocales = List<Locale>.unmodifiable(locales);
-    final ResolvedLocale previous = _resolvedLocale;
-    _recompute();
-    if (_resolvedLocale != previous) {
-      _notifySafely();
-    }
+  Future<void> _enqueuePersistence({
+    required int version,
+    required Future<void> Function() action,
+  }) {
+    final Future<void> task = _persistenceQueue.then((_) async {
+      if (_isDisposed || version != _mutationVersion) {
+        return;
+      }
+      try {
+        await action();
+        if (!_isDisposed &&
+            version == _mutationVersion &&
+            _lastPersistenceError != null) {
+          _lastPersistenceError = null;
+          _notifySafely();
+        }
+      } catch (error) {
+        if (!_isDisposed && version == _mutationVersion) {
+          _lastPersistenceError = error;
+          _notifySafely();
+        }
+      }
+    });
+    _persistenceQueue = task.catchError((_) {});
+    return task;
   }
 
   void _recompute() {
+    _resolvedSystemLocale = ErwinLocaleResolver.resolve(
+      systemLocales: _systemLocales,
+    );
     _resolvedLocale = ErwinLocaleResolver.resolve(
       preferredLocaleTag: _preferredOption?.tag,
       systemLocales: _systemLocales,

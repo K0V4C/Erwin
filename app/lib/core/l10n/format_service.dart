@@ -24,6 +24,7 @@ final class FormatService {
   static const String _nbsp = '\u00A0';
   static const String _narrowNbsp = '\u202F';
 
+  static bool _isInitialized = false;
   static Future<void>? _initializationFuture;
 
   final String intlLocale;
@@ -34,14 +35,20 @@ final class FormatService {
   /// Idempotently initializes `intl` date formatting tables for all shipped
   /// Phase A locales.
   static Future<void> ensureInitialized() {
+    if (_isInitialized) {
+      return Future<void>.value();
+    }
     final Future<void>? existing = _initializationFuture;
     if (existing != null) {
       return existing;
     }
-    final Future<void> init = Future.wait<void>(<Future<void>>[
-      for (final String locale in _supportedIntlLocales)
-        initializeDateFormatting(locale),
-    ]);
+    final Future<void> init =
+        Future.wait<void>(<Future<void>>[
+          for (final String locale in _supportedIntlLocales)
+            initializeDateFormatting(locale),
+        ]).then((_) {
+          _isInitialized = true;
+        });
     _initializationFuture = init.catchError((Object error, StackTrace stack) {
       _initializationFuture = null;
       Error.throwWithStackTrace(error, stack);
@@ -163,7 +170,7 @@ final class FormatService {
       minFractionDigits: decimalDigits,
       maxFractionDigits: decimalDigits,
     );
-    final String plusPrefix = includeSign && percent > 0 ? '+' : '';
+    final String plusPrefix = includeSign && ratio > 0 ? '+' : '';
     return '$plusPrefix$formatted%';
   }
 
@@ -183,7 +190,7 @@ final class FormatService {
   String formatMediumDate(LocalDate date) {
     try {
       return DateFormat.yMMMd(intlLocale)
-          .format(DateTime(date.year, date.month, date.day));
+          .format(DateTime.utc(date.year, date.month, date.day));
     } catch (_) {
       return formatDate(date);
     }
@@ -192,7 +199,7 @@ final class FormatService {
   String formatMonthYear(LocalDate date) {
     try {
       return DateFormat.yMMMM(intlLocale)
-          .format(DateTime(date.year, date.month, date.day));
+          .format(DateTime.utc(date.year, date.month, date.day));
     } catch (_) {
       return formatDate(date);
     }

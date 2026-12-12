@@ -50,7 +50,12 @@ class _ErwinAppState extends State<ErwinApp> with WidgetsBindingObserver {
   @override
   void didUpdateWidget(covariant ErwinApp oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.localeController != oldWidget.localeController) {
+    final bool controllerChanged =
+        widget.localeController != oldWidget.localeController;
+    final bool ownedStoreChanged =
+        widget.localeController == null &&
+        widget.localePreferenceStore != oldWidget.localePreferenceStore;
+    if (controllerChanged || ownedStoreChanged) {
       if (_ownsController) {
         _controller.dispose();
       }

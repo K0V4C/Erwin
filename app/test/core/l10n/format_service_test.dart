@@ -199,6 +199,13 @@ void main() {
       expect(srLatn.formatPercentage(-0.125), '-12,5%');
       expect(enUs.formatPercentage(-0.0), '0.0%');
       expect(srLatn.formatPercentage(-0.0, includeSign: true), '0,0%');
+      expect(enUs.formatPercentage(0.0, includeSign: true), '0.0%');
+      expect(srLatn.formatPercentage(0.0, includeSign: true), '0,0%');
+      expect(enUs.formatPercentage(0.0001, includeSign: true), '+0.0%');
+      expect(srLatn.formatPercentage(0.0001, includeSign: true), '+0,0%');
+      expect(enUs.formatPercentage(-0.0001), '0.0%');
+      expect(enUs.formatPercentage(-0.0001, includeSign: true), '0.0%');
+      expect(srLatn.formatPercentage(-0.0001, includeSign: true), '0,0%');
     });
   });
 
@@ -224,18 +231,59 @@ void main() {
       );
     });
 
-    test('formats medium prose dates without throwing', () {
-      final enMedium = FormatService(intlLocale: 'en_US')
-          .formatMediumDate(sampleDate);
-      final srLatnMedium = FormatService(intlLocale: 'sr_Latn')
-          .formatMediumDate(sampleDate);
-      final srCyrlMedium = FormatService(intlLocale: 'sr')
-          .formatMediumDate(sampleDate);
+    test('formats medium prose dates and month-year with exact strings across all 4 locales', () {
+      expect(
+        FormatService(intlLocale: 'en_US').formatMediumDate(sampleDate),
+        'Dec 5, 2026',
+      );
+      expect(
+        FormatService(intlLocale: 'en_GB').formatMediumDate(sampleDate),
+        '5 Dec 2026',
+      );
+      expect(
+        FormatService(intlLocale: 'sr_Latn').formatMediumDate(sampleDate),
+        '5. dec 2026.',
+      );
+      expect(
+        FormatService(intlLocale: 'sr').formatMediumDate(sampleDate),
+        '5. дец 2026.',
+      );
 
-      expect(enMedium, contains('2026'));
-      expect(enMedium, contains('Dec'));
-      expect(srLatnMedium, contains('2026'));
-      expect(srCyrlMedium, contains('2026'));
+      // Verify timezone-sensitive calendar dates (e.g. Pacific/Apia 2011-12-30)
+      // format using UTC without shifting the calendar day.
+      final apiaDate = LocalDate(2011, 12, 30);
+      expect(
+        FormatService(intlLocale: 'en_US').formatMediumDate(apiaDate),
+        'Dec 30, 2011',
+      );
+      expect(
+        FormatService(intlLocale: 'en_GB').formatMediumDate(apiaDate),
+        '30 Dec 2011',
+      );
+      expect(
+        FormatService(intlLocale: 'sr_Latn').formatMediumDate(apiaDate),
+        '30. dec 2011.',
+      );
+      expect(
+        FormatService(intlLocale: 'sr').formatMediumDate(apiaDate),
+        '30. дец 2011.',
+      );
+      expect(
+        FormatService(intlLocale: 'en_US').formatMonthYear(apiaDate),
+        'December 2011',
+      );
+      expect(
+        FormatService(intlLocale: 'en_GB').formatMonthYear(apiaDate),
+        'December 2011',
+      );
+      expect(
+        FormatService(intlLocale: 'sr_Latn').formatMonthYear(apiaDate),
+        'decembar 2011.',
+      );
+      expect(
+        FormatService(intlLocale: 'sr').formatMonthYear(apiaDate),
+        'децембар 2011.',
+      );
     });
 
     test('formats PeriodRange for single day, leap-year month, full year, and custom range', () {
@@ -278,18 +326,19 @@ void main() {
       );
     });
 
-    test('formatTime respects hour-cycle precedence', () {
+    test('formatTime respects hour-cycle precedence across all 4 locales', () {
       final afternoon = DateTime(2026, 5, 14, 15, 30);
 
       expect(
         FormatService(intlLocale: 'en_US').formatTime(afternoon),
-        anyOf('3:30\u202FPM', '3:30\u00A0PM', '3:30 PM'),
+        '3:30\u202FPM',
       );
       expect(FormatService(intlLocale: 'en_GB').formatTime(afternoon), '15:30');
       expect(
         FormatService(intlLocale: 'sr_Latn').formatTime(afternoon),
         '15:30',
       );
+      expect(FormatService(intlLocale: 'sr').formatTime(afternoon), '15:30');
 
       expect(
         FormatService(intlLocale: 'en_US')
@@ -302,7 +351,7 @@ void main() {
           intlLocale: 'sr_Latn',
           use24HourClockOverride: false,
         ).formatTime(afternoon, alwaysUse24HourFormat: true),
-        anyOf('3:30\u202FPM', '3:30\u00A0PM', '3:30 PM'),
+        '3:30\u202FPM',
       );
       expect(
         FormatService(

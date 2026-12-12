@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:erwin/core/domain/currency.dart';
 import 'package:erwin/core/l10n/l10n.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 class _FailingLocalePreferenceStore implements LocalePreferenceStore {
   _FailingLocalePreferenceStore({
@@ -26,6 +29,78 @@ class _FailingLocalePreferenceStore implements LocalePreferenceStore {
     if (failWrite) {
       throw StateError('storage write failed');
     }
+  }
+}
+
+class _ControlledLocalePreferenceStore implements LocalePreferenceStore {
+  _ControlledLocalePreferenceStore({this.initialTag});
+
+  String? initialTag;
+  String? currentTag;
+  final List<String?> savedTags = <String?>[];
+  final List<Completer<void>> saveCompleters = <Completer<void>>[];
+  Completer<String?>? loadCompleter;
+
+  @override
+  Future<String?> loadPreferredLocaleTag() {
+    if (loadCompleter != null) {
+      return loadCompleter!.future;
+    }
+    return Future<String?>.value(initialTag);
+  }
+
+  @override
+  Future<void> savePreferredLocaleTag(String? tag) {
+    savedTags.add(tag);
+    final Completer<void> completer = Completer<void>();
+    saveCompleters.add(completer);
+    return completer.future.then((_) {
+      currentTag = tag;
+    });
+  }
+}
+
+class _FakeSharedPreferencesPlatform extends SharedPreferencesStorePlatform {
+  _FakeSharedPreferencesPlatform({
+    Map<String, Object>? initialData,
+    this.failSetValue = false,
+    this.failRemove = false,
+  }) : _data = Map<String, Object>.from(initialData ?? const {});
+
+  final Map<String, Object> _data;
+  bool failSetValue;
+  bool failRemove;
+
+  @override
+  bool get isMock => true;
+
+  @override
+  Future<bool> clear() async {
+    _data.clear();
+    return true;
+  }
+
+  @override
+  Future<Map<String, Object>> getAll() async {
+    return Map<String, Object>.from(_data);
+  }
+
+  @override
+  Future<bool> remove(String key) async {
+    if (failRemove) {
+      return false;
+    }
+    _data.remove(key);
+    return true;
+  }
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async {
+    if (failSetValue) {
+      return false;
+    }
+    _data[key] = value;
+    return true;
   }
 }
 
@@ -351,6 +426,193 @@ void main() {
       );
       expect(controller.resolvedLocale.regionCode, 'RS');
     });
+
+    test('keeps resolvedSystemLocale independent of override and notifies when OS locale changes', () async {
+      final controller = LocaleController(
+        store: InMemoryLocalePreferenceStore('sr-Cyrl'),
+        systemLocales: const [Locale('en', 'US')],
+      );
+      addTearDown(controller.dispose);
+
+      await controller.load();
+      expect(
+        controller.resolvedLocale.uiLocale,
+        ErwinLocaleOption.srCyrl.uiLocale,
+      );
+      expect(
+        controller.resolvedSystemLocale.uiLocale,
+        ErwinLocaleOption.en.uiLocale,
+      );
+
+      var notifications = 0;
+      controller.addListener(() {
+        notifications++;
+      });
+
+      controller.updateSystemLocales(const [
+        Locale.fromSubtags(
+          languageCode: 'sr',
+          scriptCode: 'Latn',
+          countryCode: 'RS',
+        ),
+      ]);
+
+      expect(notifications, 1);
+      expect(
+        controller.resolvedLocale.uiLocale,
+        ErwinLocaleOption.srCyrl.uiLocale,
+      );
+      expect(
+        controller.resolvedSystemLocale.uiLocale,
+        ErwinLocaleOption.srLatn.uiLocale,
+      );
+    });
+
+    test('clears empty-string stored locale tag on startup load', () async {
+      final store = InMemoryLocalePreferenceStore('');
+      final controller = LocaleController(
+        store: store,
+        systemLocales: const [Locale('en', 'US')],
+      );
+      addTearDown(controller.dispose);
+
+      await controller.load();
+      expect(controller.preferredOption, isNull);
+      expect(await store.loadPreferredLocaleTag(), isNull);
+      expect(controller.lastPersistenceError, isNull);
+    });
+
+    test(
+      'serializes overlapping selections and reset in intent order',
+      () async {
+        final store = _ControlledLocalePreferenceStore();
+        final controller = LocaleController(
+          store: store,
+          systemLocales: const [Locale('en', 'US')],
+        );
+        addTearDown(controller.dispose);
+
+        final first = controller.setLocaleOption(ErwinLocaleOption.srLatn);
+        await Future<void>.delayed(Duration.zero);
+        expect(store.savedTags, ['sr-Latn']);
+        expect(store.saveCompleters, hasLength(1));
+
+        final second = controller.setLocaleOption(ErwinLocaleOption.srCyrl);
+        final third = controller.setLocaleOption(null);
+
+        // Completing the first in-flight save skips the superseded middle write
+        // and runs the latest reset in strict intent order.
+        store.saveCompleters[0].complete();
+        await Future<void>.delayed(Duration.zero);
+
+        expect(store.savedTags, ['sr-Latn', null]);
+        expect(store.saveCompleters, hasLength(2));
+
+        store.saveCompleters[1].complete();
+        await Future.wait([first, second, third]);
+
+        expect(controller.preferredOption, isNull);
+        expect(store.currentTag, isNull);
+        expect(controller.lastPersistenceError, isNull);
+      },
+    );
+
+    test('suppresses persistence errors from superseded operations', () async {
+      final store = _ControlledLocalePreferenceStore();
+      final controller = LocaleController(
+        store: store,
+        systemLocales: const [Locale('en', 'US')],
+      );
+      addTearDown(controller.dispose);
+
+      final first = controller.setLocaleOption(ErwinLocaleOption.srLatn);
+      await Future<void>.delayed(Duration.zero);
+      expect(store.saveCompleters, hasLength(1));
+
+      final second = controller.setLocaleOption(ErwinLocaleOption.srCyrl);
+
+      store.saveCompleters[0].completeError(StateError('stale write failed'));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(controller.lastPersistenceError, isNull);
+      expect(store.saveCompleters, hasLength(2));
+
+      store.saveCompleters[1].complete();
+      await Future.wait([first, second]);
+
+      expect(controller.preferredOption, ErwinLocaleOption.srCyrl);
+      expect(store.currentTag, 'sr-Cyrl');
+      expect(controller.lastPersistenceError, isNull);
+    });
+
+    test(
+      'startup stale-tag cleanup does not overwrite a newer user selection',
+      () async {
+        final store = _ControlledLocalePreferenceStore(initialTag: 'hr-HR');
+        final controller = LocaleController(
+          store: store,
+          systemLocales: const [Locale('en', 'US')],
+        );
+        addTearDown(controller.dispose);
+
+        final loadFuture = controller.load();
+        await Future<void>.delayed(Duration.zero);
+        // Cleanup write for stale tag is now in flight.
+        expect(store.savedTags, [null]);
+        expect(store.saveCompleters, hasLength(1));
+
+        // User picks sr-Latn while stale-tag cleanup is still in flight.
+        final selectFuture = controller.setLocaleOption(
+          ErwinLocaleOption.srLatn,
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(store.savedTags, [null]);
+
+        // Even if cleanup fails, its error is suppressed and the newer
+        // selection runs strictly afterwards.
+        store.saveCompleters[0].completeError(StateError('cleanup failed'));
+        await Future<void>.delayed(Duration.zero);
+
+        expect(controller.lastPersistenceError, isNull);
+        expect(store.savedTags, [null, 'sr-Latn']);
+        expect(store.saveCompleters, hasLength(2));
+
+        store.saveCompleters[1].complete();
+        await Future.wait([loadFuture, selectFuture]);
+
+        expect(controller.preferredOption, ErwinLocaleOption.srLatn);
+        expect(store.currentTag, 'sr-Latn');
+        expect(controller.lastPersistenceError, isNull);
+      },
+    );
+
+    test(
+      'skips startup cleanup when user selects a locale before read completes',
+      () async {
+        final store = _ControlledLocalePreferenceStore()
+          ..loadCompleter = Completer<String?>();
+        final controller = LocaleController(
+          store: store,
+          systemLocales: const [Locale('en', 'US')],
+        );
+        addTearDown(controller.dispose);
+
+        final loadFuture = controller.load();
+        final selectFuture = controller.setLocaleOption(
+          ErwinLocaleOption.srCyrl,
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(store.savedTags, ['sr-Cyrl']);
+
+        store.loadCompleter!.complete('');
+        store.saveCompleters[0].complete();
+        await Future.wait([loadFuture, selectFuture]);
+
+        expect(store.savedTags, ['sr-Cyrl']);
+        expect(store.currentTag, 'sr-Cyrl');
+        expect(controller.preferredOption, ErwinLocaleOption.srCyrl);
+      },
+    );
   });
 
   group('SharedPreferencesLocalePreferenceStore', () {
@@ -372,5 +634,43 @@ void main() {
         expect(await store.loadPreferredLocaleTag(), isNull);
       },
     );
+
+    test('throws and populates LocaleController.lastPersistenceError when setString or remove returns false', () async {
+      final previousPlatform = SharedPreferencesStorePlatform.instance;
+      final fakePlatform = _FakeSharedPreferencesPlatform(
+        initialData: <String, Object>{
+          'flutter.${SharedPreferencesLocalePreferenceStore.defaultPreferenceKey}':
+              'sr-Latn',
+        },
+        failSetValue: true,
+        failRemove: true,
+      );
+      SharedPreferencesStorePlatform.instance = fakePlatform;
+      addTearDown(() {
+        SharedPreferencesStorePlatform.instance = previousPlatform;
+      });
+
+      const store = SharedPreferencesLocalePreferenceStore();
+      await expectLater(
+        store.savePreferredLocaleTag('sr-Cyrl'),
+        throwsA(isA<StateError>()),
+      );
+      await expectLater(
+        store.savePreferredLocaleTag(null),
+        throwsA(isA<StateError>()),
+      );
+
+      final controller = LocaleController(
+        store: store,
+        systemLocales: const [Locale('en', 'US')],
+      );
+      addTearDown(controller.dispose);
+
+      await controller.setLocaleOption(ErwinLocaleOption.srCyrl);
+      expect(controller.lastPersistenceError, isA<StateError>());
+
+      await controller.setLocaleOption(null);
+      expect(controller.lastPersistenceError, isA<StateError>());
+    });
   });
 }

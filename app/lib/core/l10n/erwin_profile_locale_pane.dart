@@ -96,7 +96,7 @@ class _LanguageSelectorCard extends StatelessWidget {
           SizedBox(height: tokens.spacingMd),
           ErwinLocaleSelector(
             selectedOption: controller.preferredOption,
-            resolvedSystemLocale: controller.resolvedLocale.uiLocale,
+            resolvedSystemLocale: controller.resolvedSystemLocale.uiLocale,
             onSelected: (ErwinLocaleOption? option) {
               unawaited(controller.setLocaleOption(option));
             },

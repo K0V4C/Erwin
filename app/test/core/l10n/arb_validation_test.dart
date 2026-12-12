@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
-/// Validates a set of ARB bundles against the English template bundle.
+/// Validates the English template ARB bundle and translated locale bundles.
 /// Returns a list of human-readable errors (empty when valid).
 List<String> validateArbBundles({
   required Map<String, dynamic> template,
@@ -20,11 +20,37 @@ List<String> validateArbBundles({
       errors.add('en:$key must be a non-empty string');
       continue;
     }
-    if (value.contains('TODO')) {
-      errors.add('en:$key contains TODO');
-    }
+    _checkBannedMarkers(errors, locale: 'en', key: key, value: value);
     if (!_hasBalancedBraces(value)) {
       errors.add('en:$key has unbalanced ICU braces');
+    }
+
+    final metadata = template['@$key'];
+    final description = metadata is Map<String, dynamic>
+        ? metadata['description']
+        : null;
+    if (description is! String || description.trim().isEmpty) {
+      errors.add('en:$key missing @key metadata description');
+    }
+
+    final declaredPlaceholders = _declaredPlaceholders(template, key);
+    final templatePlaceholders = _extractPlaceholders(value);
+    _checkPlaceholderParity(
+      errors,
+      locale: 'en',
+      key: key,
+      expected: declaredPlaceholders,
+      actual: templatePlaceholders,
+    );
+
+    if (value.contains(', plural,')) {
+      if (!value.contains('=0{') ||
+          !value.contains('one{') ||
+          !value.contains('other{')) {
+        errors.add(
+          'en:$key English plural must include =0{}, one{}, and other{} branches',
+        );
+      }
     }
   }
 
@@ -46,38 +72,32 @@ List<String> validateArbBundles({
         errors.add('$locale:$key must be a non-empty string');
         continue;
       }
-      if (value.contains('TODO')) {
-        errors.add('$locale:$key contains TODO');
-      }
+      _checkBannedMarkers(errors, locale: locale, key: key, value: value);
       if (!_hasBalancedBraces(value)) {
         errors.add('$locale:$key has unbalanced ICU braces');
       }
 
-      final templatePlaceholders = _declaredPlaceholders(template, key);
-      if (templatePlaceholders.isNotEmpty) {
-        final actualPlaceholders = _extractPlaceholders(value);
-        for (final placeholder in templatePlaceholders) {
-          if (!actualPlaceholders.contains(placeholder)) {
-            errors.add('$locale:$key missing placeholder "{$placeholder}"');
-          }
-        }
-        for (final placeholder in actualPlaceholders) {
-          if (!templatePlaceholders.contains(placeholder)) {
-            errors.add('$locale:$key unexpected placeholder "{$placeholder}"');
-          }
-        }
-      }
+      final declaredPlaceholders = _declaredPlaceholders(template, key);
+      final actualPlaceholders = _extractPlaceholders(value);
+      _checkPlaceholderParity(
+        errors,
+        locale: locale,
+        key: key,
+        expected: declaredPlaceholders,
+        actual: actualPlaceholders,
+      );
 
-      final templateValue = template[key] as String;
-      if (templateValue.contains(', plural,')) {
+      final templateValue = template[key];
+      if (templateValue is String && templateValue.contains(', plural,')) {
         if (!value.contains(', plural,')) {
           errors.add('$locale:$key missing ICU plural expression');
         } else if (locale.startsWith('sr')) {
-          if (!value.contains('one{') ||
+          if (!value.contains('=0{') ||
+              !value.contains('one{') ||
               !value.contains('few{') ||
               !value.contains('other{')) {
             errors.add(
-              '$locale:$key Serbian plural must include one{}, few{}, and other{} branches',
+              '$locale:$key Serbian plural must include =0{}, one{}, few{}, and other{} branches',
             );
           }
         }
@@ -86,6 +106,39 @@ List<String> validateArbBundles({
   }
 
   return errors;
+}
+
+void _checkBannedMarkers(
+  List<String> errors, {
+  required String locale,
+  required String key,
+  required String value,
+}) {
+  if (value.contains('TODO')) {
+    errors.add('$locale:$key contains TODO');
+  }
+  if (value.contains('FIXME')) {
+    errors.add('$locale:$key contains FIXME');
+  }
+}
+
+void _checkPlaceholderParity(
+  List<String> errors, {
+  required String locale,
+  required String key,
+  required Set<String> expected,
+  required Set<String> actual,
+}) {
+  for (final placeholder in expected) {
+    if (!actual.contains(placeholder)) {
+      errors.add('$locale:$key missing placeholder "{$placeholder}"');
+    }
+  }
+  for (final placeholder in actual) {
+    if (!expected.contains(placeholder)) {
+      errors.add('$locale:$key unexpected placeholder "{$placeholder}"');
+    }
+  }
 }
 
 bool _hasBalancedBraces(String value) {
@@ -161,14 +214,18 @@ void main() {
   group('ARB validator negative tests', () {
     final baseTemplate = <String, dynamic>{
       '@@locale': 'en',
+      'navHome': 'Home',
+      '@navHome': {'description': 'Navigation label for Home.'},
       'greeting': 'Hello {name}',
       '@greeting': {
+        'description': 'Greeting with user name.',
         'placeholders': {
           'name': {'type': 'String'},
         },
       },
-      'items': '{count, plural, =1{1 item} other{{count} items}}',
+      'items': '{count, plural, =0{No items} one{{count} item} other{{count} items}}',
       '@items': {
+        'description': 'Number of items.',
         'placeholders': {
           'count': {'type': 'int'},
         },
@@ -181,6 +238,7 @@ void main() {
         locales: {
           'sr_Latn': {
             '@@locale': 'sr_Latn',
+            'navHome': 'Početna',
             'greeting': 'Zdravo {name}',
             'extraKey': 'Višak',
           },
@@ -191,41 +249,85 @@ void main() {
       expect(errors, contains(contains('unexpected extra key "extraKey"')));
     });
 
-    test('fails on missing/mismatched placeholder, unbalanced braces, and TODO/empty values', () {
+    test('fails on missing/mismatched placeholder, unbalanced braces, and TODO/FIXME/empty values', () {
       final errors = validateArbBundles(
         template: baseTemplate,
         locales: {
           'sr_Latn': {
             '@@locale': 'sr_Latn',
+            'navHome': 'Početna {oops}',
             'greeting': 'Zdravo {wrongName',
-            'items': 'TODO',
+            'items': 'TODO FIXME',
           },
         },
       );
 
+      expect(
+        errors,
+        contains(contains('sr_Latn:navHome unexpected placeholder "{oops}"')),
+      );
       expect(errors, contains(contains('unbalanced ICU braces')));
       expect(errors, contains(contains('missing placeholder "{name}"')));
       expect(errors, contains(contains('contains TODO')));
+      expect(errors, contains(contains('contains FIXME')));
 
       final emptyErrors = validateArbBundles(
         template: baseTemplate,
         locales: {
           'sr_Latn': {
             '@@locale': 'sr_Latn',
+            'navHome': 'Početna',
             'greeting': '   ',
-            'items': '{count, plural, one{{count} stavka} few{{count} stavke} other{{count} stavki}}',
+            'items': '{count, plural, =0{Nema stavki} one{{count} stavka} few{{count} stavke} other{{count} stavki}}',
           },
         },
       );
       expect(emptyErrors, contains(contains('must be a non-empty string')));
     });
 
-    test('fails when Serbian plural omits the required few branch', () {
+    test('fails on invalid English template metadata, placeholders, markers, and plural branches', () {
+      final badTemplate = <String, dynamic>{
+        '@@locale': 'en',
+        'navHome': 'Home {undeclared}',
+        'todoKey': 'FIXME later',
+        '@todoKey': {'description': 'Has banned marker.'},
+        'items': '{count, plural, =1{1 item} other{{count} items}}',
+        '@items': {
+          'description': 'Missing =0 and one branches.',
+          'placeholders': {
+            'count': {'type': 'int'},
+          },
+        },
+      };
+
+      final errors = validateArbBundles(template: badTemplate, locales: {});
+
+      expect(
+        errors,
+        contains(contains('en:navHome missing @key metadata description')),
+      );
+      expect(
+        errors,
+        contains(contains('en:navHome unexpected placeholder "{undeclared}"')),
+      );
+      expect(errors, contains(contains('en:todoKey contains FIXME')));
+      expect(
+        errors,
+        contains(
+          contains(
+            'en:items English plural must include =0{}, one{}, and other{}',
+          ),
+        ),
+      );
+    });
+
+    test('fails when Serbian plural omits required =0 or few branches', () {
       final errors = validateArbBundles(
         template: baseTemplate,
         locales: {
           'sr': {
             '@@locale': 'sr',
+            'navHome': 'Почетна',
             'greeting': 'Здраво {name}',
             'items':
                 '{count, plural, one{{count} ставка} other{{count} ставки}}',
@@ -236,7 +338,9 @@ void main() {
       expect(
         errors,
         contains(
-          contains('Serbian plural must include one{}, few{}, and other{}'),
+          contains(
+            'Serbian plural must include =0{}, one{}, few{}, and other{}',
+          ),
         ),
       );
     });
