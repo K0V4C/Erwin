@@ -3,15 +3,37 @@ import '../../domain/domain.dart';
 /// Maximum allowed nesting depth for JSON sync payloads.
 const int maxJsonPayloadDepth = 16;
 
+/// Cross-platform JavaScript safe integer bounds (`±(2^53 - 1)`).
+const int minSafeJsonInt = -9007199254740991;
+const int maxSafeJsonInt = 9007199254740991;
+
 /// Redaction placeholder used in `toString()` outputs for secrets and tokens.
 const String redactedValue = '[REDACTED]';
 
 final RegExp _utcIsoTimestampPattern = RegExp(
-  r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$',
+  r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$',
 );
 
 final RegExp _printableAsciiPattern = RegExp(r'^[\x20-\x7E]+$');
 final RegExp _whitespacePattern = RegExp(r'\s');
+
+bool _isLeapYear(int year) =>
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+
+int _daysInMonth(int year, int month) => switch (month) {
+  1 || 3 || 5 || 7 || 8 || 10 || 12 => 31,
+  4 || 6 || 9 || 11 => 30,
+  2 => _isLeapYear(year) ? 29 : 28,
+  _ => 0,
+};
+
+void validateWholeMilliseconds(Duration value, String fieldName) {
+  if (value.inMicroseconds % Duration.microsecondsPerMillisecond != 0) {
+    throw FormatException(
+      '$fieldName must be specified in whole milliseconds.',
+    );
+  }
+}
 
 bool hasControlChars(String value) {
   for (var i = 0; i < value.length; i++) {
@@ -200,9 +222,28 @@ DateTime parseUtcTimestamp(Object? json, String fieldName) {
       'got ${json.runtimeType}.',
     );
   }
-  if (!_utcIsoTimestampPattern.hasMatch(json)) {
+  final match = _utcIsoTimestampPattern.firstMatch(json);
+  if (match == null) {
     throw FormatException(
       'Field "$fieldName" must include an explicit timezone offset (Z or ±HH:MM).',
+    );
+  }
+  final year = int.parse(match.group(1)!);
+  final month = int.parse(match.group(2)!);
+  final day = int.parse(match.group(3)!);
+  final hour = int.parse(match.group(4)!);
+  final minute = int.parse(match.group(5)!);
+  final second = int.parse(match.group(6)!);
+
+  if (month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > _daysInMonth(year, month) ||
+      hour > 23 ||
+      minute > 59 ||
+      second > 59) {
+    throw FormatException(
+      'Field "$fieldName" is not a valid ISO-8601 calendar date or time.',
     );
   }
   try {
@@ -222,14 +263,27 @@ DateTime? parseOptionalUtcTimestamp(Map<String, Object?> map, String key) {
   return parseUtcTimestamp(value, key);
 }
 
-Map<String, Object?> moneyToJson(Money money) => <String, Object?>{
-  'minorUnits': money.minorUnits,
-  'currency': money.currency.toJson(),
-};
+Map<String, Object?> moneyToJson(Money money) {
+  if (money.minorUnits < minSafeJsonInt || money.minorUnits > maxSafeJsonInt) {
+    throw FormatException(
+      'Money.minorUnits must be in $minSafeJsonInt..$maxSafeJsonInt '
+      '(got ${money.minorUnits}).',
+    );
+  }
+  return <String, Object?>{
+    'minorUnits': money.minorUnits,
+    'currency': money.currency.toJson(),
+  };
+}
 
 Money moneyFromJson(Object? json, String fieldName) {
   final map = requireJsonMap(json, fieldName);
-  final minorUnits = requireInt(map, 'minorUnits');
+  final minorUnits = requireInt(
+    map,
+    'minorUnits',
+    min: minSafeJsonInt,
+    max: maxSafeJsonInt,
+  );
   final currency = CurrencyCode.fromJson(map['currency']);
   return Money(minorUnits: minorUnits, currency: currency);
 }
@@ -297,8 +351,28 @@ Uri parseHttpsUri(
   if (hasControlChars(json)) {
     throw FormatException('$fieldName must not contain control characters.');
   }
-  final lowerRaw = json.toLowerCase();
-  if (json.contains('..') || lowerRaw.contains('%2e') || json.contains(r'\')) {
+  final queryIndex = json.indexOf('?');
+  final fragmentIndex = json.indexOf('#');
+  var pathEnd = json.length;
+  if (queryIndex != -1 && queryIndex < pathEnd) {
+    pathEnd = queryIndex;
+  }
+  if (fragmentIndex != -1 && fragmentIndex < pathEnd) {
+    pathEnd = fragmentIndex;
+  }
+  final beforeQueryOrFragment = json.substring(0, pathEnd);
+  final schemeEnd = beforeQueryOrFragment.indexOf('://');
+  final String rawPath;
+  if (schemeEnd != -1) {
+    final pathStart = beforeQueryOrFragment.indexOf('/', schemeEnd + 3);
+    rawPath = pathStart == -1 ? '' : beforeQueryOrFragment.substring(pathStart);
+  } else {
+    rawPath = beforeQueryOrFragment;
+  }
+  final lowerRawPath = rawPath.toLowerCase();
+  if (beforeQueryOrFragment.contains(r'\') ||
+      rawPath.contains('..') ||
+      lowerRawPath.contains('%2e')) {
     throw FormatException(
       '$fieldName must not contain path traversal segments.',
     );
@@ -341,6 +415,9 @@ String validateRelativeApiPath(String path, {required String fieldName}) {
 
 String redactUriForLogs(Uri uri) =>
     '${uri.scheme}://${uri.authority}${uri.path}';
+
+Object? freezeJsonValue(Object? value, {int maxDepth = maxJsonPayloadDepth}) =>
+    _freezeJsonValue(value, 0, maxDepth);
 
 Map<String, Object?> freezeJsonPayload(
   Map<String, Object?> payload, {
@@ -400,21 +477,6 @@ bool listEquals<T>(List<T> a, List<T> b) {
   }
   for (var i = 0; i < a.length; i++) {
     if (a[i] != b[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool mapEquals<K, V>(Map<K, V> a, Map<K, V> b) {
-  if (identical(a, b)) {
-    return true;
-  }
-  if (a.length != b.length) {
-    return false;
-  }
-  for (final entry in a.entries) {
-    if (!b.containsKey(entry.key) || b[entry.key] != entry.value) {
       return false;
     }
   }

@@ -79,6 +79,92 @@ void main() {
         throwsFormatException,
       );
     });
+
+    test('strictly validates RFC3339 calendar dates and clock components', () {
+      for (final invalidTimestamp in const <String>[
+        '2025-02-29T12:00:00Z',
+        '2025-02-30T12:00:00Z',
+        '2025-04-31T12:00:00Z',
+        '2025-13-01T12:00:00Z',
+        '2025-00-10T12:00:00Z',
+        '2100-02-29T00:00:00Z',
+        '2025-01-01T24:00:00Z',
+        '2025-01-01T12:60:00Z',
+        '2025-01-01T12:00:60Z',
+      ]) {
+        expect(
+          () => CloudSession.fromJson(<String, Object?>{
+            'userId': 'usr-01',
+            'accessToken': 'tok',
+            'expiresAtUtc': invalidTimestamp,
+            'provider': 'email',
+          }),
+          throwsFormatException,
+          reason: 'Expected impossible timestamp "$invalidTimestamp" to fail',
+        );
+      }
+
+      // Valid leap day and explicit non-Z offset must parse accurately.
+      final leapSession = CloudSession.fromJson(<String, Object?>{
+        'userId': 'usr-01',
+        'accessToken': 'tok',
+        'expiresAtUtc': '2024-02-29T23:30:00+02:00',
+        'provider': 'email',
+      });
+      expect(leapSession.expiresAtUtc, DateTime.utc(2024, 2, 29, 21, 30, 0));
+
+      final centuryLeapSession = CloudSession.fromJson(<String, Object?>{
+        'userId': 'usr-01',
+        'accessToken': 'tok',
+        'expiresAtUtc': '2000-02-29T00:15:00-05:00',
+        'provider': 'email',
+      });
+      expect(
+        centuryLeapSession.expiresAtUtc,
+        DateTime.utc(2000, 2, 29, 5, 15, 0),
+      );
+    });
+
+    test('allows opaque query parameters containing dot sequences in HTTPS URIs while blocking path traversal', () {
+      final signIn = CloudAuthSignInRequest(
+        provider: CloudAuthProvider.oidc,
+        redirectUri: Uri.parse(
+          'https://app.example.invalid/callback?state=v1..opaque%2etoken',
+        ),
+      );
+      expect(CloudAuthSignInRequest.fromJson(signIn.toJson()), signIn);
+
+      final linkAttempt = OpenBankingLinkAttemptDto(
+        attemptId: idA,
+        connectionId: idB,
+        authorizationUri: Uri.parse(
+          'https://auth.bank.example.invalid/authorize?state=abc..def&next=%2e%2e',
+        ),
+        expiresAtUtc: utcTime.add(const Duration(minutes: 10)),
+      );
+      expect(
+        OpenBankingLinkAttemptDto.fromJson(linkAttempt.toJson()),
+        linkAttempt,
+      );
+
+      // Path traversal must still be rejected even when query is allowed.
+      for (final badUri in const <String>[
+        'https://auth.bank.example.invalid/authorize/../admin?state=ok',
+        'https://auth.bank.example.invalid/authorize/%2e%2e/admin?state=ok',
+        r'https://auth.bank.example.invalid/authorize\admin?state=ok',
+      ]) {
+        expect(
+          () => OpenBankingLinkAttemptDto.fromJson(<String, Object?>{
+            'attemptId': idA.value,
+            'connectionId': idB.value,
+            'authorizationUri': badUri,
+            'expiresAtUtc': '2026-12-12T14:40:00Z',
+          }),
+          throwsFormatException,
+          reason: 'Expected traversal URI "$badUri" to be rejected',
+        );
+      }
+    });
   });
 
   group('Sync DTOs', () {
@@ -274,6 +360,73 @@ void main() {
         );
       },
     );
+
+    test('enforces cross-platform JS safe integer bounds on Money JSON read and write', () {
+      const maxSafe = 9007199254740991;
+      const minSafe = -9007199254740991;
+
+      final maxBudget = SharedBudgetDto(
+        id: idA,
+        name: 'Max Safe',
+        limit: const Money(minorUnits: maxSafe, currency: CurrencyCode.eur),
+        epoch: 1,
+        members: const <SharedBudgetMemberDto>[],
+        updatedAtUtc: utcTime,
+      );
+      expect(SharedBudgetDto.fromJson(maxBudget.toJson()), maxBudget);
+
+      final minTx = OpenBankingTransactionDto(
+        externalTransactionId: 'ext-min',
+        accountId: idA,
+        amount: const Money(minorUnits: minSafe, currency: CurrencyCode.eur),
+        bookedOn: LocalDate(2026, 12, 11),
+        description: 'Boundary',
+        pending: false,
+      );
+      expect(OpenBankingTransactionDto.fromJson(minTx.toJson()), minTx);
+
+      // Values outside ±(2^53 - 1) must be rejected on both write and read.
+      final tooLargeBudget = SharedBudgetDto(
+        id: idA,
+        name: 'Overflow',
+        limit: const Money(minorUnits: maxSafe + 1, currency: CurrencyCode.eur),
+        epoch: 1,
+        members: const <SharedBudgetMemberDto>[],
+        updatedAtUtc: utcTime,
+      );
+      expect(() => tooLargeBudget.toJson(), throwsFormatException);
+
+      final tooSmallTx = OpenBankingTransactionDto(
+        externalTransactionId: 'ext-underflow',
+        accountId: idA,
+        amount: const Money(
+          minorUnits: minSafe - 1,
+          currency: CurrencyCode.eur,
+        ),
+        bookedOn: LocalDate(2026, 12, 11),
+        description: 'Underflow',
+        pending: false,
+      );
+      expect(() => tooSmallTx.toJson(), throwsFormatException);
+
+      for (final outOfRange in const <int>[maxSafe + 1, minSafe - 1]) {
+        expect(
+          () => SharedBudgetDto.fromJson(<String, Object?>{
+            'id': idA.value,
+            'name': 'Household',
+            'limit': <String, Object?>{
+              'minorUnits': outOfRange,
+              'currency': 'EUR',
+            },
+            'epoch': 1,
+            'members': const <Object?>[],
+            'updatedAtUtc': '2026-12-12T14:30:00Z',
+          }),
+          throwsFormatException,
+          reason: 'Expected minorUnits=$outOfRange to be rejected',
+        );
+      }
+    });
 
     test('PushDeviceRegistrationDto round-trips and redacts pushToken', () {
       final reg = PushDeviceRegistrationDto(

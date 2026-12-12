@@ -38,8 +38,13 @@ final class CloudError {
         'statusCode must be in 100..599 (got $statusCode).',
       );
     }
-    if (retryAfter != null && retryAfter.isNegative) {
-      throw const FormatException('retryAfter must not be negative.');
+    if (retryAfter != null) {
+      if (retryAfter.isNegative || retryAfter > maxRetryAfter) {
+        throw FormatException(
+          'retryAfter must be in 0..${maxRetryAfter.inSeconds}s.',
+        );
+      }
+      validateWholeMilliseconds(retryAfter, 'retryAfter');
     }
     final validatedCorrelation = validateCorrelationId(correlationId);
     return CloudError._(
@@ -185,7 +190,12 @@ final class CloudError {
     final code = requireEnum(map, 'code', CloudErrorCode.values);
     final message = requireString(map, 'message');
     final statusCode = optionalInt(map, 'statusCode', min: 100, max: 599);
-    final retryAfterMs = optionalInt(map, 'retryAfterMs', min: 0);
+    final retryAfterMs = optionalInt(
+      map,
+      'retryAfterMs',
+      min: 0,
+      max: maxRetryAfter.inMilliseconds,
+    );
     final correlationId = optionalString(map, 'correlationId');
 
     return CloudError(
@@ -198,6 +208,8 @@ final class CloudError {
       correlationId: correlationId,
     );
   }
+
+  static const Duration maxRetryAfter = Duration(days: 365);
 
   final CloudErrorCode code;
   final String message;

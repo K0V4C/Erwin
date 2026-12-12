@@ -406,5 +406,328 @@ void main() {
       expect(text, isNot(contains('never-log-this')));
       expect(text, contains('1.0.0'));
     });
+
+    test('mutating requests never invoke offlineFallback across offline and timeout paths', () async {
+      const mutatingMethods = <CloudHttpMethod>[
+        CloudHttpMethod.post,
+        CloudHttpMethod.put,
+        CloudHttpMethod.patch,
+        CloudHttpMethod.delete,
+      ];
+
+      for (final method in mutatingMethods) {
+        var fallbackCalls = 0;
+
+        // 1. Offline config
+        final offlineBoundary = CloudClientBoundary(
+          config: CloudConfig.offline(),
+          transport: _FakeCloudTransport(
+            (_, _, _, _) async => throw StateError('must not run'),
+          ),
+        );
+        final offlineRes = await offlineBoundary.execute<int>(
+          CloudRequest(method: method, path: '/v1/sync/push'),
+          requiresAuth: false,
+          parser: (_) => 1,
+          offlineFallback: () {
+            fallbackCalls++;
+            return 99;
+          },
+          fallbackOnTimeout: true,
+        );
+        expect(offlineRes.errorOrNull?.code, CloudErrorCode.offline);
+
+        // 2. Connectivity false
+        final disconnectedBoundary = CloudClientBoundary(
+          config: remoteConfig,
+          transport: _FakeCloudTransport(
+            (_, _, _, _) async => throw StateError('must not run'),
+          ),
+          isOnline: () async => false,
+        );
+        final disconnectedRes = await disconnectedBoundary.execute<int>(
+          CloudRequest(method: method, path: '/v1/sync/push'),
+          requiresAuth: false,
+          parser: (_) => 1,
+          offlineFallback: () {
+            fallbackCalls++;
+            return 99;
+          },
+          fallbackOnTimeout: true,
+        );
+        expect(disconnectedRes.errorOrNull?.code, CloudErrorCode.offline);
+
+        // 3. Transport offline exception
+        final transportOfflineBoundary = CloudClientBoundary(
+          config: remoteConfig,
+          transport: _FakeCloudTransport(
+            (_, _, _, _) async => throw const CloudTransportException.offline(),
+          ),
+        );
+        final transportOfflineRes = await transportOfflineBoundary.execute<int>(
+          CloudRequest(method: method, path: '/v1/sync/push'),
+          requiresAuth: false,
+          parser: (_) => 1,
+          offlineFallback: () {
+            fallbackCalls++;
+            return 99;
+          },
+          fallbackOnTimeout: true,
+        );
+        expect(transportOfflineRes.errorOrNull?.code, CloudErrorCode.offline);
+
+        // 4. Transport timeout exception
+        final transportTimeoutBoundary = CloudClientBoundary(
+          config: remoteConfig,
+          transport: _FakeCloudTransport(
+            (_, _, _, _) async => throw const CloudTransportException.timeout(),
+          ),
+        );
+        final transportTimeoutRes = await transportTimeoutBoundary.execute<int>(
+          CloudRequest(method: method, path: '/v1/sync/push'),
+          requiresAuth: false,
+          parser: (_) => 1,
+          offlineFallback: () {
+            fallbackCalls++;
+            return 99;
+          },
+          fallbackOnTimeout: true,
+        );
+        expect(transportTimeoutRes.errorOrNull?.code, CloudErrorCode.timeout);
+
+        // 5. Stalled timeout
+        final stalledBoundary = CloudClientBoundary(
+          config: remoteConfig,
+          transport: _FakeCloudTransport(
+            (_, _, _, _) => Completer<CloudResponse>().future,
+          ),
+        );
+        final stalledRes = await stalledBoundary.execute<int>(
+          CloudRequest(
+            method: method,
+            path: '/v1/sync/push',
+            timeoutOverride: const Duration(milliseconds: 15),
+          ),
+          requiresAuth: false,
+          parser: (_) => 1,
+          offlineFallback: () {
+            fallbackCalls++;
+            return 99;
+          },
+          fallbackOnTimeout: true,
+        );
+        expect(stalledRes.errorOrNull?.code, CloudErrorCode.timeout);
+        expect(
+          fallbackCalls,
+          0,
+          reason: '${method.name} must never invoke offlineFallback',
+        );
+      }
+    });
+
+    test('wraps throwing isOnline, bearerTokenProvider, and offlineFallback callbacks safely', () async {
+      final transport = _FakeCloudTransport((_, _, _, _) async {
+        throw StateError('Transport must not be called');
+      });
+
+      // isOnline throws -> offline failure for mutation (or without fallback)
+      final onlineThrowBoundary = CloudClientBoundary(
+        config: remoteConfig,
+        transport: transport,
+        isOnline: () async => throw StateError('SECRET_CONNECTIVITY_PII'),
+      );
+      final onlineThrowFailure = await onlineThrowBoundary.execute<int>(
+        CloudRequest(method: CloudHttpMethod.get, path: '/v1/sync'),
+        requiresAuth: false,
+        parser: (_) => 1,
+      );
+      expect(onlineThrowFailure.errorOrNull?.code, CloudErrorCode.offline);
+      expect(
+        onlineThrowFailure.errorOrNull!.message,
+        isNot(contains('SECRET_CONNECTIVITY_PII')),
+      );
+      expect(transport.callCount, 0);
+
+      // isOnline throws on GET with offlineFallback -> runs fallback
+      final onlineThrowFallback = await onlineThrowBoundary.execute<int>(
+        CloudRequest(method: CloudHttpMethod.get, path: '/v1/sync'),
+        requiresAuth: false,
+        parser: (_) => 1,
+        offlineFallback: () => 17,
+      );
+      expect(onlineThrowFallback, const CloudSuccess<int>(17));
+      expect(transport.callCount, 0);
+
+      // bearerTokenProvider throws -> unauthenticated WITHOUT fallback or transport
+      var fallbackInvoked = false;
+      final tokenThrowBoundary = CloudClientBoundary(
+        config: remoteConfig,
+        transport: transport,
+        bearerTokenProvider: () async =>
+            throw StateError('SECRET_KEYCHAIN_TOKEN'),
+      );
+      final tokenThrowRes = await tokenThrowBoundary.execute<int>(
+        CloudRequest(method: CloudHttpMethod.get, path: '/v1/auth/me'),
+        parser: (_) => 1,
+        offlineFallback: () {
+          fallbackInvoked = true;
+          return 42;
+        },
+      );
+      expect(tokenThrowRes.errorOrNull?.code, CloudErrorCode.unauthenticated);
+      expect(
+        tokenThrowRes.errorOrNull!.message,
+        isNot(contains('SECRET_KEYCHAIN_TOKEN')),
+      );
+      expect(fallbackInvoked, isFalse);
+      expect(transport.callCount, 0);
+
+      // offlineFallback throws -> sanitized typed CloudFailure
+      final offlineBoundary = CloudClientBoundary(
+        config: CloudConfig.offline(),
+        transport: transport,
+      );
+      final fallbackThrowRes = await offlineBoundary.execute<int>(
+        CloudRequest(method: CloudHttpMethod.get, path: '/v1/sync'),
+        requiresAuth: false,
+        parser: (_) => 1,
+        offlineFallback: () => throw StateError('SECRET_CACHE_PII'),
+      );
+      expect(fallbackThrowRes.isFailure, isTrue);
+      expect(fallbackThrowRes.errorOrNull?.code, CloudErrorCode.unknown);
+      expect(
+        fallbackThrowRes.errorOrNull!.message,
+        isNot(contains('SECRET_CACHE_PII')),
+      );
+      expect(transport.callCount, 0);
+    });
+
+    test('enforces actual UTF-8 response byte length even when byteLength is understated', () async {
+      // 40 4-byte emoji characters = 160 UTF-8 bytes (> 128 maxResponseBytes),
+      // while reported byteLength is understated as 10.
+      final multibyteBody = jsonEncode(<String, Object?>{'text': '😀' * 40});
+      expect(utf8.encode(multibyteBody).length, greaterThan(128));
+
+      var parserCalled = false;
+      final transport = _FakeCloudTransport((_, _, _, _) async {
+        return CloudResponse(
+          statusCode: 200,
+          body: multibyteBody,
+          byteLength: 10,
+        );
+      });
+      final boundary = CloudClientBoundary(
+        config: remoteConfig,
+        transport: transport,
+      );
+
+      final result = await boundary.execute<Object?>(
+        CloudRequest(method: CloudHttpMethod.get, path: '/v1/sync'),
+        requiresAuth: false,
+        parser: (json) {
+          parserCalled = true;
+          return json;
+        },
+      );
+
+      expect(result.errorOrNull?.code, CloudErrorCode.serializationError);
+      expect(parserCalled, isFalse);
+    });
+
+    test('CloudRequest validates JSON body values and deep-freezes nested structures', () {
+      expect(
+        () => CloudRequest(
+          method: CloudHttpMethod.post,
+          path: '/v1/sync',
+          body: <String, Object?>{'bad': double.nan},
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => CloudRequest(
+          method: CloudHttpMethod.post,
+          path: '/v1/sync',
+          body: <String, Object?>{'bad': double.infinity},
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => CloudRequest(
+          method: CloudHttpMethod.post,
+          path: '/v1/sync',
+          body: DateTime.utc(2026),
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => CloudRequest(
+          method: CloudHttpMethod.post,
+          path: '/v1/sync',
+          body: <Object?, Object?>{1: 'non-string-key'},
+        ),
+        throwsFormatException,
+      );
+
+      final nestedList = <Object?>['a'];
+      final nestedMap = <String, Object?>{'items': nestedList};
+      final req = CloudRequest(
+        method: CloudHttpMethod.post,
+        path: '/v1/sync',
+        body: nestedMap,
+      );
+
+      // Mutating caller inputs must not affect the frozen request body.
+      nestedList.add('mutated');
+      nestedMap['extra'] = true;
+
+      final frozenMap = req.body! as Map<String, Object?>;
+      expect(frozenMap.containsKey('extra'), isFalse);
+      expect(frozenMap['items'], <Object?>['a']);
+      expect(() => frozenMap['injected'] = 1, throwsUnsupportedError);
+      expect(
+        () => (frozenMap['items']! as List<Object?>).add('x'),
+        throwsUnsupportedError,
+      );
+    });
+
+    test(
+      'ignores oversized Retry-After integers without overflowing or throwing',
+      () async {
+        for (final statusCode in const <int>[429, 503]) {
+          for (final rawRetryAfter in const <String>[
+            '9223372036854775807',
+            '999999999999999999999999',
+            '99999999999',
+          ]) {
+            final transport = _FakeCloudTransport((_, _, _, _) async {
+              return CloudResponse(
+                statusCode: statusCode,
+                headers: <String, String>{'Retry-After': rawRetryAfter},
+              );
+            });
+            final boundary = CloudClientBoundary(
+              config: remoteConfig,
+              transport: transport,
+            );
+
+            final result = await boundary.execute<int>(
+              CloudRequest(method: CloudHttpMethod.get, path: '/v1/sync'),
+              requiresAuth: false,
+              parser: (_) => 1,
+            );
+
+            expect(result.isFailure, isTrue);
+            expect(
+              result.errorOrNull!.code,
+              statusCode == 429
+                  ? CloudErrorCode.rateLimited
+                  : CloudErrorCode.serverUnavailable,
+            );
+            expect(result.errorOrNull!.statusCode, statusCode);
+            expect(result.errorOrNull!.retryAfter, isNull);
+          }
+        }
+      },
+    );
   });
 }

@@ -182,8 +182,19 @@ final class CloudConfig {
     final baseUri = rawBaseUri == null
         ? null
         : parseHttpsUri(rawBaseUri, fieldName: 'baseUri');
-    final connectTimeoutMs = requireInt(map, 'connectTimeoutMs', min: 1);
-    final requestTimeoutMs = requireInt(map, 'requestTimeoutMs', min: 1);
+    final maxTimeoutMs = maxTimeout.inMilliseconds;
+    final connectTimeoutMs = requireInt(
+      map,
+      'connectTimeoutMs',
+      min: 1,
+      max: maxTimeoutMs,
+    );
+    final requestTimeoutMs = requireInt(
+      map,
+      'requestTimeoutMs',
+      min: 1,
+      max: maxTimeoutMs,
+    );
     final maxResponseBytes = requireInt(
       map,
       'maxResponseBytes',
@@ -222,6 +233,8 @@ final class CloudConfig {
     required Duration connectTimeout,
     required Duration requestTimeout,
   }) {
+    validateWholeMilliseconds(connectTimeout, 'connectTimeout');
+    validateWholeMilliseconds(requestTimeout, 'requestTimeout');
     if (connectTimeout <= Duration.zero || connectTimeout > maxTimeout) {
       throw FormatException(
         'connectTimeout must be > 0 and <= ${maxTimeout.inSeconds}s.',

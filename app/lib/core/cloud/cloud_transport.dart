@@ -21,6 +21,7 @@ final class CloudRequest {
     final validatedPath = validateRelativeApiPath(path, fieldName: 'path');
     final validatedHeaders = _validateHeaders(headers);
     final validatedQuery = _validateQueryParameters(queryParameters);
+    final frozenBody = body == null ? null : freezeJsonValue(body);
     if (timeoutOverride != null &&
         (timeoutOverride <= Duration.zero ||
             timeoutOverride > CloudConfig.maxTimeout)) {
@@ -34,7 +35,7 @@ final class CloudRequest {
       path: validatedPath,
       queryParameters: validatedQuery,
       headers: validatedHeaders,
-      body: body,
+      body: frozenBody,
       timeoutOverride: timeoutOverride,
     );
   }
@@ -240,21 +241,33 @@ final class CloudClientBoundary {
   }) async {
     if (config.adapterMode == CloudAdapterMode.offline ||
         config.baseUri == null) {
-      return _offlineOrFallback(offlineFallback);
+      return _offlineOrFallback(request, offlineFallback);
     }
 
     if (isOnline != null) {
-      final online = await isOnline!();
+      final bool online;
+      try {
+        online = await isOnline!();
+      } catch (_) {
+        return _offlineOrFallback(request, offlineFallback);
+      }
       if (!online) {
-        return _offlineOrFallback(offlineFallback);
+        return _offlineOrFallback(request, offlineFallback);
       }
     }
 
     var outboundRequest = request;
     if (requiresAuth) {
-      final token = bearerTokenProvider == null
-          ? null
-          : await bearerTokenProvider!();
+      final String? token;
+      try {
+        token = bearerTokenProvider == null
+            ? null
+            : await bearerTokenProvider!();
+      } catch (_) {
+        return CloudFailure<T>(
+          CloudError.unauthenticated('Failed to obtain bearer token.'),
+        );
+      }
       if (token == null ||
           token.trim().isEmpty ||
           hasHeaderInjectionChars(token)) {
@@ -294,16 +307,21 @@ final class CloudClientBoundary {
           .timeout(effectiveTimeout);
     } on TimeoutException {
       return _timeoutOrFallback(
+        request,
         offlineFallback: offlineFallback,
         fallbackOnTimeout: fallbackOnTimeout,
       );
     } on CloudTransportException catch (error) {
       return switch (error.kind) {
         CloudTransportErrorKind.timeout => _timeoutOrFallback(
+          request,
           offlineFallback: offlineFallback,
           fallbackOnTimeout: fallbackOnTimeout,
         ),
-        CloudTransportErrorKind.offline => _offlineOrFallback(offlineFallback),
+        CloudTransportErrorKind.offline => _offlineOrFallback(
+          request,
+          offlineFallback,
+        ),
         CloudTransportErrorKind.cancelled => CloudFailure<T>(
           CloudError.cancelled(),
         ),
@@ -318,7 +336,9 @@ final class CloudClientBoundary {
     final correlationId = _extractCorrelationId(response.headers);
 
     if (response.statusCode >= 200 && response.statusCode <= 299) {
-      if (response.byteLength > config.maxResponseBytes) {
+      final actualByteLength = utf8.encode(response.body).length;
+      if (response.byteLength > config.maxResponseBytes ||
+          actualByteLength > config.maxResponseBytes) {
         return CloudFailure<T>(
           CloudError.serializationError(
             'Response exceeded maximum allowed size.',
@@ -359,19 +379,36 @@ final class CloudClientBoundary {
     return CloudFailure<T>(_mapHttpError(response, correlationId));
   }
 
-  CloudResult<T> _offlineOrFallback<T>(T Function()? offlineFallback) {
-    if (offlineFallback != null) {
+  bool _isReadOnlyFallbackEligible(CloudRequest request) =>
+      request.method == CloudHttpMethod.get;
+
+  CloudResult<T> _invokeOfflineFallback<T>(T Function() offlineFallback) {
+    try {
       return CloudSuccess<T>(offlineFallback());
+    } catch (_) {
+      return CloudFailure<T>(CloudError.unknown('Offline fallback failed.'));
+    }
+  }
+
+  CloudResult<T> _offlineOrFallback<T>(
+    CloudRequest request,
+    T Function()? offlineFallback,
+  ) {
+    if (offlineFallback != null && _isReadOnlyFallbackEligible(request)) {
+      return _invokeOfflineFallback(offlineFallback);
     }
     return CloudFailure<T>(CloudError.offline());
   }
 
-  CloudResult<T> _timeoutOrFallback<T>({
+  CloudResult<T> _timeoutOrFallback<T>(
+    CloudRequest request, {
     required T Function()? offlineFallback,
     required bool fallbackOnTimeout,
   }) {
-    if (offlineFallback != null && fallbackOnTimeout) {
-      return CloudSuccess<T>(offlineFallback());
+    if (offlineFallback != null &&
+        fallbackOnTimeout &&
+        _isReadOnlyFallbackEligible(request)) {
+      return _invokeOfflineFallback(offlineFallback);
     }
     return CloudFailure<T>(CloudError.timeout());
   }
@@ -426,7 +463,9 @@ final class CloudClientBoundary {
       return null;
     }
     final seconds = int.tryParse(raw);
-    if (seconds == null || seconds < 0) {
+    if (seconds == null ||
+        seconds < 0 ||
+        seconds > CloudError.maxRetryAfter.inSeconds) {
       return null;
     }
     return Duration(seconds: seconds);

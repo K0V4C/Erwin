@@ -142,6 +142,45 @@ void main() {
         () => CloudConfig.offline(maxResponseBytes: 10 * 1024 * 1024 + 1),
         throwsFormatException,
       );
+
+      // Sub-millisecond durations must be rejected at construction.
+      expect(
+        () => CloudConfig.offline(
+          connectTimeout: const Duration(microseconds: 500),
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => CloudConfig.offline(
+          requestTimeout: const Duration(milliseconds: 1000, microseconds: 1),
+        ),
+        throwsFormatException,
+      );
+    });
+
+    test('CloudConfig.fromJson rejects out-of-range duration integers before conversion', () {
+      for (final badMs in const <int>[0, -5, 120001, 9007199254740991]) {
+        expect(
+          () => CloudConfig.fromJson(<String, Object?>{
+            'adapterMode': 'offline',
+            'connectTimeoutMs': badMs,
+            'requestTimeoutMs': 2000,
+            'maxResponseBytes': 1024,
+          }),
+          throwsFormatException,
+          reason: 'Expected connectTimeoutMs=$badMs to be rejected',
+        );
+        expect(
+          () => CloudConfig.fromJson(<String, Object?>{
+            'adapterMode': 'offline',
+            'connectTimeoutMs': 1000,
+            'requestTimeoutMs': badMs,
+            'maxResponseBytes': 1024,
+          }),
+          throwsFormatException,
+          reason: 'Expected requestTimeoutMs=$badMs to be rejected',
+        );
+      }
     });
 
     test('rejects path traversal and injection in CloudEndpointPaths', () {
@@ -255,6 +294,43 @@ void main() {
         );
       },
     );
+
+    test('CloudError enforces whole-millisecond retryAfter and pre-conversion JSON bounds', () {
+      expect(
+        () => CloudError.rateLimited(
+          retryAfter: const Duration(microseconds: 500),
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => CloudError.rateLimited(
+          retryAfter: const Duration(milliseconds: 10, microseconds: 1),
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => CloudError.rateLimited(
+          retryAfter: CloudError.maxRetryAfter + const Duration(seconds: 1),
+        ),
+        throwsFormatException,
+      );
+
+      for (final badMs in <int>[
+        -1,
+        CloudError.maxRetryAfter.inMilliseconds + 1,
+        9007199254740991,
+      ]) {
+        expect(
+          () => CloudError.fromJson(<String, Object?>{
+            'code': 'rateLimited',
+            'message': 'Rate limit exceeded.',
+            'retryAfterMs': badMs,
+          }),
+          throwsFormatException,
+          reason: 'Expected retryAfterMs=$badMs to be rejected',
+        );
+      }
+    });
 
     test('CloudResult supports exhaustive pattern matching', () {
       const CloudResult<int> ok = CloudSuccess<int>(42);
