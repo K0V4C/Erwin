@@ -23,7 +23,23 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Options:** 1) Add haiku (claude-haiku-5.5, high) as a 4th mandatory parallel review_panel slot alongside gemini, argon, and sol without touching protected factory/bin/* scripts; 2) Modify protected factory/bin/route and factory/bin/job to support an optional opt-in review_panel flag.
 - **Choice:** Option 1: Add haiku (claude-haiku-5.5, high) as the 4th mandatory review_panel slot and route steps.intake to claude-haiku-5.5 (medium), keeping gemini-4-neon for primary reasoning/security steps and leaving factory/bin/* untouched.
 
-## D-003: Conserved 1/k job spend attribution, active-only alerts, and TTL-cached background reconciliation
+## D-003: Pure-Dart Zero-Dependency Cloud Contract Layer & Honest Offline Adapters
+- **Date:** 2026-12-12T22:02:23+00:00
+- **Job:** issue-72-730e8a6f8eff4697831dbfa68fa1c613
+- **Status:** proposed
+- **Context:** Issue #72 requires provider-neutral, Azure-ready app-side cloud contracts under app/lib/core/cloud/ without provisioning Azure resources or adding cloud/HTTP SDKs before owner cloud sign-off.
+- **Options:** (A) Add package:http and optional HTTP loopback flags; (B) Pure-Dart CloudTransport abstraction with zero new pubspec dependencies, unconditional HTTPS enforcement in CloudConfig, explicit Money JSON helper in core/cloud/, and honest offline-adapter split (empty/noop reads & idempotent disconnects succeed while remote mutations return CloudErrorCode.offline).
+- **Choice:** Selected (B) to preserve zero-dependency cross-platform portability across android/ios/macos/linux/windows/web, eliminate HTTP downgrade misconfiguration risk, keep app/lib/core/domain/ untouched, and prevent offline mode from silently misreporting unsynced remote mutations as succeeded.
+
+## D-004: Local Private SQLite Cache + Immutable Per-Device Append-Only Sync Directory
+- **Date:** 2026-12-12T12:52:51Z
+- **Job:** research-syncthing-storage
+- **Status:** proposed
+- **Context:** Issue `#10` requires a cross-platform storage architecture that lets privacy-conscious users optionally point Erwin at a Syncthing-synced folder across Android, iOS, macOS, Linux, and Windows (with honest Web fallback) without risking financial data loss or silent corruption.
+- **Options:** (A) Sync a live SQLite database (`*.db`/`-wal`/`-shm`) directly in the user-selected folder, (B) Sync a single mutable JSON/CRDT file rewritten in-place by every device, (C) Keep SQLite strictly in OS-private app storage as a disposable, rebuildable read/query cache backed by crash-safe private `local_journal/` + `accepted_remote_log/` + `exclusion_mirror/` + `private_quarantine/`, and store only immutable, integrity-framed, per-device append-only JSONL op segments (`ops/<device-id>/<ulid>.jsonl`, mandatory full authoritative replay in v1), export-only hash-verified snapshots (`snapshots/<device-id>/<ulid>.json`), `versions/` floor markers, `exclusions/` markers, and `manifest.json` published via race-safe no-clobber staging + `fsync` before close + exact-digest read-back verification, with Class A deterministic auto-merge and Class B user-visible conflict queue for concurrent financial edits.
+- **Choice:** Selected (C) (specified in `docs/research/syncthing-storage.md`) because live SQLite syncing risks WAL/SHM split-brain and non-atomic B-tree corruption, single-file writes create frequent `.sync-conflict` races, and per-device immutable ULID segments eliminate normal write-write collisions while remaining compatible with Android SAF, Apple App Sandbox bookmarks, Windows file locking, and explicit conflict recovery.
+
+## D-005: Conserved 1/k job spend attribution, active-only alerts, and TTL-cached background reconciliation
 - **Date:** 2026-12-12T19:35:10+00:00
 - **Job:** issue-91-1cb3e8c09a6540e187088e45a6521786
 - **Status:** proposed
