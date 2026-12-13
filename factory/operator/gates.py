@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from factory.operator.comments import CommentReconciliation
@@ -52,8 +54,14 @@ def format_iso_utc(value: dt.datetime) -> str:
 class ClaimInfo:
     issue_number: int
     claim_sha: str
-    owner_login: str
+    owner_login: str | None = None
     active: bool = True
+    repo: str = ""
+    job: str = ""
+    worker_owner: str = ""
+    head_branch: str = ""
+    base_branch: str = ""
+    local_owned: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,6 +96,7 @@ class ClaimEligibility:
     can_write: bool
     can_merge: bool
     can_peer_review: bool
+    ambiguous_claim: bool = False
     reasons: tuple[str, ...] = ()
 
 
@@ -311,51 +320,125 @@ def evaluate_claim_and_peer_eligibility(
     me: str,
     peer: str,
     *,
+    expected_repo: str = "K0V4C/Erwin",
     trust: TrustDecision | None = None,
     ci: CiDecision | None = None,
     trusted_owners: Iterable[str] = DEFAULT_TRUSTED_OWNERS,
 ) -> ClaimEligibility:
-    """Factory claim protects writer from non-claimant writes/merges while allowing read-only peer review."""
+    """Real issue_claim.py compatibility: worker-ID claims require local WAL proof for writes while allowing peer read-only review."""
     owners = tuple(o.strip().lstrip("@") for o in trusted_owners if o.strip())
     trust_res = trust or evaluate_trust_and_holds(pr, owners)
     ci_res = ci or evaluate_ci_terminal_pass(
         pr.checks, pr.head_sha, required_names=pr.required_check_names or None
     )
+    pr_author = normalize_owner(pr.author, owners)
     body_claim_sha = extract_claim_sha(pr.body)
 
+    linked_claims = [claims[n] for n in pr.linked_issue_numbers if n in claims and claims[n].active]
     matched_claim: ClaimInfo | None = None
-    for issue_num in pr.linked_issue_numbers:
-        c = claims.get(issue_num)
-        if c and c.active:
-            matched_claim = c
-            break
-    if matched_claim is None and body_claim_sha:
+    if body_claim_sha:
         for c in claims.values():
             if c.active and c.claim_sha == body_claim_sha:
                 matched_claim = c
                 break
-
-    if matched_claim is not None:
-        writer_owner = normalize_owner(matched_claim.owner_login, owners)
-        is_factory_claimed = True
-        claim_sha = matched_claim.claim_sha
-    else:
-        writer_owner = normalize_owner(pr.author, owners)
-        is_factory_claimed = False
-        claim_sha = body_claim_sha
+    elif linked_claims:
+        matched_claim = linked_claims[0]
 
     reasons: list[str] = []
     if trust_res.hard_hold:
         reasons.extend(trust_res.reasons)
+    if pr.required_checks_inaccessible:
+        reasons.append("required status checks are inaccessible")
+
+    # Factory-claimed PR: has body claim marker OR linked issue has active remote claim.
+    expects_claim = bool(body_claim_sha or linked_claims)
+    if expects_claim:
+        if matched_claim is None:
+            reasons.append("PR carries claim marker but matching active remote claim is missing")
+            return ClaimEligibility(
+                writer_owner=None,
+                claim_sha=body_claim_sha,
+                is_factory_claimed=True,
+                can_write=False,
+                can_merge=False,
+                can_peer_review=False,
+                ambiguous_claim=True,
+                reasons=tuple(reasons),
+            )
+        if body_claim_sha and matched_claim.claim_sha != body_claim_sha:
+            reasons.append("PR body claim marker SHA does not match active remote claim")
+        if matched_claim.repo and matched_claim.repo != expected_repo:
+            reasons.append(f"claim repo {matched_claim.repo!r} != {expected_repo!r}")
+        if matched_claim.head_branch and matched_claim.head_branch != pr.head_ref:
+            reasons.append(f"claim head branch {matched_claim.head_branch!r} != PR head {pr.head_ref!r}")
+        if matched_claim.base_branch and matched_claim.base_branch != pr.base_ref:
+            reasons.append(f"claim base branch {matched_claim.base_branch!r} != PR base {pr.base_ref!r}")
+        if pr.linked_issue_numbers and matched_claim.issue_number not in pr.linked_issue_numbers:
+            reasons.append(f"claim issue #{matched_claim.issue_number} not in PR linked issues")
+
+        claim_mismatch = len(reasons) > (len(trust_res.reasons) + (1 if pr.required_checks_inaccessible else 0))
+        if claim_mismatch:
+            return ClaimEligibility(
+                writer_owner=None,
+                claim_sha=matched_claim.claim_sha,
+                is_factory_claimed=True,
+                can_write=False,
+                can_merge=False,
+                can_peer_review=False,
+                ambiguous_claim=True,
+                reasons=tuple(reasons),
+            )
+
+        # Canonical claim matches PR. Determine login owner + local checkout proof.
+        explicit_login = normalize_owner(matched_claim.owner_login, owners)
+        writer_owner = explicit_login or pr_author
+        has_writer_proof = (
+            matched_claim.local_owned
+            or (explicit_login == me and not matched_claim.worker_owner)
+        )
+        can_write = (
+            (not trust_res.hard_hold)
+            and (not pr.required_checks_inaccessible)
+            and writer_owner == me
+            and has_writer_proof
+        )
+        if writer_owner == me and not has_writer_proof:
+            reasons.append("missing local checkout worker-id/WAL proof for factory claim")
+        can_merge = can_write and not pr.is_draft
+        # Authenticated non-author peer CAN review matching peer PR read-only even with 32-hex worker owner!
+        can_peer_review = (
+            (not trust_res.hard_hold)
+            and (not pr.required_checks_inaccessible)
+            and (not pr.is_draft)
+            and (not pr.is_cross_repository)
+            and pr_author == peer
+            and writer_owner == peer
+            and ci_res.passed
+        )
+        if not ci_res.passed:
+            reasons.extend(ci_res.reasons)
+        elif pr.is_draft:
+            reasons.append("PR is draft")
+        return ClaimEligibility(
+            writer_owner=writer_owner,
+            claim_sha=matched_claim.claim_sha,
+            is_factory_claimed=True,
+            can_write=can_write,
+            can_merge=can_merge,
+            can_peer_review=can_peer_review,
+            ambiguous_claim=False,
+            reasons=tuple(reasons),
+        )
+
+    # Unclaimed non-fork owner PR
+    writer_owner = pr_author
     if writer_owner is None:
         reasons.append("unverifiable writer ownership")
-
-    can_write = (not trust_res.hard_hold) and writer_owner == me
+    can_write = (not trust_res.hard_hold) and (not pr.required_checks_inaccessible) and writer_owner == me
     can_merge = can_write and not pr.is_draft
-
-    # Non-claimant peer may perform verified read-only peer review on green CI even on factory-claimed PRs.
     can_peer_review = (
         (not trust_res.hard_hold)
+        and (not pr.required_checks_inaccessible)
         and (not pr.is_draft)
         and (not pr.is_cross_repository)
         and writer_owner == peer
@@ -370,11 +453,12 @@ def evaluate_claim_and_peer_eligibility(
 
     return ClaimEligibility(
         writer_owner=writer_owner,
-        claim_sha=claim_sha,
-        is_factory_claimed=is_factory_claimed,
+        claim_sha=None,
+        is_factory_claimed=False,
         can_write=can_write,
         can_merge=can_merge,
         can_peer_review=can_peer_review,
+        ambiguous_claim=False,
         reasons=tuple(reasons),
     )
 
@@ -385,6 +469,8 @@ def evaluate_same_sha_supersede(
     reconciliation: CommentReconciliation,
     ci: CiDecision,
     question_eval: Callable[[PrBundle, CouncilEvidence, CommentReconciliation], bool],
+    *,
+    gate_results: DeterministicGateResults | None = None,
 ) -> SupersedeDecision:
     """Allow PEER to supersede prior review -> APPROVE on exact same (base_ref, base_sha, head_sha)."""
     if shared_record is None or shared_record.council_evidence is None:
@@ -402,11 +488,11 @@ def evaluate_same_sha_supersede(
             reasons=("head_sha or base_sha changed; prior council evidence invalidated",),
         )
 
-    if not ci.passed:
+    if not ci.passed or pr.required_checks_inaccessible:
         return SupersedeDecision(
             can_supersede_approve=False,
             invalidated=False,
-            reasons=("CI is not green on pinned head_sha",),
+            reasons=("CI is not green or required checks are inaccessible on pinned head_sha",),
         )
 
     if ev.verdict != "PASS" or ev.required_edits or ev.human_gates:
@@ -415,6 +501,27 @@ def evaluate_same_sha_supersede(
             invalidated=False,
             reasons=("recorded council evidence did not pass cleanly without required edits or human gates",),
         )
+
+    cost_res = parse_cost_impact(pr.body)
+    if not cost_res.auto_merge_allowed:
+        return SupersedeDecision(
+            can_supersede_approve=False,
+            invalidated=False,
+            reasons=cost_res.reasons or ("invalid or spike-risk Cost Impact",),
+        )
+
+    if gate_results is not None:
+        if not (
+            gate_results.risk_classify_passed
+            and gate_results.checks_passed
+            and gate_results.verify_test_diff_passed
+            and gate_results.auto_merge_eligible
+        ):
+            return SupersedeDecision(
+                can_supersede_approve=False,
+                invalidated=False,
+                reasons=gate_results.reasons or ("verified deterministic gates did not pass",),
+            )
 
     if not ev.open_required_question_ids:
         return SupersedeDecision(
@@ -626,23 +733,29 @@ def evaluate_merge_gate(
     if not claim_res.can_merge:
         reasons.append(f"claimant-only merge check failed (writer_owner={claim_res.writer_owner!r}, me={me!r})")
 
-    # (b) Exact baseRefName + base_sha + headRefOid
+    # (b) Exact baseRefName + base_sha + headRefOid + positive council evidence
     if not pr.base_ref or not pr.base_sha or not pr.head_sha:
         reasons.append("missing base_ref, base_sha, or head_sha")
-    if shared_record and shared_record.council_evidence:
+    if shared_record is None or shared_record.council_evidence is None:
+        reasons.append("missing positive shared council_evidence for exact base/head SHA")
+    else:
         ev = shared_record.council_evidence
         if (ev.base_ref, ev.base_sha, ev.head_sha) != (pr.base_ref, pr.base_sha, pr.head_sha):
             reasons.append("shared council_evidence base/head SHA does not match live PR")
+        if ev.verdict != "PASS" or ev.required_edits:
+            reasons.append("shared council_evidence did not pass cleanly")
         if ev.human_gates:
             reasons.append(f"human-only gate(s) present: {', '.join(ev.human_gates)}")
 
     # (c) Canonical strict terminal CI allowlist on pinned headRefOid
+    if pr.required_checks_inaccessible:
+        reasons.append("required status checks are inaccessible")
     if not ci_res.passed:
         reasons.extend(ci_res.reasons)
 
-    # (d) Exact-head PEER APPROVED review (latest decisive review from peer on head_sha) + GraphQL reviewDecision
-    if pr.review_decision and pr.review_decision.upper() != "APPROVED":
-        reasons.append(f"GraphQL reviewDecision is {pr.review_decision!r}, not APPROVED")
+    # (d) Exact-head PEER APPROVED review + non-null GraphQL reviewDecision == APPROVED
+    if (pr.review_decision or "").upper() != "APPROVED":
+        reasons.append(f"GraphQL reviewDecision is {pr.review_decision!r}, must be APPROVED")
     peer_reviews_on_head = [
         r for r in pr.reviews
         if normalize_owner(r.author, owners) == peer and r.commit_id == pr.head_sha
@@ -762,13 +875,124 @@ def build_panel_dispatch_plan(
     )
 
 
+_UI_PATH_MARKERS = (
+    "app/lib/screens/",
+    "app/lib/widgets/",
+    "app/lib/theme/",
+    "app/lib/ui/",
+    "app/lib/components/",
+    "app/test/golden/",
+)
+_SECURITY_PATH_MARKERS = (
+    "factory/operator/",
+    "factory/bin/",
+    ".github/workflows/",
+    ".githooks/",
+    "auth",
+    "security",
+    "crypto",
+    "secret",
+    "token",
+    "webhook",
+    "receiver",
+    "permission",
+)
+
+
+def infer_required_surfaces(changed_files: Iterable[str]) -> tuple[str, ...]:
+    """Deterministically infer required UI and security specialist surfaces from authoritative changed files."""
+    surfaces: set[str] = set()
+    for raw_path in changed_files:
+        norm = raw_path.replace("\\", "/").lstrip("./").lower()
+        if any(m in norm for m in _UI_PATH_MARKERS) or (norm.startswith("app/lib/") and "catalog" in norm):
+            surfaces.add("ui")
+        if any(m in norm for m in _SECURITY_PATH_MARKERS):
+            surfaces.add("security")
+    return tuple(sorted(surfaces))
+
+
+class TrustedPinnedGateProvider:
+    """Read-only verifier of trusted pinned gate evidence JSON artifacts (never executes branch code)."""
+
+    def __init__(self, evidence_dir: Path, expected_repo: str = "K0V4C/Erwin") -> None:
+        self.evidence_dir = Path(evidence_dir).resolve()
+        self.expected_repo = expected_repo
+
+    def __call__(self, pr: PrBundle) -> DeterministicGateResults:
+        if not self.evidence_dir.is_dir():
+            return DeterministicGateResults(False, False, False, False, ("gate evidence directory missing",))
+        candidate = (self.evidence_dir / f"pr-{pr.number}-{pr.head_sha}.json").resolve()
+        try:
+            candidate.relative_to(self.evidence_dir)
+        except ValueError:
+            return DeterministicGateResults(False, False, False, False, ("gate evidence path escapes evidence_dir",))
+        if not candidate.is_file() or candidate.is_symlink():
+            return DeterministicGateResults(
+                False,
+                False,
+                False,
+                False,
+                (f"missing pinned gate evidence for PR #{pr.number} @ {pr.head_sha[:8]}",),
+            )
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return DeterministicGateResults(False, False, False, False, ("corrupt gate evidence JSON",))
+        if not isinstance(data, dict):
+            return DeterministicGateResults(False, False, False, False, ("gate evidence root must be an object",))
+
+        pin_errors: list[str] = []
+        if data.get("repo") != self.expected_repo:
+            pin_errors.append("gate evidence repo mismatch")
+        if data.get("pr_number") != pr.number:
+            pin_errors.append("gate evidence pr_number mismatch")
+        if data.get("base_ref") != pr.base_ref or data.get("base_sha") != pr.base_sha:
+            pin_errors.append("gate evidence base_ref/base_sha mismatch")
+        if data.get("head_sha") != pr.head_sha:
+            pin_errors.append("gate evidence head_sha mismatch")
+        if pin_errors:
+            return DeterministicGateResults(False, False, False, False, tuple(pin_errors))
+
+        rc = data.get("risk_classify") if isinstance(data.get("risk_classify"), dict) else {}
+        ck = data.get("checks") if isinstance(data.get("checks"), dict) else {}
+        td = data.get("verify_test_diff") if isinstance(data.get("verify_test_diff"), dict) else {}
+
+        rc_ok = rc.get("passed") is True
+        auto_ok = rc.get("auto_merge_eligible") is True
+        ck_ok = ck.get("passed") is True
+        td_ok = td.get("passed") is True
+
+        reasons: list[str] = []
+        if not rc_ok:
+            reasons.append("pinned risk_classify not passed")
+        if not auto_ok:
+            reasons.append("pinned risk_classify auto_merge_eligible is not true")
+        if not ck_ok:
+            reasons.append("pinned checks.sh not passed")
+        if not td_ok:
+            reasons.append("pinned verify-test-diff not passed")
+
+        return DeterministicGateResults(
+            risk_classify_passed=rc_ok,
+            checks_passed=ck_ok,
+            verify_test_diff_passed=td_ok,
+            auto_merge_eligible=auto_ok,
+            reasons=tuple(reasons),
+        )
+
+
 def validate_formal_council_result(
     plan: PanelDispatchPlan,
     result: dict[str, Any],
+    *,
+    pr_body: str = "",
+    ci_passed: bool = False,
+    gate_results: DeterministicGateResults | None = None,
 ) -> tuple[bool, str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """Fail-closed validation of formal council results across all required core + surface slots.
+    """Fail-closed validation of formal council results across all required core + inferred surface slots.
 
-    Returns (ok, review_event, required_edits, open_required_question_ids, human_gates, reasons).
+    Requires per-slot verdict strictly in {'PASS', 'CHANGES'}, valid Cost Impact, green CI,
+    and verified pinned deterministic gate results before APPROVE.
     """
     if not isinstance(result, dict):
         return (False, "COMMENT", (), (), (), ("council result must be a JSON object",))
@@ -782,33 +1006,55 @@ def validate_formal_council_result(
     if missing:
         return (False, "COMMENT", (), (), (), (f"missing required reviewer verdict(s): {', '.join(missing)}",))
 
-    valid_verdicts = {"PASS", "APPROVE", "COMMENT", "REQUEST_CHANGES", "FAIL"}
     reasons: list[str] = []
-    any_fail = False
+    any_changes = False
     for slot in required_slots:
         entry = slot_results.get(slot)
         if not isinstance(entry, dict):
             reasons.append(f"malformed verdict for slot {slot!r}")
             continue
         verdict = str(entry.get("verdict") or "").upper()
-        if verdict not in valid_verdicts:
-            reasons.append(f"invalid verdict {verdict!r} for slot {slot!r}")
-        elif verdict in {"FAIL", "REQUEST_CHANGES"}:
-            any_fail = True
+        if verdict not in {"PASS", "CHANGES"}:
+            reasons.append(f"invalid verdict {verdict!r} for slot {slot!r} (expected PASS or CHANGES)")
+        elif verdict == "CHANGES":
+            any_changes = True
 
-    if reasons:
-        return (False, "COMMENT", (), (), (), tuple(reasons))
+    cost_res = parse_cost_impact(pr_body)
+    if not cost_res.valid:
+        reasons.extend(cost_res.reasons)
 
     req_edits = tuple(str(x).strip() for x in (result.get("required_edits") or ()) if str(x).strip())
     open_qs = tuple(str(x).strip() for x in (result.get("open_required_question_ids") or ()) if str(x).strip())
-    human_gates = tuple(str(x).strip() for x in (result.get("human_gates") or ()) if str(x).strip())
+    human_gates_list = [str(x).strip() for x in (result.get("human_gates") or ()) if str(x).strip()]
+    if cost_res.risk_level == "spike-risk" and "cost_spike_risk" not in human_gates_list:
+        human_gates_list.append("cost_spike_risk")
+    human_gates = tuple(human_gates_list)
 
-    # Event discipline: REQUEST_CHANGES ONLY for concrete required edits; questions/human gates use COMMENT.
-    if req_edits:
-        event = "REQUEST_CHANGES"
-    elif any_fail or open_qs or human_gates:
-        event = "COMMENT"
-    else:
-        event = "APPROVE"
+    if any_changes and not req_edits:
+        reasons.append("reviewer voted CHANGES without concrete required_edits")
+    if reasons:
+        return (False, "COMMENT", (), (), (), tuple(reasons))
 
-    return (True, event, req_edits, open_qs, human_gates, ())
+    # Event discipline:
+    # - Concrete defects -> REQUEST_CHANGES
+    # - Validated technical PASS with human-only gates or open required questions -> COMMENT (never APPROVE / REQUEST_CHANGES)
+    # - APPROVE requires unanimous PASS + zero edits/questions/human_gates + none/low cost + green CI + verified deterministic gates
+    if req_edits or any_changes:
+        return (True, "REQUEST_CHANGES", req_edits, open_qs, human_gates, ())
+
+    if open_qs or human_gates or not cost_res.auto_merge_allowed:
+        return (True, "COMMENT", (), open_qs, human_gates, ())
+
+    if not ci_passed:
+        return (False, "COMMENT", (), (), (), ("CI is not green on pinned head_sha; cannot APPROVE",))
+
+    if gate_results is None or not (
+        gate_results.risk_classify_passed
+        and gate_results.checks_passed
+        and gate_results.verify_test_diff_passed
+        and gate_results.auto_merge_eligible
+    ):
+        g_reasons = gate_results.reasons if gate_results and gate_results.reasons else ("missing verified pinned deterministic gate results",)
+        return (False, "COMMENT", (), (), (), g_reasons)
+
+    return (True, "APPROVE", (), (), (), ())

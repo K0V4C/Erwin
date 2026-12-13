@@ -9,6 +9,7 @@ import json
 import re
 import sqlite3
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -16,7 +17,7 @@ import urllib.request
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -509,10 +510,11 @@ def _authenticate_bearer(
     return matched
 
 
-class ReceiverHTTPServer(HTTPServer):
-    """Credential-free webhook receiver and per-maintainer authenticated wake pull server."""
+class ReceiverHTTPServer(ThreadingHTTPServer):
+    """Credential-free concurrent webhook receiver and bounded-wait authenticated wake pull server."""
 
     allow_reuse_address = True
+    daemon_threads = True
 
     def __init__(
         self,
@@ -544,18 +546,59 @@ class ReceiverHTTPServer(HTTPServer):
         self.socket_timeout = socket_timeout
         self.max_requests = max_requests
         self.handled_requests = 0
+        self._req_lock = threading.Lock()
+        self._wake_cond = threading.Condition()
+        self._stopping = False
 
         super().__init__((host, port), _ReceiverHandler)
-        self.timeout = socket_timeout
+        self.timeout = 0.5
+
+    def record_request(self) -> int:
+        with self._req_lock:
+            self.handled_requests += 1
+            return self.handled_requests
+
+    def notify_wakes(self) -> None:
+        with self._wake_cond:
+            self._wake_cond.notify_all()
+
+    def wait_for_wake(self, operator: str, wait_seconds: float) -> dict[str, Any] | None:
+        wake = self.store.next_wake(operator)
+        if wake is not None or wait_seconds <= 0:
+            return wake
+        deadline = time.monotonic() + min(wait_seconds, 30.0)
+        with self._wake_cond:
+            while not self._stopping:
+                wake = self.store.next_wake(operator)
+                if wake is not None:
+                    return wake
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._wake_cond.wait(timeout=remaining)
+        return self.store.next_wake(operator)
+
+    def shutdown(self) -> None:
+        with self._wake_cond:
+            self._stopping = True
+            self._wake_cond.notify_all()
+        super().shutdown()
 
     def serve_bounded(self, *, duration_seconds: float | None = None) -> int:
         deadline = time.monotonic() + duration_seconds if duration_seconds is not None else None
-        while True:
-            if self.max_requests is not None and self.handled_requests >= self.max_requests:
-                return self.handled_requests
-            if deadline is not None and time.monotonic() >= deadline:
-                return self.handled_requests
-            self.handle_request()
+        try:
+            while True:
+                with self._req_lock:
+                    count = self.handled_requests
+                if self.max_requests is not None and count >= self.max_requests:
+                    return count
+                if deadline is not None and time.monotonic() >= deadline:
+                    return count
+                self.handle_request()
+        finally:
+            with self._wake_cond:
+                self._stopping = True
+                self._wake_cond.notify_all()
 
 
 class _ReceiverHandler(BaseHTTPRequestHandler):
@@ -596,7 +639,7 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
         return (None, data)
 
     def do_GET(self) -> None:  # noqa: N802
-        self.server.handled_requests += 1
+        self.server.record_request()
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path != "/wakes/next":
             self._send_json(404, {"status": "not_found"})
@@ -608,11 +651,23 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
         if operator is None:
             self._send_json(401, {"status": "unauthorized"})
             return
-        wake = self.server.store.next_wake(operator)
+        qs = urllib.parse.parse_qs(parsed.query)
+        wait_seconds = 0.0
+        if "wait_seconds" in qs and qs["wait_seconds"]:
+            try:
+                wait_seconds = float(qs["wait_seconds"][0])
+            except ValueError:
+                self._send_json(400, {"status": "rejected", "reason": "invalid_wait_seconds"})
+                return
+            if wait_seconds < 0 or wait_seconds > 30.0:
+                self._send_json(400, {"status": "rejected", "reason": "wait_seconds_out_of_range"})
+                return
+            self.request.settimeout(max(self.server.socket_timeout, wait_seconds + 5.0))
+        wake = self.server.wait_for_wake(operator, wait_seconds)
         self._send_json(200, {"status": "ok", "wake": wake})
 
     def do_POST(self) -> None:  # noqa: N802
-        self.server.handled_requests += 1
+        self.server.record_request()
         parsed = urllib.parse.urlparse(self.path)
 
         if parsed.path == "/webhook":
@@ -635,6 +690,8 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
                 envelope,
                 self.server.operator_tokens.keys(),
             )
+            if outcome == "accepted":
+                self.server.notify_wakes()
             self._send_json(
                 200,
                 {
@@ -712,7 +769,14 @@ class ReceiverPullClient:
             urllib.request.HTTPSHandler(context=self._ssl_context),
         )
 
-    def _request_json(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        timeout_override: float | None = None,
+    ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {
@@ -727,7 +791,7 @@ class ReceiverPullClient:
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with self._opener.open(req, timeout=self.timeout_seconds) as resp:
+            with self._opener.open(req, timeout=timeout_override or self.timeout_seconds) as resp:
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
@@ -737,8 +801,12 @@ class ReceiverPullClient:
         except urllib.error.URLError as exc:
             raise ReceiverClientError(f"Receiver connection failed: {exc.reason}") from exc
 
-    def poll_next(self) -> dict[str, Any] | None:
-        res = self._request_json("GET", "/wakes/next")
+    def poll_next(self, *, wait_seconds: float = 0.0) -> dict[str, Any] | None:
+        if wait_seconds < 0 or wait_seconds > 30.0:
+            raise ValueError("wait_seconds must be within [0, 30]")
+        path = f"/wakes/next?wait_seconds={wait_seconds:g}" if wait_seconds > 0 else "/wakes/next"
+        timeout = max(self.timeout_seconds, wait_seconds + 5.0) if wait_seconds > 0 else self.timeout_seconds
+        res = self._request_json("GET", path, timeout_override=timeout)
         wake = res.get("wake")
         return wake if isinstance(wake, dict) else None
 

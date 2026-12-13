@@ -34,6 +34,7 @@ from factory.operator.gates import (
     evaluate_timebox,
     evaluate_trust_and_holds,
     format_iso_utc,
+    infer_required_surfaces,
     parse_iso_utc,
     validate_formal_council_result,
 )
@@ -457,10 +458,19 @@ class OperatorCoordinator:
         shared_oid: str | None,
         plan: Any,
         council_result: dict[str, Any],
+        *,
+        ci_passed: bool,
+        gate_results: DeterministicGateResults | None,
     ) -> tuple[bool, int, int, dict[str, Any]]:
         """Validate formal council result, persist CouncilEvidence, and submit formal GitHub review."""
         assert self.github is not None
-        ok, event, req_edits, open_qs, human_gates, reasons = validate_formal_council_result(plan, council_result)
+        ok, event, req_edits, open_qs, human_gates, reasons = validate_formal_council_result(
+            plan,
+            council_result,
+            pr_body=pr.body,
+            ci_passed=ci_passed,
+            gate_results=gate_results,
+        )
         if not ok:
             return (
                 False,
@@ -546,17 +556,34 @@ class OperatorCoordinator:
             },
         )
 
+    def _shared_lease_is_held(self, lease_id: str, work_class: str) -> bool:
+        if self.shared_state is None:
+            return True
+        _, cap = self.shared_state.get_capacity_record()
+        if work_class == "merge":
+            return cap.merge_holder == self.config.operator
+        return any(
+            l.lease_id == lease_id and l.operator == self.config.operator and l.work_class == work_class
+            for l in cap.leases
+        )
+
     def complete_handoff(self, handoff_id: str, result: dict[str, Any]) -> dict[str, Any]:
-        """Complete a durable leased session worker handoff with under-lease live re-reads."""
+        """Complete a durable leased session worker handoff with atomic fence, lease check, and canonical targets."""
         if self.config.mode != "live":
             raise ValueError("complete_handoff is only valid in live mode.")
         assert self.github is not None and self.journal is not None and self._claims_provider is not None
 
-        handoff = self.journal.get_handoff(handoff_id)
-        if handoff is None:
+        existing = self.journal.get_handoff(handoff_id)
+        if existing is None:
             raise ValueError(f"Unknown handoff_id: {handoff_id!r}")
-        if handoff["status"] != "leased":
-            return {"status": "already_finalized", "handoff_id": handoff_id, "state": handoff["status"]}
+        handoff = self.journal.claim_handoff_completion(handoff_id)
+        if handoff is None:
+            return {
+                "status": "already_finalized",
+                "handoff_id": handoff_id,
+                "state": existing["status"],
+                "writes": 0,
+            }
 
         lease_id = handoff["lease_id"]
         work_class = handoff["work_class"]
@@ -565,6 +592,15 @@ class OperatorCoordinator:
         git_pushes = 0
 
         try:
+            if not self._shared_lease_is_held(lease_id, work_class):
+                self.journal.update_handoff_status(handoff_id, "failed")
+                return {
+                    "status": "hold",
+                    "hold_reason": "lease_not_held_in_shared_capacity",
+                    "handoff_id": handoff_id,
+                    "writes": 0,
+                }
+
             self._verify_identity()
             pr = self.github.get_pr_bundle(pr_number)
             claims = self._claims_provider()
@@ -580,6 +616,7 @@ class OperatorCoordinator:
                 claims,
                 self.config.operator,
                 self.config.peer,
+                expected_repo=self.config.repo,
                 trust=trust,
                 ci=ci,
                 trusted_owners=self.config.trusted_owners,
@@ -609,9 +646,20 @@ class OperatorCoordinator:
                         "handoff_id": handoff_id,
                         "writes": 0,
                     }
-                surfaces = tuple(handoff["payload"].get("surfaces") or ())
+                surfaces = tuple(
+                    sorted(set(handoff["payload"].get("surfaces") or ()) | set(infer_required_surfaces(pr.changed_files)))
+                )
                 plan = build_panel_dispatch_plan(self.config, surfaces=surfaces)
-                ok, w, gp, outcome = self._submit_council_disposition(pr, shared_rec, shared_oid, plan, result)
+                gate_results = self._gate_results_provider(pr) if self._gate_results_provider is not None else None
+                ok, w, gp, outcome = self._submit_council_disposition(
+                    pr,
+                    shared_rec,
+                    shared_oid,
+                    plan,
+                    result,
+                    ci_passed=ci.passed and not pr.required_checks_inaccessible,
+                    gate_results=gate_results,
+                )
                 writes += w
                 git_pushes += gp
                 self.journal.update_handoff_status(handoff_id, "completed" if ok else "failed")
@@ -635,44 +683,99 @@ class OperatorCoordinator:
                         "handoff_id": handoff_id,
                         "writes": 0,
                     }
+                # Reconcile canonical GitHub state & any crash-after-POST write-ahead intent BEFORE posting!
+                reconciliation = reconcile_comment_targets(pr, self.config.operator, self.config.trusted_owners)
+                self._reconcile_write_ahead_for_pr(pr, reconciliation)
+                leased_ids = set(handoff["payload"].get("target_ids") or ())
+                pending_targets = [
+                    t for t in reconciliation.targets if t.target_id in leased_ids and not t.answered
+                ]
+                if not pending_targets:
+                    # All leased targets are already answered in canonical GitHub (e.g. crash-after-POST).
+                    self.journal.update_handoff_status(handoff_id, "completed")
+                    self.journal.upsert_action(f"pr:{pr_number}", "own_pr_feedback", handoff["fingerprint"], status="done")
+                    return {
+                        "status": "reconciled_already_answered",
+                        "handoff_id": handoff_id,
+                        "writes": 0,
+                    }
+
                 lead = str(result.get("lead") or "").strip()
                 if not lead:
                     self.journal.update_handoff_status(handoff_id, "failed")
                     return {"status": "failed", "reason": "missing_reply_lead", "handoff_id": handoff_id, "writes": 0}
-                target_ids = tuple(result.get("reply_target_ids") or handoff["payload"].get("target_ids") or ())
-                root_db_id = result.get("root_comment_database_id")
-                is_inline = type(root_db_id) is int
-                rendered = render_operator_comment(
-                    OperatorComment(
-                        lead=lead,
-                        maintainer=self.config.operator,
-                        next_actor=result.get("next_actor"),
-                        next_action=result.get("next_action"),
-                        reply_target_ids=() if is_inline else target_ids,
-                        is_inline_reply=is_inline,
-                        verified_approval_state=result.get("verified_approval_state", "not_approved"),
+
+                inline_targets = [t for t in pending_targets if t.kind == "thread"]
+                top_level_targets = [t for t in pending_targets if t.kind != "thread"]
+                posted_bodies: list[str] = []
+
+                for t in inline_targets:
+                    if t.root_comment_database_id is None:
+                        continue
+                    inline_body = render_operator_comment(
+                        OperatorComment(
+                            lead=lead,
+                            maintainer=self.config.operator,
+                            next_actor=result.get("next_actor"),
+                            next_action=result.get("next_action"),
+                            is_inline_reply=True,
+                            verified_approval_state="not_approved",
+                        )
                     )
-                )
-                intent_id = f"reply-{pr_number}-{handoff_id[:12]}"
-                self.journal.record_write_ahead(
-                    intent_id, pr_number, "reply", target_reply_ids=list(target_ids), status="pending"
-                )
-                if is_inline:
-                    self.github.reply_review_thread(pr_number, root_db_id, rendered)
-                else:
-                    self.github.post_pr_comment(pr_number, rendered)
-                writes += 1
-                self.journal.record_write_ahead(
-                    intent_id,
-                    pr_number,
-                    "reply",
-                    target_reply_ids=list(target_ids),
-                    replied_ids=list(target_ids),
-                    status="completed",
-                )
+                    intent_id = f"reply-{pr_number}-{t.target_id[:16]}"
+                    self.journal.record_write_ahead(
+                        intent_id, pr_number, "reply", target_reply_ids=[t.target_id], status="pending"
+                    )
+                    self.github.reply_review_thread(pr_number, t.root_comment_database_id, inline_body)
+                    writes += 1
+                    posted_bodies.append(inline_body)
+                    self.journal.record_write_ahead(
+                        intent_id,
+                        pr_number,
+                        "reply",
+                        target_reply_ids=[t.target_id],
+                        replied_ids=[t.target_id],
+                        status="completed",
+                    )
+
+                if top_level_targets:
+                    canonical_top_ids = tuple(sorted(t.target_id for t in top_level_targets))
+                    top_body = render_operator_comment(
+                        OperatorComment(
+                            lead=lead,
+                            maintainer=self.config.operator,
+                            next_actor=result.get("next_actor"),
+                            next_action=result.get("next_action"),
+                            reply_target_ids=canonical_top_ids,
+                            is_inline_reply=False,
+                            verified_approval_state="not_approved",
+                        )
+                    )
+                    intent_id = f"reply-{pr_number}-{handoff_id[:12]}"
+                    self.journal.record_write_ahead(
+                        intent_id, pr_number, "reply", target_reply_ids=list(canonical_top_ids), status="pending"
+                    )
+                    self.github.post_pr_comment(pr_number, top_body)
+                    writes += 1
+                    posted_bodies.append(top_body)
+                    self.journal.record_write_ahead(
+                        intent_id,
+                        pr_number,
+                        "reply",
+                        target_reply_ids=list(canonical_top_ids),
+                        replied_ids=list(canonical_top_ids),
+                        status="completed",
+                    )
+
                 self.journal.update_handoff_status(handoff_id, "completed")
                 self.journal.upsert_action(f"pr:{pr_number}", "own_pr_feedback", handoff["fingerprint"], status="done")
-                return {"status": "completed", "handoff_id": handoff_id, "writes": writes, "body": rendered}
+                return {
+                    "status": "completed",
+                    "handoff_id": handoff_id,
+                    "writes": writes,
+                    "body": posted_bodies[-1] if posted_bodies else "",
+                    "posted_bodies": posted_bodies,
+                }
 
             raise ValueError(f"Unsupported handoff work_class: {work_class!r}")
         finally:
@@ -767,6 +870,7 @@ class OperatorCoordinator:
                 claims,
                 self.config.operator,
                 self.config.peer,
+                expected_repo=self.config.repo,
                 trust=trust,
                 ci=ci,
                 trusted_owners=self.config.trusted_owners,
@@ -791,10 +895,20 @@ class OperatorCoordinator:
                 }
             )
 
-        # Priority 1: External-author / hold safety actions
+        # Priority 1: External-author / hold safety actions + ambiguous claim holds
         for ev in pr_evals:
             pr: PrBundle = ev["pr"]
             trust = ev["trust"]
+            if ev["claim"].ambiguous_claim:
+                actions.append(
+                    {
+                        "action": "hold",
+                        "hold_reason": "ambiguous_or_missing_claim",
+                        "pr_number": pr.number,
+                        "reasons": list(ev["claim"].reasons),
+                    }
+                )
+                continue
             if trust.hard_hold:
                 fp = _action_fingerprint("hold", pr.number, trust.status, trust.reasons)
                 if not self._already_handled(f"pr:{pr.number}", "safety_hold", fp):
@@ -1158,14 +1272,25 @@ class OperatorCoordinator:
             if already_approved:
                 continue
 
+            pr_gates = self._gate_results_provider(pr) if self._gate_results_provider is not None else None
             supersede = evaluate_same_sha_supersede(
                 pr,
                 shared_rec,
                 ev["peer_reconciliation"],
                 ev["ci"],
                 self._question_evaluator,
+                gate_results=pr_gates,
             )
             if supersede.can_supersede_approve:
+                if pr_gates is None:
+                    actions.append(
+                        {
+                            "action": "hold",
+                            "hold_reason": "missing_deterministic_gate_provider",
+                            "pr_number": pr.number,
+                        }
+                    )
+                    continue
                 fp = _action_fingerprint("same_sha_supersede", pr.number, pr.base_sha, pr.head_sha)
                 if not self._already_handled(f"pr:{pr.number}", "same_sha_supersede", fp):
                     if is_shadow:
@@ -1196,8 +1321,14 @@ class OperatorCoordinator:
                             live_peer_rec = reconcile_comment_targets(
                                 live_pr, self.config.peer, self.config.trusted_owners
                             )
+                            live_gates = self._gate_results_provider(live_pr) if self._gate_results_provider is not None else None
                             live_sup = evaluate_same_sha_supersede(
-                                live_pr, live_shared, live_peer_rec, live_ci, self._question_evaluator
+                                live_pr,
+                                live_shared,
+                                live_peer_rec,
+                                live_ci,
+                                self._question_evaluator,
+                                gate_results=live_gates,
                             )
                             if (
                                 not live_sup.can_supersede_approve
@@ -1271,7 +1402,8 @@ class OperatorCoordinator:
                 actions.append({"action": "peer_council_deferred_capacity", "pr_number": pr.number})
                 break
 
-            plan = build_panel_dispatch_plan(self.config, surfaces=())
+            surfaces = infer_required_surfaces(pr.changed_files)
+            plan = build_panel_dispatch_plan(self.config, surfaces=surfaces)
             if self._council_runner is None:
                 handoff_id = f"ho-council-{pr.number}-{uuid.uuid4().hex[:10]}"
                 if self.journal is not None:
@@ -1287,10 +1419,14 @@ class OperatorCoordinator:
                         head_sha=pr.head_sha,
                         fingerprint=fp,
                         payload={
-                            "surfaces": [],
+                            "surfaces": list(surfaces),
                             "core_reviewers": [
                                 {"slot": r.slot, "model": r.model, "required_skills": list(r.required_skills)}
                                 for r in plan.core_reviewers
+                            ],
+                            "surface_reviewers": [
+                                {"slot": r.slot, "model": r.model}
+                                for r in plan.surface_reviewers
                             ],
                         },
                     )
@@ -1304,6 +1440,7 @@ class OperatorCoordinator:
                         "work_class": "peer_review",
                         "pr_number": pr.number,
                         "head_sha": pr.head_sha,
+                        "surfaces": list(surfaces),
                     }
                 )
                 break
@@ -1327,8 +1464,20 @@ class OperatorCoordinator:
                         {"action": "hold", "hold_reason": "sha_drifted_during_council", "pr_number": pr.number}
                     )
                 else:
+                    live_ci = evaluate_ci_terminal_pass(
+                        live_pr.checks,
+                        live_pr.head_sha,
+                        required_names=live_pr.required_check_names or None,
+                    )
+                    live_gates = self._gate_results_provider(live_pr) if self._gate_results_provider is not None else None
                     ok, w, gp, outcome = self._submit_council_disposition(
-                        live_pr, shared_rec, shared_oid, plan, council_out
+                        live_pr,
+                        shared_rec,
+                        shared_oid,
+                        plan,
+                        council_out,
+                        ci_passed=live_ci.passed and not live_pr.required_checks_inaccessible,
+                        gate_results=live_gates,
                     )
                     writes += w
                     git_pushes += gp

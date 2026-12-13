@@ -298,6 +298,43 @@ class TestWebhookReceiver(unittest.TestCase):
                 ack_res = client_k.ack(wake_k["wake_id"], revision=wake_k["revision"])
                 self.assertEqual(ack_res["status"], "acked")
                 self.assertIsNone(client_k.poll_next())
+                client_t.ack(wake_t["wake_id"], revision=wake_t["revision"])
+
+                # Bounded event wait: K0V4C starts waiting on empty queue, TeodorDjelic polls concurrently,
+                # then a later matching POST /webhook wakes K0V4C without busy polling!
+                waited: dict[str, Any] = {}
+                wait_started = threading.Event()
+
+                def _waiter() -> None:
+                    wait_started.set()
+                    waited["wake"] = client_k.poll_next(wait_seconds=5.0)
+
+                wt = threading.Thread(target=_waiter, daemon=True)
+                wt.start()
+                self.assertTrue(wait_started.wait(timeout=2.0))
+                # Concurrent other-owner request succeeds immediately while K0V4C is waiting!
+                self.assertIsNone(client_t.poll_next(wait_seconds=0.0))
+
+                raw_later = _sample_issue_comment_payload(pr_number=104, comment_id=777)
+                conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn2.request(
+                    "POST",
+                    "/webhook",
+                    body=raw_later,
+                    headers={
+                        "Content-Length": str(len(raw_later)),
+                        "X-Hub-Signature-256": sign_payload(secret, raw_later),
+                        "X-GitHub-Delivery": "del-loop-later",
+                        "X-GitHub-Event": "issue_comment",
+                    },
+                )
+                self.assertEqual(conn2.getresponse().status, 200)
+                conn2.close()
+
+                wt.join(timeout=5.0)
+                self.assertFalse(wt.is_alive())
+                self.assertIsNotNone(waited.get("wake"))
+                self.assertEqual(waited["wake"]["delivery_id"], "del-loop-later")
             finally:
                 server.shutdown()
                 server.server_close()

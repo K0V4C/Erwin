@@ -21,12 +21,12 @@ Once authorized for Phase 3 canary cutover, this thin wrapper delegates determin
    ```
 3. **Run one live finite cycle (targeted wake or 5-minute sweep; only after `operator.enabled=true`, PM-1, PM-2):**
    ```bash
-   python3 -m factory.operator tick --operator <K0V4C|TeodorDjelic> --mode live --once [--receiver-url <url> --receiver-token <token>]
+   python3 -m factory.operator tick --operator <K0V4C|TeodorDjelic> --mode live --once [--receiver-url <url> --receiver-token-file <path> --wait-seconds 10 --gate-evidence-dir <path>]
    ```
 4. **Finite, durable session worker handoff (`lease -> act -> complete`, no arbitrary command execution):**
    - When `tick` emits `{"action": "handoff_leased", "handoff_id": "<id>", "work_class": "peer_review" | "own_pr_fix", ...}`, the session performs the bounded review or reply work and submits the structured result:
    ```bash
-   python3 -m factory.operator complete-handoff --operator <K0V4C|TeodorDjelic> --mode live --handoff-id <id> --result-file <result.json>
+   python3 -m factory.operator complete-handoff --operator <K0V4C|TeodorDjelic> --mode live --handoff-id <id> --result-file <result.json> [--gate-evidence-dir <path>]
    ```
    - `complete-handoff` re-reads identity (`gh api user`), canonical base/head SHAs, claims, and gates under the lease before submitting formal reviews/replies and releasing capacity.
 5. **Cooperative stop / rollback (preserves claims and lets in-flight workers finish cleanly):**

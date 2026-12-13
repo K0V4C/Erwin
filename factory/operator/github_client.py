@@ -108,8 +108,10 @@ class PrBundle:
     commits: tuple[CommitAuthorRecord, ...] = ()
     linked_issue_numbers: tuple[int, ...] = ()
     linked_issue_authors: dict[int, str | None] = field(default_factory=dict)
+    changed_files: tuple[str, ...] = ()
     review_decision: str | None = None
     required_check_names: tuple[str, ...] = ()
+    required_checks_inaccessible: bool = False
     merged: bool = False
     merge_commit_sha: str | None = None
 
@@ -397,9 +399,10 @@ class SubprocessGitHubClient:
         )
         if proc.returncode != 0:
             err = (proc.stderr or "") + (proc.stdout or "")
-            if "404" in err or "Branch not protected" in err or "Not Found" in err:
+            # Only explicit "Branch not protected" 404 means no classic required checks; inaccessible/403/5xx fails closed!
+            if "Branch not protected" in err or "Branch protection not enabled" in err:
                 return ()
-            raise CanonicalReadError(f"Failed to read required status checks for {base_ref!r}: {err.strip()}")
+            raise CanonicalReadError(f"Required status checks inaccessible for {base_ref!r}: {err.strip()}")
         try:
             payload = json.loads(proc.stdout) if proc.stdout.strip() else {}
         except ValueError as exc:
@@ -629,6 +632,21 @@ class SubprocessGitHubClient:
                     )
                 )
 
+        files_query = (
+            "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
+            "pullRequest(number:$n){files(first:100,after:$c){pageInfo{hasNextPage endCursor}nodes{path}}}}}"
+        )
+        raw_files = self._paginate_graphql(
+            files_query,
+            lambda d: d.get("repository", {}).get("pullRequest", {}).get("files"),
+            o=self.owner,
+            r=self.name,
+            n=pr_number,
+        )
+        changed_files = tuple(
+            str(f["path"]) for f in raw_files if isinstance(f, dict) and isinstance(f.get("path"), str) and f["path"]
+        )
+
         required_check_names = self._fetch_required_checks(base_ref)
 
         # Re-read metadata to verify zero head/base SHA drift during pagination.
@@ -666,6 +684,7 @@ class SubprocessGitHubClient:
             commits=tuple(commits),
             linked_issue_numbers=tuple(linked_nums),
             linked_issue_authors=linked_authors,
+            changed_files=changed_files,
             review_decision=str(raw_decision) if isinstance(raw_decision, str) and raw_decision else None,
             required_check_names=required_check_names,
             merged=bool(meta_before.get("merged")),

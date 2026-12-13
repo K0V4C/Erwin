@@ -16,6 +16,7 @@ from factory.operator.comments import (
 )
 from factory.operator.config import DEFAULT_TRUSTED_OWNERS, atomic_write_json, load_operator_config
 from factory.operator.coordinator import OperatorCoordinator
+from factory.operator.gates import TrustedPinnedGateProvider
 from factory.operator.github_client import CanonicalReadError, SubprocessGitHubClient
 from factory.operator.receiver import (
     ReceiverHTTPServer,
@@ -45,6 +46,7 @@ def _add_common_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool
     parser.add_argument("--gh-bin", default=d if suppress_defaults else "gh", help="Path to gh executable.")
     parser.add_argument("--remote", default=d if suppress_defaults else "origin", help="Git remote name.")
     parser.add_argument("--session-db", default=d, help="Override Copilot session-store SQLite DB path.")
+    parser.add_argument("--gate-evidence-dir", default=d, help="Directory of trusted pinned gate evidence JSON files.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,7 +65,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(tick_p, suppress_defaults=True)
     tick_p.add_argument("--once", action="store_true", default=True, help="Run a single finite cycle and exit.")
     tick_p.add_argument("--receiver-url", default=None, help="Authenticated loopback/HTTPS receiver base URL.")
-    tick_p.add_argument("--receiver-token", default=None, help="Per-maintainer receiver bearer token.")
+    tick_p.add_argument(
+        "--receiver-token-file",
+        default=None,
+        help="Path to private file containing the per-maintainer receiver bearer token (never pass tokens via argv).",
+    )
+    tick_p.add_argument(
+        "--wait-seconds",
+        type=float,
+        default=0.0,
+        help="Bounded wait seconds (0..30) for a matching wake event before returning.",
+    )
     tick_p.add_argument("--wake-json", default=None, help="Direct wake envelope JSON for offline targeted runs.")
 
     comp_p = sub.add_parser("complete-handoff", help="Complete a durable leased session worker handoff.")
@@ -212,18 +224,34 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "tick":
         gh_client = SubprocessGitHubClient(cfg.repo, gh_executable=args.gh_bin)
         shared_store = GitRefSharedStateStore(cfg.repo_root, remote=args.remote)
-        coord = OperatorCoordinator(cfg, github_client=gh_client, shared_state=shared_store, remote=args.remote)
+        gate_provider = (
+            TrustedPinnedGateProvider(Path(args.gate_evidence_dir), expected_repo=cfg.repo)
+            if args.gate_evidence_dir
+            else None
+        )
+        coord = OperatorCoordinator(
+            cfg,
+            github_client=gh_client,
+            shared_state=shared_store,
+            gate_results_provider=gate_provider,
+            remote=args.remote,
+        )
 
         pull_client: ReceiverPullClient | None = None
         wake: dict[str, Any] | None = None
         if args.wake_json:
             wake = json.loads(args.wake_json)
         elif args.receiver_url:
-            if not args.receiver_token:
-                print(json.dumps({"status": "error", "reason": "--receiver-token required with --receiver-url"}))
+            if not args.receiver_token_file:
+                print(
+                    json.dumps(
+                        {"status": "error", "reason": "--receiver-token-file required with --receiver-url"}
+                    )
+                )
                 return 2
-            pull_client = ReceiverPullClient(args.receiver_url, args.receiver_token)
-            wake = pull_client.poll_next()
+            token_text = Path(args.receiver_token_file).read_text(encoding="utf-8").strip()
+            pull_client = ReceiverPullClient(args.receiver_url, token_text)
+            wake = pull_client.poll_next(wait_seconds=args.wait_seconds)
             if wake is None:
                 print(
                     json.dumps(
@@ -263,7 +291,18 @@ def main(argv: list[str] | None = None) -> int:
         result_payload = json.loads(raw_res)
         gh_client = SubprocessGitHubClient(cfg.repo, gh_executable=args.gh_bin)
         shared_store = GitRefSharedStateStore(cfg.repo_root, remote=args.remote)
-        coord = OperatorCoordinator(cfg, github_client=gh_client, shared_state=shared_store, remote=args.remote)
+        gate_provider = (
+            TrustedPinnedGateProvider(Path(args.gate_evidence_dir), expected_repo=cfg.repo)
+            if args.gate_evidence_dir
+            else None
+        )
+        coord = OperatorCoordinator(
+            cfg,
+            github_client=gh_client,
+            shared_state=shared_store,
+            gate_results_provider=gate_provider,
+            remote=args.remote,
+        )
         try:
             out = coord.complete_handoff(args.handoff_id, result_payload)
         except CanonicalReadError as exc:

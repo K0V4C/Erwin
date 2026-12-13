@@ -116,20 +116,27 @@ def load_operator_config(
     raw = load_config(repo_root)
     op_raw = raw.get("operator", {}) if isinstance(raw.get("operator"), dict) else {}
 
-    enabled = bool(op_raw.get("enabled", False))
+    raw_enabled = op_raw.get("enabled", False)
+    if type(raw_enabled) is not bool:
+        raise ValueError(f"operator.enabled must be a JSON boolean, got {raw_enabled!r}")
+    enabled = raw_enabled
+
     configured_mode = str(op_raw.get("mode", "disabled")).strip().lower()
     if configured_mode not in VALID_MODES:
         raise ValueError(f"Invalid configured operator mode: {configured_mode!r}")
 
-    mode = mode_override.strip().lower() if mode_override else configured_mode
-    if mode not in VALID_MODES:
-        raise ValueError(f"Invalid operator mode: {mode!r}")
+    # Real side effects (live) or shadow require explicit mode selection; never auto-activate from config alone.
+    if mode_override is None:
+        mode = "disabled"
+    else:
+        mode = mode_override.strip().lower()
+        if mode not in VALID_MODES:
+            raise ValueError(f"Invalid operator mode: {mode!r}")
 
-    # Default-off invariant: without explicit opt-in, stay disabled.
-    if mode == "live" and not enabled:
-        raise ValueError("Cannot enter live mode when operator.enabled is false.")
-    if mode == "shadow" and not (enabled or allow_shadow):
-        raise ValueError("Shadow mode requires operator.enabled=true or --allow-shadow.")
+    if mode == "live" and enabled is not True:
+        raise ValueError("Live mode requires boolean operator.enabled=true in local configuration and explicit --mode live.")
+    if mode == "shadow" and not (enabled is True or allow_shadow):
+        raise ValueError("Shadow mode requires boolean operator.enabled=true or --allow-shadow.")
 
     raw_owners = raw.get("escalation", {}).get("owners", list(DEFAULT_TRUSTED_OWNERS))
     owners = tuple(str(o).strip().lstrip("@") for o in raw_owners if str(o).strip())

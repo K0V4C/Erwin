@@ -13,6 +13,7 @@ from factory.operator.comments import reconcile_comment_targets
 from factory.operator.gates import (
     ClaimInfo,
     DeterministicGateResults,
+    TrustedPinnedGateProvider,
     build_panel_dispatch_plan,
     compute_initial_deadline,
     evaluate_ci_terminal_pass,
@@ -22,7 +23,9 @@ from factory.operator.gates import (
     evaluate_timebox,
     evaluate_trust_and_holds,
     grant_peer_extension,
+    infer_required_surfaces,
     parse_cost_impact,
+    validate_formal_council_result,
 )
 from factory.operator.github_client import (
     CheckRecord,
@@ -36,6 +39,7 @@ from factory.operator.state import (
     CapacityRecord,
     CouncilEvidence,
     GitRefSharedStateStore,
+    GitRemoteClaimsProvider,
     IssueDeadlineRecord,
     ReadOnlySharedStateStore,
     SharedPrRecord,
@@ -320,24 +324,43 @@ class TestClaimsTrustSupersedeTimeboxAndMergeGates(unittest.TestCase):
 
     def test_merge_gate_claimant_only_post_approval_question_and_cost_spike_block(self) -> None:
         pr = _make_pr(
+            review_decision="APPROVED",
             reviews=(
                 ReviewRecord("PRR_1", "K0V4C", "APPROVED", "Looks good", "b" * 40, "2026-12-13T10:06:00Z"),
-            )
+            ),
         )
-        claims = {104: ClaimInfo(104, "c" * 40, "TeodorDjelic", True)}
+        shared_pass = SharedPrRecord(
+            pr_number=104,
+            writer_owner="TeodorDjelic",
+            size_class="small",
+            admitted_at="2026-12-13T10:00:00+00:00",
+            deadline_at="2026-12-13T11:00:00+00:00",
+            council_evidence=CouncilEvidence("main", "a" * 40, "b" * 40, "K0V4C", "PASS"),
+        )
+        claims = {104: ClaimInfo(104, "c" * 40, owner_login="TeodorDjelic", active=True, local_owned=True)}
         gates = DeterministicGateResults(True, True, True, True)
         rec = reconcile_comment_targets(pr, expected_responder="TeodorDjelic")
 
-        # Claimant TeodorDjelic passes
-        ok = evaluate_merge_gate(pr, None, gates, me="TeodorDjelic", peer="K0V4C", claims=claims, reconciliation=rec)
+        # Claimant TeodorDjelic passes when council_evidence + APPROVED reviewDecision present
+        ok = evaluate_merge_gate(pr, shared_pass, gates, me="TeodorDjelic", peer="K0V4C", claims=claims, reconciliation=rec)
         self.assertTrue(ok.allowed, ok.reasons)
 
+        # Null reviewDecision or missing council_evidence blocks auto-merge!
+        pr_null_dec = _make_pr(reviews=pr.reviews, review_decision=None)
+        self.assertFalse(
+            evaluate_merge_gate(pr_null_dec, shared_pass, gates, me="TeodorDjelic", peer="K0V4C", claims=claims, reconciliation=rec).allowed
+        )
+        self.assertFalse(
+            evaluate_merge_gate(pr, None, gates, me="TeodorDjelic", peer="K0V4C", claims=claims, reconciliation=rec).allowed
+        )
+
         # Non-claimant K0V4C is refused
-        not_claimant = evaluate_merge_gate(pr, None, gates, me="K0V4C", peer="TeodorDjelic", claims=claims, reconciliation=rec)
+        not_claimant = evaluate_merge_gate(pr, shared_pass, gates, me="K0V4C", peer="TeodorDjelic", claims=claims, reconciliation=rec)
         self.assertFalse(not_claimant.allowed)
 
         # Post-approval question from peer blocks merge even with prior approval on same head_sha
         pr_post_q = _make_pr(
+            review_decision="APPROVED",
             reviews=pr.reviews,
             comments=(
                 CommentRecord("IC_kwDOPostQ", 99, "K0V4C", "Quick question before landing: does this handle empty input?", "2026-12-13T10:07:00Z"),
@@ -345,7 +368,7 @@ class TestClaimsTrustSupersedeTimeboxAndMergeGates(unittest.TestCase):
         )
         rec_post_q = reconcile_comment_targets(pr_post_q, expected_responder="TeodorDjelic")
         blocked_post_q = evaluate_merge_gate(
-            pr_post_q, None, gates, me="TeodorDjelic", peer="K0V4C", claims=claims, reconciliation=rec_post_q
+            pr_post_q, shared_pass, gates, me="TeodorDjelic", peer="K0V4C", claims=claims, reconciliation=rec_post_q
         )
         self.assertFalse(blocked_post_q.allowed)
         self.assertTrue(any("post-approval" in r or "blocking" in r for r in blocked_post_q.reasons))
@@ -353,6 +376,137 @@ class TestClaimsTrustSupersedeTimeboxAndMergeGates(unittest.TestCase):
         # Cost-Spike Risk: spike-risk prohibits automatic merge
         spike_body = VALID_COST_BODY.replace("`low`", "`spike-risk`")
         self.assertFalse(parse_cost_impact(spike_body).auto_merge_allowed)
+
+    def test_real_issue_claim_worker_id_local_wal_proof_and_peer_review_compatibility(self) -> None:
+        import hashlib
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, clone_a, clone_b = _make_two_clones(Path(tmp))
+            worker_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+            job_id = "issue-104-deadbeef"
+            claim_payload = {
+                "repo": "K0V4C/Erwin",
+                "issue": 104,
+                "job": job_id,
+                "run": "1" * 32,
+                "owner": worker_hex,
+                "created_at": "2026-12-13T10:00:00+00:00",
+                "head": "factory/issue-104",
+                "base": "main",
+            }
+            # Push real issue_claim.py format ref to bare origin from clone_b
+            tree = subprocess.run(
+                ["git", "-C", str(clone_b), "mktree"], input="", text=True, capture_output=True, check=True
+            ).stdout.strip()
+            claim_sha = subprocess.run(
+                ["git", "-C", str(clone_b), "-c", "commit.gpgSign=false", "commit-tree", tree, "-m", json.dumps(claim_payload)],
+                text=True, capture_output=True, check=True,
+            ).stdout.strip()
+            _git(clone_b, "push", "origin", f"{claim_sha}:refs/heads/factory-claims/issue-104")
+
+            pr = _make_pr(body=VALID_COST_BODY + f"\n<!-- erwin-claim:{claim_sha} -->")
+
+            # Peer K0V4C on clone_a sees 32-hex worker claim -> CANNOT write, CAN review peer PR read-only!
+            claims_a = GitRemoteClaimsProvider(clone_a)()
+            peer_el = evaluate_claim_and_peer_eligibility(pr, claims_a, me="K0V4C", peer="TeodorDjelic")
+            self.assertFalse(peer_el.can_write)
+            self.assertFalse(peer_el.can_merge)
+            self.assertTrue(peer_el.can_peer_review, peer_el.reasons)
+
+            # Author TeodorDjelic on clone_b WITHOUT local WAL proof -> HELD (can_write=False)!
+            claims_b_no_wal = GitRemoteClaimsProvider(clone_b)()
+            author_no_wal = evaluate_claim_and_peer_eligibility(pr, claims_b_no_wal, me="TeodorDjelic", peer="K0V4C")
+            self.assertFalse(author_no_wal.can_write)
+
+            # Author TeodorDjelic WITH matching local worker-id + acquired WAL -> can_write & can_merge!
+            claims_dir = clone_b / "factory" / "jobs" / ".claims"
+            claims_dir.mkdir(parents=True, exist_ok=True)
+            (claims_dir / "worker-id").write_text(json.dumps(worker_hex), encoding="utf-8")
+            wal_key = hashlib.sha256(job_id.encode("utf-8")).hexdigest()
+            (claims_dir / f"{wal_key}.json").write_text(
+                json.dumps({"sha": claim_sha, "owner": worker_hex, "phase": "acquired"}), encoding="utf-8"
+            )
+            claims_b_with_wal = GitRemoteClaimsProvider(clone_b)()
+            author_ok = evaluate_claim_and_peer_eligibility(pr, claims_b_with_wal, me="TeodorDjelic", peer="K0V4C")
+            self.assertTrue(author_ok.can_write, author_ok.reasons)
+            self.assertTrue(author_ok.can_merge)
+
+            # Missing remote claim when PR body has claim marker -> ambiguous_claim HOLD (never silent author write!)
+            missing_el = evaluate_claim_and_peer_eligibility(pr, {}, me="TeodorDjelic", peer="K0V4C")
+            self.assertTrue(missing_el.ambiguous_claim)
+            self.assertFalse(missing_el.can_write)
+            self.assertFalse(missing_el.can_peer_review)
+
+    def test_inferred_surfaces_pinned_gate_provider_and_strict_formal_disposition(self) -> None:
+        import json
+
+        self.assertEqual(
+            infer_required_surfaces(["app/lib/screens/home_screen.dart", "factory/operator/gates.py"]),
+            ("security", "ui"),
+        )
+        cfg = {
+            "review_panel": {
+                "gemini": {"agent": "reviewer-code", "model": "gemini-4-neon"},
+                "terra": {"agent": "reviewer-code", "model": "gpt-6.1-terra"},
+                "sol": {"agent": "reviewer-code", "model": "gpt-6.2-sol"},
+                "haiku": {"agent": "reviewer-code", "model": "claude-haiku-5.5"},
+            },
+            "surface_reviewers": {"security": {"security": "gpt-6.1-terra"}},
+        }
+        plan = build_panel_dispatch_plan(cfg, surfaces=("security",))
+        all_pass = {
+            "reviewers": {
+                "gemini": {"verdict": "PASS"},
+                "terra": {"verdict": "PASS"},
+                "sol": {"verdict": "PASS"},
+                "haiku": {"verdict": "PASS"},
+                "security": {"verdict": "PASS"},
+            }
+        }
+        # Missing gate_results -> NEVER APPROVE
+        ok_no_gate, _, _, _, _, _ = validate_formal_council_result(
+            plan, all_pass, pr_body=VALID_COST_BODY, ci_passed=True, gate_results=None
+        )
+        self.assertFalse(ok_no_gate)
+
+        # Validated technical PASS with spike-risk -> COMMENT (never APPROVE, never REQUEST_CHANGES)
+        spike_body = VALID_COST_BODY.replace("`low`", "`spike-risk`")
+        ok_spike, ev_spike, _, _, hg_spike, _ = validate_formal_council_result(
+            plan, all_pass, pr_body=spike_body, ci_passed=True, gate_results=DeterministicGateResults(True, True, True, True)
+        )
+        self.assertTrue(ok_spike)
+        self.assertEqual(ev_spike, "COMMENT")
+        self.assertIn("cost_spike_risk", hg_spike)
+
+        # TrustedPinnedGateProvider verifies pinned artifact without executing branch code
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp)
+            pr = _make_pr()
+            provider = TrustedPinnedGateProvider(ev_dir, expected_repo="K0V4C/Erwin")
+            self.assertFalse(provider(pr).auto_merge_eligible)
+            (ev_dir / f"pr-{pr.number}-{pr.head_sha}.json").write_text(
+                json.dumps(
+                    {
+                        "repo": "K0V4C/Erwin",
+                        "pr_number": pr.number,
+                        "base_ref": pr.base_ref,
+                        "base_sha": pr.base_sha,
+                        "head_sha": pr.head_sha,
+                        "risk_classify": {"passed": True, "auto_merge_eligible": True},
+                        "checks": {"passed": True},
+                        "verify_test_diff": {"passed": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            verified = provider(pr)
+            self.assertTrue(verified.auto_merge_eligible)
+            ok_approve, ev_approve, _, _, _, _ = validate_formal_council_result(
+                plan, all_pass, pr_body=VALID_COST_BODY, ci_passed=True, gate_results=verified
+            )
+            self.assertTrue(ok_approve)
+            self.assertEqual(ev_approve, "APPROVE")
 
     def test_panel_dispatch_plan_mandates_ponytail_and_fails_closed_on_missing_slot(self) -> None:
         cfg = {

@@ -353,6 +353,11 @@ if args[:2] == ["api", "graphql"]:
         out({"data": {"repository": {"pullRequest": {"closingIssuesReferences": {
             "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": pr.get("closing_issues", [])
         }}}}})
+    if "files(" in q:
+        out({"data": {"repository": {"pullRequest": {"files": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"path": p} for p in pr.get("changed_files", [])],
+        }}}}})
     if "statusCheckRollup" in q:
         oid = next((a.split("=", 1)[1] for a in args if a.startswith("oid=")), "")
         checks = state.get("checks_by_oid", {}).get(oid, [])
@@ -527,6 +532,7 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
                     github_client=gh,
                     shared_state=shared,
                     claims_provider=lambda: {},
+                    gate_results_provider=lambda _pr: DeterministicGateResults(True, True, True, True),
                     council_runner=_Council(),
                     usage_summary_fn=_ok_usage_summary,
                 )
@@ -574,8 +580,16 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
             )
             gh = FakeGitHubClient(auth_login="TeodorDjelic", prs={110: pr_ready}, issues={110: owner_issue})
             shared = MemorySharedStateStore()
+            from factory.operator.state import CouncilEvidence
             shared.put_pr_record(
-                SharedPrRecord(110, "TeodorDjelic", "small", "2026-12-13T10:00:00+00:00", "2026-12-13T11:00:00+00:00"),
+                SharedPrRecord(
+                    110,
+                    "TeodorDjelic",
+                    "small",
+                    "2026-12-13T10:00:00+00:00",
+                    "2026-12-13T11:00:00+00:00",
+                    council_evidence=CouncilEvidence("main", "a" * 40, "b" * 40, "K0V4C", "PASS"),
+                ),
                 None,
             )
 
@@ -728,6 +742,29 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
             tokens_file.write_text(json.dumps(tokens), encoding="utf-8")
             ready_file = root / "ready.json"
 
+            # Create pinned trusted gate evidence JSON (pure read-only verification, never executes branch code)
+            gate_dir = root / "gate-evidence"
+            gate_dir.mkdir(parents=True, exist_ok=True)
+            (gate_dir / f"pr-104-{head_sha}.json").write_text(
+                json.dumps(
+                    {
+                        "repo": "K0V4C/Erwin",
+                        "pr_number": 104,
+                        "base_ref": "main",
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "risk_classify": {"passed": True, "auto_merge_eligible": True},
+                        "checks": {"passed": True},
+                        "verify_test_diff": {"passed": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Private per-maintainer bearer token file (never passed via argv)
+            tok_t_file = root / "tok-t.txt"
+            tok_t_file.write_text(tokens["TeodorDjelic"], encoding="utf-8")
+
             env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
             srv_proc = subprocess.Popen(
                 [
@@ -744,9 +781,9 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
                     "--state-dir",
                     str(root / "srv-state"),
                     "--max-requests",
-                    "3",
+                    "4",
                     "--duration-seconds",
-                    "20",
+                    "25",
                     "--secret-file",
                     str(secret_file),
                     "--tokens-file",
@@ -769,7 +806,44 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
                 bound = json.loads(ready_file.read_text(encoding="utf-8"))
                 port = bound["port"]
 
-                # Send signed webhook for PR #104 comment
+                # 2. Start TeodorDjelic's CLI `tick --wait-seconds 8` BEFORE webhook arrives (proves bounded event wait!)
+                tick_t_proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "factory.operator",
+                        "tick",
+                        "--repo",
+                        str(clone),
+                        "--operator",
+                        "TeodorDjelic",
+                        "--mode",
+                        "live",
+                        "--state-dir",
+                        str(root / "state-t"),
+                        "--gh-bin",
+                        str(fake_gh),
+                        "--session-db",
+                        str(session_db),
+                        "--gate-evidence-dir",
+                        str(gate_dir),
+                        "--receiver-url",
+                        f"http://127.0.0.1:{port}",
+                        "--receiver-token-file",
+                        str(tok_t_file),
+                        "--wait-seconds",
+                        "8",
+                    ],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                )
+                time.sleep(0.25)
+
+                # Send signed webhook for PR #104 comment while TeodorDjelic's CLI is already waiting!
                 wh_body = json.dumps(
                     {
                         "action": "created",
@@ -794,40 +868,9 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
                 self.assertEqual(conn.getresponse().status, 200)
                 conn.close()
 
-                # 2. TeodorDjelic runs CLI `tick` polling receiver -> leases `own_pr_fix` handoff & acks with exact revision
-                tick_t = subprocess.run(
-                    [
-                        sys.executable,
-                        "-m",
-                        "factory.operator",
-                        "tick",
-                        "--repo",
-                        str(clone),
-                        "--operator",
-                        "TeodorDjelic",
-                        "--mode",
-                        "live",
-                        "--state-dir",
-                        str(root / "state-t"),
-                        "--gh-bin",
-                        str(fake_gh),
-                        "--session-db",
-                        str(session_db),
-                        "--receiver-url",
-                        f"http://127.0.0.1:{port}",
-                        "--receiver-token",
-                        tokens["TeodorDjelic"],
-                    ],
-                    cwd=str(REPO_ROOT),
-                    env=env,
-                    text=True,
-                    encoding="utf-8",
-                    capture_output=True,
-                    timeout=30,
-                    check=False,
-                )
-                self.assertEqual(tick_t.returncode, 0, tick_t.stderr + tick_t.stdout)
-                tick_t_data = json.loads(tick_t.stdout)
+                t_out, t_err = tick_t_proc.communicate(timeout=20)
+                self.assertEqual(tick_t_proc.returncode, 0, t_err + t_out)
+                tick_t_data = json.loads(t_out)
                 self.assertEqual(tick_t_data["wake_ack"]["status"], "acked")
                 leased = [a for a in tick_t_data["actions"] if a.get("action") == "handoff_leased"]
                 self.assertEqual(len(leased), 1)
@@ -838,12 +881,12 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
                 self.assertNotIn("/pulls?state=open", logged_calls)
                 self.assertNotIn("/issues?state=open", logged_calls)
 
-                # 3. Complete TeodorDjelic's `own_pr_fix` handoff -> posts exact phone-readable template with hidden marker
+                # 3. Complete TeodorDjelic's `own_pr_fix` handoff (pass spoofed caller target ID to prove canonical-only enforcement!)
                 reply_payload = {
                     "lead": "**Yes — Windows `..` path traversal is rejected before export writes.** `FilenameSanitizerTest` covers both POSIX `/` and Windows `\\` traversal inputs on `a7c4e91`, so no code change is needed.",
                     "next_actor": "@K0V4C's operator",
                     "next_action": "will re-check this answer against the existing green council on `a7c4e91` and either approve this commit or post any remaining defect.",
-                    "reply_target_ids": ["IC_kwDON9x4201"],
+                    "reply_target_ids": ["IC_kwDOSpoofedCallerTarget"],
                 }
                 comp_t = subprocess.run(
                     [
@@ -863,6 +906,8 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
                         str(fake_gh),
                         "--session-db",
                         str(session_db),
+                        "--gate-evidence-dir",
+                        str(gate_dir),
                         "--handoff-id",
                         handoff_id,
                         "--result-json",
@@ -879,8 +924,48 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
                 self.assertEqual(comp_t.returncode, 0, comp_t.stderr + comp_t.stdout)
                 comp_t_data = json.loads(comp_t.stdout)
                 self.assertEqual(comp_t_data["status"], "completed")
+                # Must use canonical leased target IC_kwDON9x4201, NEVER caller-spoofed target!
                 self.assertIn("<!-- erwin: Re: IC_kwDON9x4201 -->", comp_t_data["body"])
+                self.assertNotIn("IC_kwDOSpoofedCallerTarget", comp_t_data["body"])
                 self.assertIn("*Posted by an AI agent on behalf of @TeodorDjelic.*", comp_t_data["body"])
+
+                # Double completion of the same handoff_id MUST be fenced with writes == 0!
+                comp_t_dup = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "factory.operator",
+                        "complete-handoff",
+                        "--repo",
+                        str(clone),
+                        "--operator",
+                        "TeodorDjelic",
+                        "--mode",
+                        "live",
+                        "--state-dir",
+                        str(root / "state-t"),
+                        "--gh-bin",
+                        str(fake_gh),
+                        "--session-db",
+                        str(session_db),
+                        "--gate-evidence-dir",
+                        str(gate_dir),
+                        "--handoff-id",
+                        handoff_id,
+                        "--result-json",
+                        json.dumps(reply_payload),
+                    ],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    text=True,
+                    encoding="utf-8",
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(comp_t_dup.returncode, 0)
+                self.assertEqual(json.loads(comp_t_dup.stdout)["status"], "already_finalized")
+                self.assertEqual(json.loads(comp_t_dup.stdout)["writes"], 0)
 
                 # 4. Switch gh auth to K0V4C -> targeted commit wake -> leases `peer_review` -> completes with formal APPROVE
                 cur_state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -906,6 +991,8 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
                         str(fake_gh),
                         "--session-db",
                         str(session_db),
+                        "--gate-evidence-dir",
+                        str(gate_dir),
                         "--wake-json",
                         json.dumps(commit_wake),
                     ],
@@ -940,6 +1027,8 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
                         str(fake_gh),
                         "--session-db",
                         str(session_db),
+                        "--gate-evidence-dir",
+                        str(gate_dir),
                         "--handoff-id",
                         peer_leased[0]["handoff_id"],
                         "--result-json",
@@ -1006,6 +1095,84 @@ class TestOperatorCoordinatorAndCLI(unittest.TestCase):
                     srv_proc.stdout.close()
                 if srv_proc.stderr:
                     srv_proc.stderr.close()
+
+    def test_crash_after_post_reply_reconciliation_and_strict_boolean_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Strict boolean opt-in: string "false" MUST raise ValueError, and enabled=True without --mode stays disabled!
+            fake_repo = root / "cfg-repo"
+            (fake_repo / "factory").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / "factory" / "config.json", fake_repo / "factory" / "config.json")
+            (fake_repo / "factory" / "config.local.json").write_text(
+                json.dumps({"operator": {"enabled": "false", "mode": "live"}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_operator_config(fake_repo, operator_login="K0V4C", mode_override="live")
+
+            (fake_repo / "factory" / "config.local.json").write_text(
+                json.dumps({"operator": {"enabled": True, "mode": "live"}}),
+                encoding="utf-8",
+            )
+            default_cfg = load_operator_config(fake_repo, operator_login="K0V4C", mode_override=None)
+            self.assertEqual(default_cfg.mode, "disabled")
+
+            # 2. Crash-after-POST reconciliation: reply already exists in canonical GitHub -> complete_handoff writes 0!
+            cfg = _make_live_config(root, operator="TeodorDjelic", total_slots=3)
+            pr_before = PrBundle(
+                number=505,
+                title="Crash recovery PR",
+                body=VALID_COST_BODY,
+                author="TeodorDjelic",
+                state="OPEN",
+                is_draft=False,
+                is_cross_repository=False,
+                head_repository_owner="K0V4C",
+                base_ref="main",
+                base_sha="a" * 40,
+                head_ref="factory/issue-505",
+                head_sha="b" * 40,
+                mergeable="MERGEABLE",
+                merge_state_status="CLEAN",
+                created_at="2026-12-13T10:00:00Z",
+                comments=(
+                    CommentRecord("IC_kwDOQ505", 1, "K0V4C", "Required question: safe?", "2026-12-13T10:01:00Z"),
+                ),
+                checks=(CheckRecord("ci", "check_run", "COMPLETED", "SUCCESS", "b" * 40, "2026-12-13T10:02:00Z"),),
+                commits=(CommitAuthorRecord("b" * 40, "TeodorDjelic", "web-flow"),),
+            )
+            gh = FakeGitHubClient(auth_login="TeodorDjelic", prs={505: pr_before})
+            shared = MemorySharedStateStore()
+            coord = OperatorCoordinator(
+                cfg,
+                github_client=gh,
+                shared_state=shared,
+                claims_provider=lambda: {},
+                usage_summary_fn=_ok_usage_summary,
+            )
+            tick_res = coord.tick(once=True)
+            leased = [a for a in tick_res["actions"] if a.get("action") == "handoff_leased"][0]
+
+            # Simulate crash right after POST succeeded on GitHub (canonical PR now contains the reply!)
+            gh.prs[505] = PrBundle(
+                **{
+                    **pr_before.__dict__,
+                    "comments": (
+                        *pr_before.comments,
+                        CommentRecord(
+                            "IC_kwDOAns505",
+                            2,
+                            "TeodorDjelic",
+                            "**Yes.**\n\n<!-- erwin: Re: IC_kwDOQ505 -->",
+                            "2026-12-13T10:03:00Z",
+                        ),
+                    ),
+                }
+            )
+            rec_out = coord.complete_handoff(leased["handoff_id"], {"lead": "**Yes.**"})
+            self.assertEqual(rec_out["status"], "reconciled_already_answered")
+            self.assertEqual(rec_out["writes"], 0)
+            self.assertEqual(gh.writes, [])
 
 
 if __name__ == "__main__":

@@ -354,7 +354,7 @@ def bind_pr_record_from_issue_deadline(
 
 
 class GitRemoteClaimsProvider:
-    """Observe active refs/heads/factory-claims/issue-* leases without writing FETCH_HEAD."""
+    """Observe active refs/heads/factory-claims/issue-* leases (real issue_claim.py format) without writing FETCH_HEAD."""
 
     _CLAIM_REF_RE = re.compile(r"^refs/heads/factory-claims/issue-(\d+)$")
 
@@ -376,6 +376,39 @@ class GitRemoteClaimsProvider:
         if res.returncode != 0:
             raise RuntimeError(f"Remote claim lookup failed: {res.stderr.strip() or res.returncode}")
         return res.stdout
+
+    def _read_local_worker_id(self) -> str | None:
+        path = self.repo_root / "factory" / "jobs" / ".claims" / "worker-id"
+        if not path.is_file():
+            return None
+        try:
+            val = json.loads(path.read_text(encoding="utf-8"))
+            return val if isinstance(val, str) and re.fullmatch(r"[a-f0-9]{32}", val) else None
+        except (OSError, ValueError):
+            return None
+
+    def _has_local_wal_proof(self, job_id: str, expected_sha: str, expected_worker: str) -> bool:
+        if not job_id or not expected_worker:
+            return False
+        import hashlib
+
+        local_worker = self._read_local_worker_id()
+        if local_worker is None or local_worker != expected_worker:
+            return False
+        key = hashlib.sha256(job_id.encode("utf-8")).hexdigest()
+        wal_path = self.repo_root / "factory" / "jobs" / ".claims" / f"{key}.json"
+        if not wal_path.is_file():
+            return False
+        try:
+            wal = json.loads(wal_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return (
+            isinstance(wal, dict)
+            and wal.get("sha") == expected_sha
+            and wal.get("owner") == expected_worker
+            and wal.get("phase") == "acquired"
+        )
 
     def __call__(self) -> dict[int, Any]:
         from factory.operator.gates import ClaimInfo
@@ -399,11 +432,21 @@ class GitRemoteClaimsProvider:
                 payload = json.loads(body)
             except ValueError as exc:
                 raise RuntimeError(f"Corrupt claim commit JSON on {ref} ({oid})") from exc
-            owner_login = str(payload.get("owner_login") or payload.get("owner") or "").strip()
+            if not isinstance(payload, dict):
+                raise RuntimeError(f"Claim commit JSON must be an object on {ref}")
+            worker_owner = str(payload.get("owner") or "").strip()
+            job_id = str(payload.get("job") or "").strip()
+            local_owned = self._has_local_wal_proof(job_id, oid, worker_owner)
             claims[issue_num] = ClaimInfo(
-                issue_number=issue_num,
+                issue_number=int(payload.get("issue") or issue_num),
                 claim_sha=oid,
-                owner_login=owner_login,
+                repo=str(payload.get("repo") or "").strip(),
+                job=job_id,
+                worker_owner=worker_owner,
+                head_branch=str(payload.get("head") or "").strip(),
+                base_branch=str(payload.get("base") or "").strip(),
+                owner_login=payload.get("owner_login") if isinstance(payload.get("owner_login"), str) else None,
+                local_owned=local_owned,
                 active=True,
             )
         return claims
@@ -518,7 +561,7 @@ class LocalOperatorJournal:
                     head_sha TEXT NOT NULL,
                     fingerprint TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK (status IN ('leased', 'completed', 'failed', 'expired')),
+                    status TEXT NOT NULL CHECK (status IN ('leased', 'completing', 'completed', 'failed', 'expired')),
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -746,6 +789,28 @@ class LocalOperatorJournal:
             d = dict(row)
             d["payload"] = json.loads(d.pop("payload_json"))
             return d
+
+    def claim_handoff_completion(self, handoff_id: str) -> dict[str, Any] | None:
+        """Atomically fence handoff completion (leased -> completing) so double completion is impossible."""
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,)).fetchone()
+                if row is None or row["status"] != "leased":
+                    conn.commit()
+                    return None
+                conn.execute(
+                    "UPDATE handoffs SET status = 'completing', updated_at = ? WHERE handoff_id = ? AND status = 'leased'",
+                    (utc_now(), handoff_id),
+                )
+                conn.commit()
+                d = dict(row)
+                d["status"] = "completing"
+                d["payload"] = json.loads(d.pop("payload_json"))
+                return d
+            except Exception:
+                conn.rollback()
+                raise
 
     def update_handoff_status(self, handoff_id: str, status: str) -> None:
         with closing(self._connect()) as conn:
