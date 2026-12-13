@@ -162,13 +162,24 @@ def extract_claim_sha(pr_body: str) -> str | None:
     return match.group(1) if match else None
 
 
+OFFICIAL_COPILOT_COAUTHOR = "Copilot <223556219+Copilot@users.noreply.github.com>"
+_CO_AUTHOR_ADDR_RE = re.compile(r"^[^<>]+?\s*<([^<>\s@]+@[^<>\s@]+)>$")
+_GH_NOREPLY_RE = re.compile(r"^(?:\d+\+)?([a-z0-9][a-z0-9-]*)@users\.noreply\.github\.com$")
+VALID_COST_RISKS = frozenset({"none", "low", "spike-risk"})
+
+
 def _co_author_is_trusted(line: str, trusted_owners: tuple[str, ...]) -> bool:
-    lowered = line.lower()
-    for owner in trusted_owners:
-        o = owner.lower()
-        if o in lowered:
-            return True
-    return False
+    raw = line.strip()
+    if raw == OFFICIAL_COPILOT_COAUTHOR:
+        return True
+    addr_match = _CO_AUTHOR_ADDR_RE.fullmatch(raw)
+    if not addr_match:
+        return False
+    email = addr_match.group(1).strip().lower()
+    noreply_match = _GH_NOREPLY_RE.fullmatch(email)
+    if not noreply_match:
+        return False
+    return normalize_owner(noreply_match.group(1), trusted_owners) is not None
 
 
 def evaluate_trust_and_holds(
@@ -1008,6 +1019,7 @@ def validate_formal_council_result(
 
     reasons: list[str] = []
     any_changes = False
+    slot_spike_risk = False
     for slot in required_slots:
         entry = slot_results.get(slot)
         if not isinstance(entry, dict):
@@ -1018,6 +1030,14 @@ def validate_formal_council_result(
             reasons.append(f"invalid verdict {verdict!r} for slot {slot!r} (expected PASS or CHANGES)")
         elif verdict == "CHANGES":
             any_changes = True
+        raw_cost = entry.get("cost_spike_risk")
+        slot_cost = raw_cost.strip().lower() if isinstance(raw_cost, str) else ""
+        if slot_cost not in VALID_COST_RISKS:
+            reasons.append(
+                f"missing or invalid cost_spike_risk {raw_cost!r} for slot {slot!r} (expected none, low, or spike-risk)"
+            )
+        elif slot_cost == "spike-risk":
+            slot_spike_risk = True
 
     cost_res = parse_cost_impact(pr_body)
     if not cost_res.valid:
@@ -1026,7 +1046,7 @@ def validate_formal_council_result(
     req_edits = tuple(str(x).strip() for x in (result.get("required_edits") or ()) if str(x).strip())
     open_qs = tuple(str(x).strip() for x in (result.get("open_required_question_ids") or ()) if str(x).strip())
     human_gates_list = [str(x).strip() for x in (result.get("human_gates") or ()) if str(x).strip()]
-    if cost_res.risk_level == "spike-risk" and "cost_spike_risk" not in human_gates_list:
+    if (cost_res.risk_level == "spike-risk" or slot_spike_risk) and "cost_spike_risk" not in human_gates_list:
         human_gates_list.append("cost_spike_risk")
     human_gates = tuple(human_gates_list)
 

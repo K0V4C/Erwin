@@ -123,6 +123,72 @@ class TestOperatorComments(unittest.TestCase):
         targets = extract_reply_targets(body)
         self.assertEqual(targets, ["IC_kwDOHidden1", "IC_kwDOHidden2", "PRR_kwDOLegacy1"])
 
+    def test_extract_reply_targets_ignores_inline_multiline_and_variable_backtick_code_spans_but_keeps_real_markers(self) -> None:
+        # 1. Single-backtick inline code span must NOT spoof a reply marker
+        self.assertEqual(
+            extract_reply_targets("Format is `<!-- erwin: Re: IC_kwDOInline1 -->` in docs."),
+            [],
+        )
+        # 2. Variable-length (double/triple) backtick code spans including multiline code spans must NOT spoof
+        self.assertEqual(
+            extract_reply_targets(
+                "Example ``use `<!-- erwin: Re: IC_kwDODouble1 -->` here`` and "
+                "```multiline\n<!-- erwin: Re: IC_kwDOMulti1 -->\nspan```."
+            ),
+            [],
+        )
+        # 3. Non-standalone hidden marker embedded inside prose line must NOT count as a reply marker
+        self.assertEqual(
+            extract_reply_targets("See <!-- erwin: Re: IC_kwDOInProse1 --> for reference."),
+            [],
+        )
+        # 4. Ordinary prose containing backticks (including unmatched backtick before paragraph break) MUST NOT lose a genuine standalone marker
+        body_with_real = (
+            "Checked `FilenameSanitizerTest` and ``path\\sep`` (also note stray ` tick).\n\n"
+            "Re: PRR_kwDOLegacyReal — legacy line preserved\n\n"
+            "<!-- erwin: Re: IC_kwDOReal1 -->"
+        )
+        self.assertEqual(
+            extract_reply_targets(body_with_real),
+            ["IC_kwDOReal1", "PRR_kwDOLegacyReal"],
+        )
+
+    def test_extract_reply_targets_handles_indented_code_nested_fences_unclosed_eof_crlf_and_legacy_base64(self) -> None:
+        # 1. 4-space-indented and tab-indented Markdown code blocks must NOT count as answers
+        self.assertEqual(
+            extract_reply_targets("Example:\n\n    <!-- erwin: Re: IC_kwDOIndent4 -->\n\tRe: IC_kwDOTab1\n"),
+            [],
+        )
+        # 2. Four-backtick fence containing a shorter three-backtick example must stay fenced until matching >=4 backticks
+        nested_fence = (
+            "````markdown\n"
+            "```html\n"
+            "<!-- erwin: Re: IC_kwDONested1 -->\n"
+            "```\n"
+            "<!-- erwin: Re: IC_kwDONested2 -->\n"
+            "````\n\n"
+            "<!-- erwin: Re: IC_kwDOAfterFence -->"
+        )
+        self.assertEqual(extract_reply_targets(nested_fence), ["IC_kwDOAfterFence"])
+
+        # 3. Unclosed fence through EOF must NOT leak markers
+        unclosed_fence = "```markdown\n<!-- erwin: Re: IC_kwDOUnclosedEOF -->\nRe: PRR_kwDOUnclosedEOF\n"
+        self.assertEqual(extract_reply_targets(unclosed_fence), [])
+
+        # 4. Real CRLF-delimited standalone marker and legacy base64 ID ending in '==' are preserved
+        crlf_body = (
+            "Re: MDEyOklzc3VlQ29tbWVudDEyMzQ1Ng== — legacy base64 answer\r\n\r\n"
+            "<!-- erwin: Re: IC_kwDOCRLFReal -->\r\n"
+        )
+        self.assertEqual(
+            extract_reply_targets(crlf_body),
+            ["IC_kwDOCRLFReal", "MDEyOklzc3VlQ29tbWVudDEyMzQ1Ng=="],
+        )
+
+        # 5. Legacy ID boundary rejects glued garbage suffix while accepting clean punctuation
+        self.assertEqual(extract_reply_targets("Re: IC_kwDOBad@suffix"), [])
+        self.assertEqual(extract_reply_targets("Re: IC_kwDOGood1: fixed."), ["IC_kwDOGood1"])
+
     def test_reconcile_hidden_legacy_inline_outsider_and_unrelated_replies(self) -> None:
         pr = _make_pr(
             comments=(

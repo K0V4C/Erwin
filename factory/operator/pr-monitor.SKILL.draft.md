@@ -28,7 +28,7 @@ Once authorized for Phase 3 canary cutover, this thin wrapper delegates determin
    ```bash
    python3 -m factory.operator complete-handoff --operator <K0V4C|TeodorDjelic> --mode live --handoff-id <id> --result-file <result.json> [--gate-evidence-dir <path>]
    ```
-   - `complete-handoff` re-reads identity (`gh api user`), canonical base/head SHAs, claims, and gates under the lease before submitting formal reviews/replies and releasing capacity.
+   - `complete-handoff` re-reads identity (`gh api user`), canonical base/head SHAs, claims, and gates under the lease before submitting formal reviews/replies and releasing capacity. For `peer_review`, every required core and inferred specialist slot must report both `verdict` (`PASS` | `CHANGES`) and `cost_spike_risk` (`none` | `low` | `spike-risk`).
 5. **Cooperative stop / rollback (preserves claims and lets in-flight workers finish cleanly):**
    ```bash
    python3 -m factory.operator stop --operator <K0V4C|TeodorDjelic> --reason canary_rollback

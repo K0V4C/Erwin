@@ -69,10 +69,10 @@ def _ok_usage_summary(today_usd: float = 1.0, daily_cap: float = 25.0, alerts: l
 def _passing_council_result() -> dict[str, Any]:
     return {
         "reviewers": {
-            "gemini": {"verdict": "PASS"},
-            "argon": {"verdict": "PASS"},
-            "sol": {"verdict": "PASS"},
-            "haiku": {"verdict": "PASS"},
+            "gemini": {"verdict": "PASS", "cost_spike_risk": "low"},
+            "argon": {"verdict": "PASS", "cost_spike_risk": "low"},
+            "sol": {"verdict": "PASS", "cost_spike_risk": "none"},
+            "haiku": {"verdict": "PASS", "cost_spike_risk": "low"},
         },
         "lead": "**Approved after 4-model council verification.**",
     }

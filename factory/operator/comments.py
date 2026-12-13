@@ -13,9 +13,11 @@ from factory.operator.github_client import PrBundle
 
 TARGET_ID_RE = re.compile(r"^[A-Za-z0-9_+/=-]{3,128}$")
 HIDDEN_MARKER_RE = re.compile(
-    r"<!--\s*erwin:\s*Re:\s*([A-Za-z0-9_+/=-]{3,128}(?:\s*,\s*[A-Za-z0-9_+/=-]{3,128})*)\s*-->"
+    r"(?m)^ {0,3}<!--\s*erwin:\s*Re:\s*([A-Za-z0-9_+/=-]{3,128}(?:\s*,\s*[A-Za-z0-9_+/=-]{3,128})*)\s*-->[ \t]*$"
 )
-LEGACY_MARKER_RE = re.compile(r"(?m)^\s*Re:\s*([A-Za-z0-9_+/=-]{3,128})\b")
+LEGACY_MARKER_RE = re.compile(
+    r"(?m)^ {0,3}Re:[ \t]+([A-Za-z0-9_+/=-]{3,128})(?=$|[\s—–:;,.)\]!])"
+)
 
 FORBIDDEN_PROSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("modern GitHub GraphQL node ID", re.compile(r"\b(?:IC|PRR|PRRT|PRRC)_[A-Za-z0-9_-]{4,}\b")),
@@ -40,9 +42,12 @@ _AFFIRMATIVE_APPROVAL_RE = re.compile(
     r"(?:is\s+approved|has\s+been\s+approved|approved\s+this\s+(?:pr|pull\s+request|commit)|lgtm[,!\s]+approved)\b"
 )
 
-_FENCE_BACKTICK_RE = re.compile(r"(?ms)^[ \t]*```[^\n]*\n.*?^[ \t]*```[ \t]*$")
-_FENCE_TILDE_RE = re.compile(r"(?ms)^[ \t]*~~~[^\n]*\n.*?^[ \t]*~~~[ \t]*$")
-_BLOCKQUOTE_LINE_RE = re.compile(r"(?m)^\s*>.*$")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+_BLOCKQUOTE_OPEN_RE = re.compile(r"^ {0,3}>")
+_INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_PARA_BREAK_RE = re.compile(r"(\n[ \t]*\n)")
 
 
 @dataclass(frozen=True)
@@ -58,12 +63,77 @@ class OperatorComment:
     verified_approval_state: str | None = None  # "approved" | "prior_approved" | "not_approved" | "pending" | None
 
 
+def _strip_paragraph_code_spans(para: str) -> str:
+    """Linear-time O(n) CommonMark code-span stripper for one paragraph (no per-tick rescan)."""
+    runs = [(m.start(), m.end(), m.end() - m.start()) for m in _BACKTICK_RUN_RE.finditer(para)]
+    if len(runs) < 2:
+        return para
+
+    by_len: dict[int, list[int]] = {}
+    for idx, (_, _, length) in enumerate(runs):
+        by_len.setdefault(length, []).append(idx)
+    ptrs = {length: 0 for length in by_len}
+
+    out: list[str] = []
+    pos = 0
+    idx = 0
+    total = len(runs)
+    while idx < total:
+        start, end, length = runs[idx]
+        if start > pos:
+            out.append(para[pos:start])
+        indices = by_len[length]
+        p = ptrs[length]
+        while p < len(indices) and indices[p] <= idx:
+            p += 1
+        ptrs[length] = p
+        if p < len(indices):
+            close_idx = indices[p]
+            pos = runs[close_idx][1]
+            idx = close_idx + 1
+        else:
+            out.append(para[start:end])
+            pos = end
+            idx += 1
+    if pos < len(para):
+        out.append(para[pos:])
+    return "".join(out)
+
+
 def strip_non_authoritative_markdown(body: str) -> str:
-    """Remove fenced code blocks and Markdown blockquotes before scanning markers."""
-    cleaned = _FENCE_BACKTICK_RE.sub("", body)
-    cleaned = _FENCE_TILDE_RE.sub("", cleaned)
-    cleaned = _BLOCKQUOTE_LINE_RE.sub("", cleaned)
-    return cleaned
+    """Normalize CRLF and strip fenced blocks (matching char/len or EOF), indented code, blockquotes, and code spans."""
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    kept_lines: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+
+    for line in normalized.split("\n"):
+        if fence_char is not None:
+            close_m = _FENCE_CLOSE_RE.match(line)
+            if close_m and close_m.group(1)[0] == fence_char and len(close_m.group(1)) >= fence_len:
+                fence_char = None
+                fence_len = 0
+            continue
+
+        open_m = _FENCE_OPEN_RE.match(line)
+        if open_m:
+            marker, info = open_m.group(1), open_m.group(2)
+            # CommonMark: backtick fence info strings cannot contain backticks (otherwise it is an inline code span).
+            if marker[0] == "~" or "`" not in info:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+
+        if _BLOCKQUOTE_OPEN_RE.match(line) or _INDENTED_CODE_RE.match(line):
+            continue
+        kept_lines.append(line)
+
+    joined = "\n".join(kept_lines)
+    parts = _PARA_BREAK_RE.split(joined)
+    return "".join(
+        part if i % 2 == 1 else _strip_paragraph_code_spans(part)
+        for i, part in enumerate(parts)
+    )
 
 
 def extract_reply_targets(raw_body: str) -> list[str]:

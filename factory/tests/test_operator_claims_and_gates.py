@@ -233,6 +233,109 @@ class TestClaimsTrustSupersedeTimeboxAndMergeGates(unittest.TestCase):
         self.assertEqual(trust_fork.status, "HOLD_PR")
         self.assertTrue(trust_fork.hard_hold)
 
+    def test_official_copilot_trailer_and_strict_human_coauthor_no_substring_trust(self) -> None:
+        copilot_trailer = "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>"
+
+        # 1. Verified owner author + committer with exact official Copilot trailer -> TRUSTED
+        pr_copilot = _make_pr(
+            commits=(
+                CommitAuthorRecord("b" * 40, "TeodorDjelic", "TeodorDjelic", f"feat: ok\n\n{copilot_trailer}"),
+            )
+        )
+        self.assertFalse(evaluate_trust_and_holds(pr_copilot).hard_hold)
+
+        # 2. Exact Copilot trailer NEVER waives an outsider commit author -> HOLD_PR
+        pr_outsider_with_copilot = _make_pr(
+            commits=(
+                CommitAuthorRecord("b" * 40, "evil-outsider", "web-flow", f"feat: sneaky\n\n{copilot_trailer}"),
+            )
+        )
+        self.assertTrue(evaluate_trust_and_holds(pr_outsider_with_copilot).hard_hold)
+
+        # 3. Copilot lookalike email -> HOLD_PR
+        pr_fake_copilot = _make_pr(
+            commits=(
+                CommitAuthorRecord(
+                    "b" * 40,
+                    "TeodorDjelic",
+                    "TeodorDjelic",
+                    "feat: x\n\nCo-authored-by: Copilot <999999+Copilot@users.noreply.github.com>",
+                ),
+            )
+        )
+        self.assertTrue(evaluate_trust_and_holds(pr_fake_copilot).hard_hold)
+
+        # 4. Human lookalike exploiting substring match ("fake-K0V4C" or non-noreply email) -> HOLD_PR!
+        for spoofed_trailer in (
+            "Co-authored-by: fake-K0V4C <evil@example.com>",
+            "Co-authored-by: K0V4C <k0v4c@evil.com>",
+            "Co-authored-by: Bob <123+K0V4C-bot@users.noreply.github.com>",
+        ):
+            with self.subTest(trailer=spoofed_trailer):
+                pr_spoof = _make_pr(
+                    commits=(CommitAuthorRecord("b" * 40, "TeodorDjelic", "web-flow", f"feat: x\n\n{spoofed_trailer}"),)
+                )
+                self.assertTrue(evaluate_trust_and_holds(pr_spoof).hard_hold)
+
+        # 5. Unambiguous trusted owner GitHub noreply trailer -> TRUSTED
+        pr_owner_coauthor = _make_pr(
+            commits=(
+                CommitAuthorRecord(
+                    "b" * 40,
+                    "TeodorDjelic",
+                    "web-flow",
+                    "feat: pair\n\nCo-authored-by: K0V4C <12345+K0V4C@users.noreply.github.com>",
+                ),
+            )
+        )
+        self.assertFalse(evaluate_trust_and_holds(pr_owner_coauthor).hard_hold)
+
+    def test_per_slot_cost_spike_risk_required_and_propagated_to_human_hold(self) -> None:
+        cfg = {
+            "review_panel": {
+                "gemini": {"agent": "reviewer-code", "model": "gemini-4-neon"},
+                "terra": {"agent": "reviewer-code", "model": "gpt-6.1-terra"},
+                "sol": {"agent": "reviewer-code", "model": "gpt-6.2-sol"},
+                "haiku": {"agent": "reviewer-code", "model": "claude-haiku-5.5"},
+            },
+            "surface_reviewers": {"security": {"security": "gpt-6.1-terra"}},
+        }
+        plan = build_panel_dispatch_plan(cfg, surfaces=("security",))
+        gates_ok = DeterministicGateResults(True, True, True, True)
+
+        # 1. Missing per-slot cost_spike_risk on a required slot MUST fail closed (never APPROVE)
+        missing_cost = {
+            "reviewers": {
+                "gemini": {"verdict": "PASS", "cost_spike_risk": "low"},
+                "terra": {"verdict": "PASS", "cost_spike_risk": "low"},
+                "sol": {"verdict": "PASS", "cost_spike_risk": "low"},
+                "haiku": {"verdict": "PASS", "cost_spike_risk": "low"},
+                "security": {"verdict": "PASS"},  # missing cost_spike_risk!
+            }
+        }
+        ok_missing, _, _, _, _, reasons_missing = validate_formal_council_result(
+            plan, missing_cost, pr_body=VALID_COST_BODY, ci_passed=True, gate_results=gates_ok
+        )
+        self.assertFalse(ok_missing)
+        self.assertTrue(any("cost_spike_risk" in r for r in reasons_missing))
+
+        # 2. Any required slot reporting spike-risk on a low-body PASS PR -> COMMENT with cost_spike_risk human gate!
+        slot_spike = {
+            "reviewers": {
+                "gemini": {"verdict": "PASS", "cost_spike_risk": "low"},
+                "terra": {"verdict": "PASS", "cost_spike_risk": "low"},
+                "sol": {"verdict": "PASS", "cost_spike_risk": "none"},
+                "haiku": {"verdict": "PASS", "cost_spike_risk": "low"},
+                "security": {"verdict": "PASS", "cost_spike_risk": "spike-risk"},
+            }
+        }
+        ok_spike, ev_spike, _, _, hg_spike, _ = validate_formal_council_result(
+            plan, slot_spike, pr_body=VALID_COST_BODY, ci_passed=True, gate_results=gates_ok
+        )
+        self.assertTrue(ok_spike)
+        self.assertEqual(ev_spike, "COMMENT")
+        self.assertIn("cost_spike_risk", hg_spike)
+
     def test_same_sha_question_supersede_and_new_head_invalidation(self) -> None:
         pr = _make_pr(
             comments=(
@@ -457,11 +560,11 @@ class TestClaimsTrustSupersedeTimeboxAndMergeGates(unittest.TestCase):
         plan = build_panel_dispatch_plan(cfg, surfaces=("security",))
         all_pass = {
             "reviewers": {
-                "gemini": {"verdict": "PASS"},
-                "terra": {"verdict": "PASS"},
-                "sol": {"verdict": "PASS"},
-                "haiku": {"verdict": "PASS"},
-                "security": {"verdict": "PASS"},
+                "gemini": {"verdict": "PASS", "cost_spike_risk": "low"},
+                "terra": {"verdict": "PASS", "cost_spike_risk": "low"},
+                "sol": {"verdict": "PASS", "cost_spike_risk": "none"},
+                "haiku": {"verdict": "PASS", "cost_spike_risk": "low"},
+                "security": {"verdict": "PASS", "cost_spike_risk": "low"},
             }
         }
         # Missing gate_results -> NEVER APPROVE

@@ -1420,6 +1420,7 @@ class OperatorCoordinator:
                         fingerprint=fp,
                         payload={
                             "surfaces": list(surfaces),
+                            "required_slot_fields": ["verdict", "cost_spike_risk"],
                             "core_reviewers": [
                                 {"slot": r.slot, "model": r.model, "required_skills": list(r.required_skills)}
                                 for r in plan.core_reviewers
