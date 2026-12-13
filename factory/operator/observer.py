@@ -42,6 +42,7 @@ from factory.operator.receiver import (
     SHA_RE,
     ReceiverClientError,
     ReceiverPullClient,
+    StorageQuotaExceededError,
     ensure_private_file,
     prepare_private_dir,
     validate_private_file,
@@ -351,19 +352,90 @@ def parse_cost_impact(pr_body: str) -> CostImpactCheck:
 
 
 _UNSET: Any = object()
+_STOP_ABORTED_SENTINEL: Any = object()
+DEFAULT_OBSERVER_MAX_TARGET_ROWS = 1024
+DEFAULT_OBSERVER_MAX_DB_BYTES = 16_777_216
 
 
 class ObserverStore:
-    """Per-observer local SQLite WAL store for cursor, last_sweep_at, debounce, resumable sweeps, and stop sentinel."""
+    """Per-observer local SQLite WAL store for cursor, last_sweep_at, debounce, resumable work, and atomic stop."""
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        max_db_bytes: int = DEFAULT_OBSERVER_MAX_DB_BYTES,
+        max_target_rows: int = DEFAULT_OBSERVER_MAX_TARGET_ROWS,
+    ) -> None:
         self.state_dir = Path(os.path.abspath(str(state_dir)))
         self.db_path = self.state_dir / "observer.sqlite3"
         self.stop_sentinel_path = self.state_dir / "stop.sentinel"
+        self.stop_commit_lock_path = self.state_dir / "stop_commit.lock"
+        self.max_db_bytes = max(1, int(max_db_bytes))
+        self.max_target_rows = max(1, int(max_target_rows))
         prepare_private_dir(self.state_dir)
-        existed = self._validate_existing_db_files()
+        # Use sidecar-safe validation at startup too so concurrent `stop` / `observe` never races SQLite WAL unlink.
+        existed = self._validate_existing_db_files(runtime=True)
         self._init_db()
         self._harden_newly_created_db_files(existed)
+
+    def _projected_db_bytes(self, conn: sqlite3.Connection) -> int:
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        logical_main = page_count * page_size
+        main_size = self.db_path.stat().st_size if self.db_path.is_file() else 0
+        wal_path = Path(f"{self.db_path}-wal")
+        shm_path = Path(f"{self.db_path}-shm")
+        wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
+        shm_size = shm_path.stat().st_size if shm_path.is_file() else 0
+        return max(main_size, logical_main) + wal_size + shm_size
+
+    def _prune_bounded_tables_locked(self, conn: sqlite3.Connection) -> None:
+        """Bound target_state, target_failures, and flushed observation_runs while NEVER deleting unflushed runs."""
+        conn.execute(
+            """
+            DELETE FROM target_state
+            WHERE dedup_key NOT IN (
+                SELECT dedup_key FROM target_state
+                ORDER BY last_read_at DESC, rowid DESC
+                LIMIT ?
+            )
+            """,
+            (self.max_target_rows,),
+        )
+        conn.execute(
+            """
+            DELETE FROM target_failures
+            WHERE dedup_key NOT IN (
+                SELECT dedup_key FROM target_failures
+                ORDER BY failed_at DESC, rowid DESC
+                LIMIT ?
+            )
+            """,
+            (self.max_target_rows,),
+        )
+        conn.execute(
+            """
+            DELETE FROM observation_runs
+            WHERE flushed = 1 AND run_id NOT IN (
+                SELECT run_id FROM observation_runs
+                WHERE flushed = 1
+                ORDER BY rowid DESC
+                LIMIT 32
+            )
+            """
+        )
+
+    def _enforce_storage_quota_locked(self, conn: sqlite3.Connection) -> None:
+        """Fail closed with StorageQuotaExceededError if DB exceeds max_db_bytes; never drops unflushed work."""
+        self._prune_bounded_tables_locked(conn)
+        if self._projected_db_bytes(conn) > self.max_db_bytes:
+            # Drop all already-flushed replay history before failing closed; unflushed rows stay intact.
+            conn.execute("DELETE FROM observation_runs WHERE flushed = 1")
+        if self._projected_db_bytes(conn) > self.max_db_bytes:
+            raise StorageQuotaExceededError(
+                f"Observer DB exceeds max_db_bytes ({self.max_db_bytes}) while preserving unflushed observations"
+            )
 
     def _validate_existing_db_files(self, *, runtime: bool = False) -> set[str]:
         existed: set[str] = set()
@@ -425,10 +497,14 @@ class ObserverStore:
                     last_revision INTEGER NOT NULL DEFAULT 0,
                     last_head_sha TEXT,
                     last_read_at TEXT NOT NULL,
-                    canonical_fingerprint TEXT NOT NULL
+                    canonical_fingerprint TEXT NOT NULL,
+                    last_feedback_fingerprint TEXT
                 )
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(target_state)").fetchall()}
+            if "last_feedback_fingerprint" not in cols:
+                conn.execute("ALTER TABLE target_state ADD COLUMN last_feedback_fingerprint TEXT")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS target_failures (
@@ -506,7 +582,8 @@ class ObserverStore:
     def get_target_state(self, dedup_key: str) -> dict[str, Any] | None:
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT dedup_key, last_revision, last_head_sha, last_read_at, canonical_fingerprint "
+                "SELECT dedup_key, last_revision, last_head_sha, last_read_at, "
+                "canonical_fingerprint, last_feedback_fingerprint "
                 "FROM target_state WHERE dedup_key = ?",
                 (dedup_key,),
             ).fetchone()
@@ -515,6 +592,17 @@ class ObserverStore:
     def get_pending_sweep(self) -> dict[str, Any] | None:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT value FROM meta WHERE key = 'pending_sweep'").fetchone()
+            if not row:
+                return None
+            try:
+                parsed = json.loads(str(row["value"]))
+            except ValueError:
+                return None
+            return parsed if isinstance(parsed, dict) else None
+
+    def get_pending_commit(self) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'pending_commit'").fetchone()
             if not row:
                 return None
             try:
@@ -536,12 +624,18 @@ class ObserverStore:
             return
         existed = self._validate_existing_db_files(runtime=True)
         with closing(self._connect()) as conn:
-            conn.execute(
-                "INSERT INTO target_failures (dedup_key, failed_at) VALUES (?, ?) "
-                "ON CONFLICT(dedup_key) DO UPDATE SET failed_at = excluded.failed_at",
-                (dedup_key, failed_at),
-            )
-            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT INTO target_failures (dedup_key, failed_at) VALUES (?, ?) "
+                    "ON CONFLICT(dedup_key) DO UPDATE SET failed_at = excluded.failed_at",
+                    (dedup_key, failed_at),
+                )
+                self._enforce_storage_quota_locked(conn)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
         self._harden_newly_created_db_files(existed)
 
     def get_unflushed_runs(self) -> list[tuple[str, list[dict[str, Any]]]]:
@@ -594,97 +688,123 @@ class ObserverStore:
         last_sweep_at: str | None = None,
         target_updates: list[dict[str, Any]] | None = None,
         pending_sweep: Any = _UNSET,
+        pending_commit: Any = _UNSET,
         clear_failure_keys: Iterable[str] = (),
         observations_to_persist: list[dict[str, Any]] | None = None,
         committed_at: str | None = None,
-    ) -> str | None:
-        """Atomically CAS-persist observer cursor, generation, sweep state, fingerprints, and recoverable observations."""
+        abort_if_stop_requested: bool = False,
+    ) -> Any:
+        """Atomically coordinate with stop_commit.lock and CAS-persist cursor, checkpoints, fingerprints, and observations.
+
+        When abort_if_stop_requested=True and a stop sentinel is present under stop_commit.lock, clears the
+        one-shot sentinel and returns _STOP_ABORTED_SENTINEL without committing any progress.
+        """
         run_id: str | None = None
         existed = self._validate_existing_db_files(runtime=True)
-        with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                cur_row = conn.execute("SELECT value FROM meta WHERE key = 'after_seq'").fetchone()
-                cur_seq = int(cur_row["value"]) if cur_row else 0
-                if expected_after_seq is not None and cur_seq != expected_after_seq:
-                    raise RuntimeError(
-                        f"Observer cursor CAS conflict (expected {expected_after_seq}, found {cur_seq})"
-                    )
-                if after_seq is not None:
-                    conn.execute(
-                        "INSERT INTO meta (key, value) VALUES ('after_seq', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (str(after_seq),),
-                    )
-                if receiver_generation is not None:
-                    conn.execute(
-                        "INSERT INTO meta (key, value) VALUES ('receiver_generation', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (receiver_generation,),
-                    )
-                if last_sweep_at is not None:
-                    conn.execute(
-                        "INSERT INTO meta (key, value) VALUES ('last_sweep_at', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (last_sweep_at,),
-                    )
-                if pending_sweep is not _UNSET:
-                    if pending_sweep is None:
-                        conn.execute("DELETE FROM meta WHERE key = 'pending_sweep'")
-                    else:
-                        conn.execute(
-                            "INSERT INTO meta (key, value) VALUES ('pending_sweep', ?) "
-                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                            (json.dumps(pending_sweep, sort_keys=True),),
+        with file_lock(self.stop_commit_lock_path):
+            if abort_if_stop_requested and self.is_stop_requested():
+                self.clear_stop_sentinel()
+                return _STOP_ABORTED_SENTINEL
+            with closing(self._connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cur_row = conn.execute("SELECT value FROM meta WHERE key = 'after_seq'").fetchone()
+                    cur_seq = int(cur_row["value"]) if cur_row else 0
+                    if expected_after_seq is not None and cur_seq != expected_after_seq:
+                        raise RuntimeError(
+                            f"Observer cursor CAS conflict (expected {expected_after_seq}, found {cur_seq})"
                         )
-                for upd in target_updates or ():
-                    conn.execute(
-                        """
-                        INSERT INTO target_state (
-                            dedup_key, last_revision, last_head_sha, last_read_at, canonical_fingerprint
-                        ) VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT(dedup_key) DO UPDATE SET
-                            last_revision = excluded.last_revision,
-                            last_head_sha = excluded.last_head_sha,
-                            last_read_at = excluded.last_read_at,
-                            canonical_fingerprint = excluded.canonical_fingerprint
-                        """,
-                        (
-                            upd["dedup_key"],
-                            int(upd.get("last_revision", 0)),
-                            upd.get("last_head_sha"),
-                            upd["last_read_at"],
-                            upd["canonical_fingerprint"],
-                        ),
-                    )
-                for fkey in clear_failure_keys:
-                    if fkey:
-                        conn.execute("DELETE FROM target_failures WHERE dedup_key = ?", (fkey,))
-                if observations_to_persist:
-                    run_id = uuid.uuid4().hex
-                    eff_seq = after_seq if after_seq is not None else cur_seq
-                    conn.execute(
-                        """
-                        INSERT INTO observation_runs (
-                            run_id, committed_at, after_seq, observations_json, flushed
-                        ) VALUES (?, ?, ?, ?, 0)
-                        """,
-                        (
-                            run_id,
-                            committed_at or utc_now(),
-                            eff_seq,
-                            json.dumps(observations_to_persist, sort_keys=True),
-                        ),
-                    )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
+                    if after_seq is not None:
+                        conn.execute(
+                            "INSERT INTO meta (key, value) VALUES ('after_seq', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (str(after_seq),),
+                        )
+                    if receiver_generation is not None:
+                        conn.execute(
+                            "INSERT INTO meta (key, value) VALUES ('receiver_generation', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (receiver_generation,),
+                        )
+                    if last_sweep_at is not None:
+                        conn.execute(
+                            "INSERT INTO meta (key, value) VALUES ('last_sweep_at', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (last_sweep_at,),
+                        )
+                    if pending_sweep is not _UNSET:
+                        if pending_sweep is None:
+                            conn.execute("DELETE FROM meta WHERE key = 'pending_sweep'")
+                        else:
+                            conn.execute(
+                                "INSERT INTO meta (key, value) VALUES ('pending_sweep', ?) "
+                                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                                (json.dumps(pending_sweep, sort_keys=True),),
+                            )
+                    if pending_commit is not _UNSET:
+                        if pending_commit is None:
+                            conn.execute("DELETE FROM meta WHERE key = 'pending_commit'")
+                        else:
+                            conn.execute(
+                                "INSERT INTO meta (key, value) VALUES ('pending_commit', ?) "
+                                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                                (json.dumps(pending_commit, sort_keys=True),),
+                            )
+                    for upd in target_updates or ():
+                        conn.execute(
+                            """
+                            INSERT INTO target_state (
+                                dedup_key, last_revision, last_head_sha, last_read_at,
+                                canonical_fingerprint, last_feedback_fingerprint
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(dedup_key) DO UPDATE SET
+                                last_revision = excluded.last_revision,
+                                last_head_sha = excluded.last_head_sha,
+                                last_read_at = excluded.last_read_at,
+                                canonical_fingerprint = excluded.canonical_fingerprint,
+                                last_feedback_fingerprint = excluded.last_feedback_fingerprint
+                            """,
+                            (
+                                upd["dedup_key"],
+                                int(upd.get("last_revision", 0)),
+                                upd.get("last_head_sha"),
+                                upd["last_read_at"],
+                                upd["canonical_fingerprint"],
+                                upd.get("last_feedback_fingerprint"),
+                            ),
+                        )
+                    for fkey in clear_failure_keys:
+                        if fkey:
+                            conn.execute("DELETE FROM target_failures WHERE dedup_key = ?", (fkey,))
+                    if observations_to_persist:
+                        run_id = uuid.uuid4().hex
+                        eff_seq = after_seq if after_seq is not None else cur_seq
+                        conn.execute(
+                            """
+                            INSERT INTO observation_runs (
+                                run_id, committed_at, after_seq, observations_json, flushed
+                            ) VALUES (?, ?, ?, ?, 0)
+                            """,
+                            (
+                                run_id,
+                                committed_at or utc_now(),
+                                eff_seq,
+                                json.dumps(observations_to_persist, sort_keys=True),
+                            ),
+                        )
+                    self._enforce_storage_quota_locked(conn)
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
         self._harden_newly_created_db_files(existed)
         return run_id
 
     def write_stop_sentinel(self, reason: str = "operator_stop") -> Path:
-        atomic_write_json(self.stop_sentinel_path, {"stop": True, "reason": reason, "requested_at": utc_now()})
+        # Acquire only the short stop_commit.lock (never observer.lock) so stop is atomic with final commit
+        # without blocking behind long-running polls or canonical GitHub reads.
+        with file_lock(self.stop_commit_lock_path):
+            atomic_write_json(self.stop_sentinel_path, {"stop": True, "reason": reason, "requested_at": utc_now()})
         return self.stop_sentinel_path
 
     def is_stop_requested(self) -> bool:
@@ -739,7 +859,13 @@ class ShadowObserver:
             )
         return canonical
 
-    def _classify_pr(self, pr: PrBundle, claims: dict[int, str]) -> tuple[dict[str, Any], str]:
+    def _classify_pr(
+        self,
+        pr: PrBundle,
+        claims: dict[int, str],
+        *,
+        prev_feedback_fp: str | None = None,
+    ) -> tuple[dict[str, Any], str, str]:
         repo_owner = self.config.repo.split("/", 1)[0]
         trust = evaluate_trust_and_holds(
             pr,
@@ -778,49 +904,25 @@ class ShadowObserver:
 
         if pr.merged or pr.state.upper() != "OPEN":
             classification = "pr_closed_or_merged"
-            summary = (
-                f"PR #{pr.number} ({short_sha}): state is {pr.state.lower()} (merged={pr.merged}); no action needed. "
-                "Shadow only — no GitHub reply, review, or merge performed."
-            )
         elif trust.hard_hold:
             classification = "hold_external_or_fork"
-            summary = (
-                f"PR #{pr.number} ({short_sha}): held ({trust.status.lower()}: {trust.reasons[0]}). "
-                "Shadow only — no GitHub reply, review, or merge performed."
-            )
         elif not cost.valid:
             classification = "hold_cost_impact_invalid"
-            summary = (
-                f"PR #{pr.number} ({short_sha}): held (Cost Impact invalid: {cost.reasons[0]}). "
-                "Shadow only — no GitHub reply, review, or merge performed."
-            )
         elif pr_author == self.config.operator and unanswered_count > 0:
             classification = "own_pr_feedback_pending"
-            ci_txt = "CI green" if ci.passed else "CI pending/not green"
-            q_word = "question/comment" if unanswered_count == 1 else "questions/comments"
-            summary = (
-                f"PR #{pr.number} ({short_sha}): {unanswered_count} unanswered {q_word} from @{self.config.peer}; "
-                f"{ci_txt}. Shadow only — no GitHub reply, review, or merge performed."
-            )
         elif holds:
             classification = "hold_requires_human"
-            summary = (
-                f"PR #{pr.number} ({short_sha}): held ({holds[0]}). "
-                "Shadow only — no GitHub reply, review, or merge performed."
-            )
         elif pr_author == self.config.peer and ci.passed and not pr.is_draft:
             classification = "peer_pr_ready_for_review"
-            summary = (
-                f"PR #{pr.number} ({short_sha}): @{self.config.peer}'s PR has green CI and is eligible for read-only peer review. "
-                "Shadow only — no GitHub reply, review, or merge performed."
-            )
         else:
             classification = "observed_waiting"
-            ci_txt = "CI green" if ci.passed else "CI not green"
-            summary = (
-                f"PR #{pr.number} ({short_sha}): {ci_txt}; no immediate action needed. "
-                "Shadow only — no GitHub reply, review, or merge performed."
-            )
+
+        unanswered_identities = sorted(
+            f"{t.target_id}:{t.latest_peer_comment_id or t.target_id}"
+            for t in rec_me.targets
+            if not t.answered
+        )
+        feedback_fp = material_status_fingerprint({"unanswered": unanswered_identities})
 
         fp = material_status_fingerprint(
             {
@@ -835,15 +937,58 @@ class ShadowObserver:
                 "cost_risk": cost.risk_level,
                 # Include latest peer comment ID on each unanswered target so a second comment on an
                 # already-open inline thread changes the fingerprint without leaking node IDs to summaries.
-                "unanswered": sorted(
-                    f"{t.target_id}:{t.latest_peer_comment_id or t.target_id}"
-                    for t in rec_me.targets
-                    if not t.answered
-                ),
+                "unanswered": unanswered_identities,
                 "outsider_comments": list(trust.outsider_comment_ids),
                 "claim": linked_claim_sha or body_claim,
             }
         )
+
+        if classification == "pr_closed_or_merged":
+            summary = (
+                f"PR #{pr.number} ({short_sha}): state is {pr.state.lower()} (merged={pr.merged}); no action needed. "
+                "Shadow only — no GitHub reply, review, or merge performed."
+            )
+        elif classification == "hold_external_or_fork":
+            summary = (
+                f"PR #{pr.number} ({short_sha}): held ({trust.status.lower()}: {trust.reasons[0]}). "
+                "Shadow only — no GitHub reply, review, or merge performed."
+            )
+        elif classification == "hold_cost_impact_invalid":
+            summary = (
+                f"PR #{pr.number} ({short_sha}): held (Cost Impact invalid: {cost.reasons[0]}). "
+                "Shadow only — no GitHub reply, review, or merge performed."
+            )
+        elif classification == "own_pr_feedback_pending":
+            ci_txt = "CI green" if ci.passed else "CI pending/not green"
+            q_word = "question/comment" if unanswered_count == 1 else "questions/comments"
+            # Compare feedback-specific identity (not whole-status fp) so CI-only changes do not claim "new feedback"!
+            if prev_feedback_fp is not None and prev_feedback_fp != feedback_fp:
+                summary = (
+                    f"PR #{pr.number} ({short_sha}): new feedback from @{self.config.peer} since last observation "
+                    f"({unanswered_count} unanswered {q_word}); {ci_txt}. "
+                    "Shadow only — no GitHub reply, review, or merge performed."
+                )
+            else:
+                summary = (
+                    f"PR #{pr.number} ({short_sha}): {unanswered_count} unanswered {q_word} from @{self.config.peer}; "
+                    f"{ci_txt}. Shadow only — no GitHub reply, review, or merge performed."
+                )
+        elif classification == "hold_requires_human":
+            summary = (
+                f"PR #{pr.number} ({short_sha}): held ({holds[0]}). "
+                "Shadow only — no GitHub reply, review, or merge performed."
+            )
+        elif classification == "peer_pr_ready_for_review":
+            summary = (
+                f"PR #{pr.number} ({short_sha}): @{self.config.peer}'s PR has green CI and is eligible for read-only peer review. "
+                "Shadow only — no GitHub reply, review, or merge performed."
+            )
+        else:
+            ci_txt = "CI green" if ci.passed else "CI not green"
+            summary = (
+                f"PR #{pr.number} ({short_sha}): {ci_txt}; no immediate action needed. "
+                "Shadow only — no GitHub reply, review, or merge performed."
+            )
         obs = {
             "target_kind": "pr",
             "number": pr.number,
@@ -860,7 +1005,7 @@ class ShadowObserver:
             "outsider_comment_count": len(trust.outsider_comment_ids),
             "summary": summary,
         }
-        return (obs, fp)
+        return (obs, fp, feedback_fp)
 
     def _classify_issue(self, issue: IssueRecord, claims: dict[int, str]) -> tuple[dict[str, Any], str]:
         dec = evaluate_issue_trust(
@@ -944,7 +1089,7 @@ class ShadowObserver:
         require_operator: bool,
         before_seq: int,
     ) -> tuple[dict[str, Any] | None, bool, int, str | None]:
-        """Fail-closed validation of receiver response shape, owner binding, watermarks, and wake fields."""
+        """Fail-closed validation of receiver response shape, owner binding, watermarks, gap invariants, and wake fields."""
         if not isinstance(poll_data, dict):
             raise ReceiverClientError("Malformed receiver response: expected JSON object")
 
@@ -955,6 +1100,11 @@ class ShadowObserver:
                     f"Receiver token owner {poll_data.get('operator')!r} does not match configured operator {self.config.operator!r}"
                 )
 
+        if require_operator:
+            for req_key in ("receiver_generation", "latest_seq", "min_available_seq", "cursor_gap", "wake"):
+                if req_key not in poll_data:
+                    raise ReceiverClientError(f"Incomplete receiver response: missing {req_key!r}")
+
         if "latest_seq" in poll_data:
             raw_latest = poll_data["latest_seq"]
             if type(raw_latest) is not int or raw_latest < 0:
@@ -963,10 +1113,18 @@ class ShadowObserver:
         else:
             latest_seq = before_seq
 
+        min_avail: int | None = None
         if "min_available_seq" in poll_data and poll_data["min_available_seq"] is not None:
             raw_min = poll_data["min_available_seq"]
             if type(raw_min) is not int or raw_min < 0 or raw_min > latest_seq + 1:
                 raise ReceiverClientError(f"Malformed receiver min_available_seq: {raw_min!r}")
+            if latest_seq == 0 and raw_min != 0:
+                raise ReceiverClientError(f"Contradictory receiver watermarks: latest_seq=0 with min_available_seq={raw_min}")
+            if latest_seq > 0 and raw_min == 0:
+                raise ReceiverClientError(f"Contradictory receiver watermarks: latest_seq={latest_seq} with min_available_seq=0")
+            min_avail = raw_min
+        elif require_operator:
+            raise ReceiverClientError("Missing receiver min_available_seq")
 
         if "cursor_gap" in poll_data:
             if type(poll_data["cursor_gap"]) is not bool:
@@ -976,13 +1134,34 @@ class ShadowObserver:
             cursor_gap = False
 
         rx_gen = poll_data.get("receiver_generation")
+        if require_operator and (not isinstance(rx_gen, str) or not rx_gen.strip()):
+            raise ReceiverClientError(f"Missing or malformed receiver_generation: {rx_gen!r}")
         if rx_gen is not None and (not isinstance(rx_gen, str) or not rx_gen.strip()):
             raise ReceiverClientError(f"Malformed receiver_generation: {rx_gen!r}")
 
         wake = poll_data.get("wake")
+        if cursor_gap and wake is not None:
+            raise ReceiverClientError("Contradictory receiver response: cursor_gap=True with non-null wake")
+
+        if min_avail is not None:
+            expected_gap = (
+                min_avail > 1
+                if before_seq == 0
+                else (before_seq > latest_seq or (min_avail > 0 and before_seq < min_avail - 1))
+            )
+            if expected_gap and not cursor_gap:
+                raise ReceiverClientError(
+                    f"Contradictory receiver response: cursor_gap=False despite watermark gap "
+                    f"(before_seq={before_seq}, min_available_seq={min_avail}, latest_seq={latest_seq})"
+                )
+
         if wake is not None:
             if not isinstance(wake, dict):
                 raise ReceiverClientError("Malformed receiver wake: expected object or null")
+            if require_operator:
+                for w_key in ("operator", "repo", "dedup_key"):
+                    if not isinstance(wake.get(w_key), str) or not wake[w_key].strip():
+                        raise ReceiverClientError(f"Incomplete receiver wake: missing {w_key!r}")
             if wake.get("operator") is not None:
                 w_op = normalize_owner(wake.get("operator"), self.config.trusted_owners)
                 if w_op != self.config.operator:
@@ -997,8 +1176,10 @@ class ShadowObserver:
             if tkind not in _VALID_TARGET_KINDS:
                 raise ReceiverClientError(f"Unsupported receiver wake target_kind: {tkind!r}")
             wseq = wake.get("seq")
-            if type(wseq) is not int or wseq < 1 or ("latest_seq" in poll_data and wseq > latest_seq):
-                raise ReceiverClientError(f"Invalid receiver wake seq: {wseq!r}")
+            if type(wseq) is not int or wseq < 1 or wseq <= before_seq or ("latest_seq" in poll_data and wseq > latest_seq):
+                raise ReceiverClientError(f"Invalid receiver wake seq: {wseq!r} (before_seq={before_seq}, latest_seq={latest_seq})")
+            if min_avail is not None and min_avail > 0 and wseq < min_avail:
+                raise ReceiverClientError(f"Contradictory receiver wake seq {wseq} < min_available_seq {min_avail}")
             wrev = wake.get("revision")
             if type(wrev) is not int or wrev < 1:
                 raise ReceiverClientError(f"Invalid receiver wake revision: {wrev!r}")
@@ -1010,6 +1191,11 @@ class ShadowObserver:
                 raise ReceiverClientError(f"Invalid receiver wake target_number for {tkind}: {tnum!r}")
             if tkind == "commit" and (not isinstance(tsha, str) or not SHA_RE.fullmatch(tsha.strip().lower())):
                 raise ReceiverClientError(f"Missing or invalid head_sha for commit wake: {tsha!r}")
+            expected_dkey = f"{self.config.repo}:{tkind}:{tnum if tnum is not None else tsha}"
+            if wake.get("dedup_key") is not None and wake.get("dedup_key") != expected_dkey:
+                raise ReceiverClientError(
+                    f"Contradictory receiver wake dedup_key {wake.get('dedup_key')!r} != {expected_dkey!r}"
+                )
 
         return (wake, cursor_gap, latest_seq, rx_gen)
 
@@ -1083,7 +1269,7 @@ class ShadowObserver:
             raise ValueError("Shadow observer requires a GitHubReadClient")
 
         self._pending_flush_run_ids = []
-        store = self.store or ObserverStore(self.config.state_dir)
+        store = self.store or ObserverStore(self.config.state_dir, max_db_bytes=self.config.max_db_bytes)
         with file_lock(store.state_dir / "observer.lock"):
             store.ensure_identity(self.config.repo, self.config.operator)
             before_seq = store.get_after_seq()
@@ -1091,6 +1277,7 @@ class ShadowObserver:
             last_attempt_at = store.get_last_sweep_attempt_at()
             stored_gen = store.get_receiver_generation()
             pending_sweep = store.get_pending_sweep()
+            pending_commit = store.get_pending_commit()
 
             unflushed = store.get_unflushed_runs()
             replayed_run_ids = [rid for rid, _ in unflushed]
@@ -1198,7 +1385,15 @@ class ShadowObserver:
             if not should_sweep and isinstance(wake, dict):
                 dedup_key = str(wake.get("dedup_key") or "")
                 wake_head = wake.get("head_sha")
-                if self.config.min_target_read_interval_seconds > 0 and dedup_key:
+                resuming_same_commit = (
+                    pending_commit is not None
+                    and wake.get("target_kind") == "commit"
+                    and pending_commit.get("dedup_key") == (dedup_key or f"{self.config.repo}:commit:{wake_head}")
+                    and pending_commit.get("head_sha") == wake_head
+                    and pending_commit.get("seq") == wake.get("seq")
+                    and pending_commit.get("revision") == wake.get("revision")
+                )
+                if not resuming_same_commit and self.config.min_target_read_interval_seconds > 0 and dedup_key:
                     prev = store.get_target_state(dedup_key)
                     if prev is not None:
                         elapsed = (now - _parse_iso_utc(prev["last_read_at"])).total_seconds()
@@ -1277,18 +1472,26 @@ class ShadowObserver:
                         "cursor_gap": sweep_cursor_gap,
                         "updated_at": now_iso,
                     }
-                    stopped_inner = self._check_stop_one_shot(
-                        store, before_seq=before_seq, replayed_observations=replayed_obs
-                    )
-                    if stopped_inner is not None:
-                        return _finalize(stopped_inner)
                     run_id_inner = store.commit_progress(
                         expected_after_seq=before_seq,
                         target_updates=target_updates,
                         pending_sweep=checkpoint,
                         observations_to_persist=observations,
                         committed_at=now_iso,
+                        abort_if_stop_requested=True,
                     )
+                    if run_id_inner is _STOP_ABORTED_SENTINEL:
+                        return _finalize(
+                            self._base_result(
+                                before_seq=before_seq,
+                                after_seq=before_seq,
+                                cursor_gap=False,
+                                sweep_ran=False,
+                                observations=[],
+                                replayed_observations=replayed_obs,
+                                stopped=True,
+                            )
+                        )
                     return _finalize(
                         self._base_result(
                             before_seq=before_seq,
@@ -1331,9 +1534,11 @@ class ShadowObserver:
                     except CanonicalReadError:
                         store.record_sweep_attempt(now_iso)
                         raise
-                    obs, fp = self._classify_pr(pr, claims)
                     dkey = f"{self.config.repo}:pr:{num}"
                     prev = store.get_target_state(dkey)
+                    obs, fp, fb_fp = self._classify_pr(
+                        pr, claims, prev_feedback_fp=(prev.get("last_feedback_fingerprint") if prev is not None else None)
+                    )
                     if prev is not None and prev["canonical_fingerprint"] == fp:
                         obs = self._make_no_change_obs(obs)
                     observations.append(obs)
@@ -1344,6 +1549,7 @@ class ShadowObserver:
                             "last_head_sha": pr.head_sha,
                             "last_read_at": now_iso,
                             "canonical_fingerprint": fp,
+                            "last_feedback_fingerprint": fb_fp,
                         }
                     )
                     pr_index += 1
@@ -1382,13 +1588,7 @@ class ShadowObserver:
                         }
                     )
 
-                # Final stop check immediately before committing sweep progress!
-                stopped_res = self._check_stop_one_shot(
-                    store, before_seq=before_seq, replayed_observations=replayed_obs
-                )
-                if stopped_res is not None:
-                    return _finalize(stopped_res)
-
+                # Atomically check stop + commit sweep progress under stop_commit.lock!
                 run_id = store.commit_progress(
                     expected_after_seq=before_seq,
                     after_seq=target_after_seq,
@@ -1396,9 +1596,23 @@ class ShadowObserver:
                     last_sweep_at=now_iso,
                     target_updates=target_updates,
                     pending_sweep=None,
+                    pending_commit=None,
                     observations_to_persist=observations,
                     committed_at=now_iso,
+                    abort_if_stop_requested=True,
                 )
+                if run_id is _STOP_ABORTED_SENTINEL:
+                    return _finalize(
+                        self._base_result(
+                            before_seq=before_seq,
+                            after_seq=before_seq,
+                            cursor_gap=False,
+                            sweep_ran=False,
+                            observations=[],
+                            replayed_observations=replayed_obs,
+                            stopped=True,
+                        )
+                    )
                 return _finalize(
                     self._base_result(
                         before_seq=before_seq,
@@ -1412,7 +1626,7 @@ class ShadowObserver:
                     new_run_id=run_id,
                 )
 
-            # 4. Targeted wake processing (reads ONLY affected PR / issue / commit).
+            # 4. Targeted wake processing (reads ONLY affected PR / issue / commit; commit fan-out is resumable!).
             assert isinstance(wake, dict)
             tkind = wake["target_kind"]
             tnum = wake.get("target_number")
@@ -1433,8 +1647,10 @@ class ShadowObserver:
                 if tkind == "pr":
                     assert type(tnum) is int
                     pr = self.github.get_pr_bundle(tnum)
-                    obs, fp = self._classify_pr(pr, claims)
                     prev = store.get_target_state(effective_dkey)
+                    obs, fp, fb_fp = self._classify_pr(
+                        pr, claims, prev_feedback_fp=(prev.get("last_feedback_fingerprint") if prev is not None else None)
+                    )
                     if prev is not None and prev["canonical_fingerprint"] == fp:
                         obs = self._make_no_change_obs(obs)
                     observations.append(obs)
@@ -1445,16 +1661,97 @@ class ShadowObserver:
                             "last_head_sha": pr.head_sha,
                             "last_read_at": now_iso,
                             "canonical_fingerprint": fp,
+                            "last_feedback_fingerprint": fb_fp,
                         }
                     )
                 elif tkind == "commit":
                     assert isinstance(tsha, str) and tsha
-                    pr_fps: list[str] = []
-                    for num in self.github.list_prs_for_commit(tsha):
-                        pr = self.github.get_pr_bundle(num)
-                        obs, fp = self._classify_pr(pr, claims)
+                    same_pending = (
+                        pending_commit is not None
+                        and pending_commit.get("dedup_key") == effective_dkey
+                        and pending_commit.get("head_sha") == tsha
+                        and pending_commit.get("seq") == wseq
+                        and pending_commit.get("revision") == wrev
+                    )
+                    if same_pending and pending_commit is not None:
+                        pr_nums = [int(n) for n in pending_commit.get("pr_nums", [])]
+                        pr_index = int(pending_commit.get("pr_index", 0))
+                        pr_fps = [str(x) for x in pending_commit.get("pr_fps", [])]
+                    else:
+                        pr_nums = self.github.list_prs_for_commit(tsha)
+                        pr_index = 0
+                        pr_fps = []
+
+                    min_pr_cost = 9 if isinstance(self.github, SubprocessGitHubReadClient) else 1
+                    processed_this_tick = 0
+
+                    def _checkpoint_partial_commit() -> dict[str, Any]:
+                        checkpoint = {
+                            "dedup_key": effective_dkey,
+                            "head_sha": tsha,
+                            "seq": wseq,
+                            "revision": wrev,
+                            "rx_gen": rx_gen,
+                            "pr_nums": pr_nums,
+                            "pr_index": pr_index,
+                            "pr_fps": pr_fps,
+                            "updated_at": now_iso,
+                        }
+                        run_id_inner = store.commit_progress(
+                            expected_after_seq=before_seq,
+                            target_updates=target_updates,
+                            pending_commit=checkpoint,
+                            observations_to_persist=observations,
+                            committed_at=now_iso,
+                            abort_if_stop_requested=True,
+                        )
+                        if run_id_inner is _STOP_ABORTED_SENTINEL:
+                            return _finalize(
+                                self._base_result(
+                                    before_seq=before_seq,
+                                    after_seq=before_seq,
+                                    cursor_gap=False,
+                                    sweep_ran=False,
+                                    observations=[],
+                                    replayed_observations=replayed_obs,
+                                    stopped=True,
+                                )
+                            )
+                        return _finalize(
+                            self._base_result(
+                                before_seq=before_seq,
+                                after_seq=before_seq,
+                                cursor_gap=False,
+                                sweep_ran=False,
+                                observations=observations,
+                                replayed_observations=replayed_obs,
+                                fanout_partial=True,
+                                fanout_remaining_prs=max(0, len(pr_nums) - pr_index),
+                            ),
+                            new_run_id=run_id_inner,
+                        )
+
+                    while pr_index < len(pr_nums):
+                        stopped_res = self._check_stop_one_shot(
+                            store, before_seq=before_seq, replayed_observations=replayed_obs
+                        )
+                        if stopped_res is not None:
+                            return _finalize(stopped_res)
+                        remaining_budget = self.config.max_requests_per_tick - self.github.requests_used
+                        if remaining_budget < min_pr_cost and processed_this_tick > 0:
+                            return _checkpoint_partial_commit()
+                        num = pr_nums[pr_index]
+                        try:
+                            pr = self.github.get_pr_bundle(num)
+                        except TickBudgetExhaustedError:
+                            if processed_this_tick > 0:
+                                return _checkpoint_partial_commit()
+                            raise
                         pr_dkey = f"{self.config.repo}:pr:{num}"
                         prev = store.get_target_state(pr_dkey)
+                        obs, fp, fb_fp = self._classify_pr(
+                            pr, claims, prev_feedback_fp=(prev.get("last_feedback_fingerprint") if prev is not None else None)
+                        )
                         if prev is not None and prev["canonical_fingerprint"] == fp:
                             obs = self._make_no_change_obs(obs)
                         observations.append(obs)
@@ -1466,8 +1763,12 @@ class ShadowObserver:
                                 "last_head_sha": pr.head_sha,
                                 "last_read_at": now_iso,
                                 "canonical_fingerprint": fp,
+                                "last_feedback_fingerprint": fb_fp,
                             }
                         )
+                        pr_index += 1
+                        processed_this_tick += 1
+
                     # Record commit-keyed debounce state so repeated status/check wakes for the same SHA debounce!
                     commit_fp = hashlib.sha256(",".join(sorted(pr_fps)).encode("utf-8")).hexdigest()[:24]
                     target_updates.append(
@@ -1500,23 +1801,31 @@ class ShadowObserver:
                 store.record_target_failure(effective_dkey, now_iso)
                 raise
 
-            # Final stop check immediately before committing targeted progress!
-            stopped_res = self._check_stop_one_shot(
-                store, before_seq=before_seq, replayed_observations=replayed_obs
-            )
-            if stopped_res is not None:
-                return _finalize(stopped_res)
-
+            # Atomically check stop + commit targeted progress under stop_commit.lock!
             new_after_seq = max(before_seq, wseq)
             run_id = store.commit_progress(
                 expected_after_seq=before_seq,
                 after_seq=new_after_seq,
                 receiver_generation=rx_gen if isinstance(rx_gen, str) and rx_gen else None,
                 target_updates=target_updates,
+                pending_commit=None,
                 clear_failure_keys=(effective_dkey,),
                 observations_to_persist=observations,
                 committed_at=now_iso,
+                abort_if_stop_requested=True,
             )
+            if run_id is _STOP_ABORTED_SENTINEL:
+                return _finalize(
+                    self._base_result(
+                        before_seq=before_seq,
+                        after_seq=before_seq,
+                        cursor_gap=False,
+                        sweep_ran=False,
+                        observations=[],
+                        replayed_observations=replayed_obs,
+                        stopped=True,
+                    )
+                )
             return _finalize(
                 self._base_result(
                     before_seq=before_seq,

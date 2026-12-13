@@ -150,11 +150,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "stop":
         try:
-            store = ObserverStore(cfg.state_dir)
+            store = ObserverStore(cfg.state_dir, max_db_bytes=cfg.max_db_bytes)
             sentinel = store.write_stop_sentinel(reason=args.reason)
-            print(json.dumps({"status": "stop_requested", "sentinel": str(sentinel), "writes": 0}, sort_keys=True))
+            print(json.dumps({"status": "stop_requested", "scope": "next_run_only", "sentinel": str(sentinel), "writes": 0}, sort_keys=True))
             return 0
-        except (OSError, sqlite3.Error, RuntimeError) as exc:
+        except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
             return _emit_error(str(exc))
 
     if cmd == "serve-receiver":

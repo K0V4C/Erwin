@@ -104,11 +104,27 @@ if args == ["api", "user"]:
     out({"login": state["auth_login"]})
 
 if args[0] == "api" and "/protection/required_status_checks" in args[1]:
+    req_err = state.get("required_checks_error")
+    if req_err is not None:
+        sys.stderr.write(req_err + "\\n")
+        sys.exit(1)
+    if "required_checks_raw" in state:
+        out(state["required_checks_raw"])
     req = state.get("required_checks")
     if req is None:
         sys.stderr.write("HTTP 404: Branch not protected\\n")
         sys.exit(1)
     out({"contexts": req})
+
+if args[0] == "api" and "/branches/" in args[1] and "/protection/" not in args[1]:
+    br_err = state.get("branch_meta_error")
+    if br_err is not None:
+        sys.stderr.write(br_err + "\\n")
+        sys.exit(1)
+    if "branch_meta" in state:
+        out(state["branch_meta"])
+    sys.stderr.write("HTTP 404: Branch not found\\n")
+    sys.exit(1)
 
 if args[0] == "api" and args[1].startswith("repos/") and args[1].endswith("/pulls") and "/commits/" not in args[1]:
     out([{"number": int(k)} for k in state.get("prs", {}).keys()])
@@ -137,12 +153,14 @@ if args[:2] == ["api", "graphql"]:
         state["meta_calls"] = calls
         state_path.write_text(json.dumps(state), encoding="utf-8")
         base_ref = pr.get("drift_base_ref", "main") if calls > 1 else "main"
+        body_val = pr.get("drift_body", pr["body"]) if calls > 1 else pr["body"]
         head_owner = pr.get("head_owner", "K0V4C")
         all_labels = pr.get("labels", [])
         first_chunk = all_labels[:50]
         lbl_has_next = len(all_labels) > 50
+        label_nodes = pr["raw_label_nodes"] if "raw_label_nodes" in pr else [{"name": l} for l in first_chunk]
         out({"data": {"repository": {"pullRequest": {
-            "number": int(n), "title": pr["title"], "body": pr["body"], "state": "OPEN",
+            "number": int(n), "title": pr["title"], "body": body_val, "state": "OPEN",
             "isDraft": pr.get("is_draft", False), "isCrossRepository": False, "baseRefName": base_ref,
             "baseRefOid": pr["base_sha"], "headRefName": "factory/issue-104",
             "headRefOid": pr["head_sha"], "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
@@ -152,7 +170,7 @@ if args[:2] == ["api", "graphql"]:
             "headRepositoryOwner": {"login": head_owner} if head_owner is not None else None,
             "labels": {
                 "pageInfo": {"hasNextPage": lbl_has_next, "endCursor": "50" if lbl_has_next else None},
-                "nodes": [{"name": l} for l in first_chunk],
+                "nodes": label_nodes,
             },
         }}}})
 
@@ -194,6 +212,8 @@ if args[:2] == ["api", "graphql"]:
 
     if "statusCheckRollup" in q:
         oid = next((a.split("=", 1)[1] for a in args if a.startswith("oid=")), "")
+        if oid in set(state.get("null_object_oids", [])):
+            out({"data": {"repository": {"object": None}}})
         if state.get("null_rollup"):
             out({"data": {"repository": {"object": {"oid": oid, "statusCheckRollup": None}}}})
         checks = state.get("checks_by_oid", {}).get(oid, [])
@@ -420,7 +440,7 @@ class TestOperatorObserverSlice1(unittest.TestCase):
 
             # (3) Closed PR must NOT be classified as peer_pr_ready_for_review
             closed_pr = _make_pr(author="K0V4C", state="CLOSED")
-            obs_closed, _ = obs._classify_pr(closed_pr, {})
+            obs_closed, _, _ = obs._classify_pr(closed_pr, {})
             self.assertEqual(obs_closed["classification"], "pr_closed_or_merged")
 
     def test_end_to_end_cli_loopback_two_readers_and_inflight_builder_zero_side_effects(self) -> None:
@@ -1134,22 +1154,32 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 id="PRRT_kwDOSame", is_resolved=False, is_outdated=False, path="a.py", line=10,
                 comments=(ReviewThreadComment("PRRC_1", None, "K0V4C", "First?", "2026-12-13T10:01:00Z"),),
             )
-            gh = _FakeReadClient(auth_login="TeodorDjelic", prs={104: _make_pr(review_threads=(t1,))})
+            # Start with CI pending + 1 unanswered peer comment.
+            gh = _FakeReadClient(auth_login="TeodorDjelic", prs={104: _make_pr(checks=(), review_threads=(t1,))})
             obs = ShadowObserver(cfg, github_client=gh, claims_reader=lambda: {}, clock=lambda: now_box[0])
 
             w1 = {"operator": "TeodorDjelic", "wake": {"target_kind": "pr", "target_number": 104, "head_sha": "b" * 40, "dedup_key": "K0V4C/Erwin:pr:104", "revision": 1, "seq": 1}, "latest_seq": 1, "cursor_gap": False}
             r1 = obs.observe(wake_response=w1)
             self.assertEqual(r1["observations"][0]["classification"], "own_pr_feedback_pending")
             self.assertNotIn("PRRC_1", r1["observations"][0]["summary"])
+            self.assertNotIn("new feedback", r1["observations"][0]["summary"])
+
+            # CI-only change (CI turns green, exact same unanswered comment PRRC_1) -> MUST NOT claim "new feedback"!
+            gh.prs[104] = _make_pr(review_threads=(t1,))
+            w_ci = {"operator": "TeodorDjelic", "wake": {"target_kind": "pr", "target_number": 104, "head_sha": "b" * 40, "dedup_key": "K0V4C/Erwin:pr:104", "revision": 2, "seq": 2}, "latest_seq": 2, "cursor_gap": False}
+            r_ci = obs.observe(wake_response=w_ci)
+            self.assertEqual(r_ci["observations"][0]["classification"], "own_pr_feedback_pending")
+            self.assertIn("CI green", r_ci["observations"][0]["summary"])
+            self.assertNotIn("new feedback", r_ci["observations"][0]["summary"])
 
             # Unchanged redelivery -> clean no_change summary (NOT stale unanswered alert text!)
-            w2 = {"operator": "TeodorDjelic", "wake": {"target_kind": "pr", "target_number": 104, "head_sha": "b" * 40, "dedup_key": "K0V4C/Erwin:pr:104", "revision": 2, "seq": 2}, "latest_seq": 2, "cursor_gap": False}
+            w2 = {"operator": "TeodorDjelic", "wake": {"target_kind": "pr", "target_number": 104, "head_sha": "b" * 40, "dedup_key": "K0V4C/Erwin:pr:104", "revision": 3, "seq": 3}, "latest_seq": 3, "cursor_gap": False}
             r2 = obs.observe(wake_response=w2)
             self.assertEqual(r2["observations"][0]["classification"], "no_change")
             self.assertIn("no change since last observation", r2["observations"][0]["summary"])
             self.assertNotIn("unanswered", r2["observations"][0]["summary"])
 
-            # Second peer comment on the SAME already-unanswered inline thread -> detected as new feedback!
+            # Second peer comment on the SAME already-unanswered inline thread -> detected as NEW feedback in human summary!
             t2 = ReviewThreadRecord(
                 id="PRRT_kwDOSame", is_resolved=False, is_outdated=False, path="a.py", line=10,
                 comments=(
@@ -1159,10 +1189,16 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             )
             gh.prs[104] = _make_pr(review_threads=(t2,))
             obs_restarted = ShadowObserver(cfg, github_client=gh, claims_reader=lambda: {}, clock=lambda: now_box[0])
-            w3 = {"operator": "TeodorDjelic", "wake": {"target_kind": "pr", "target_number": 104, "head_sha": "b" * 40, "dedup_key": "K0V4C/Erwin:pr:104", "revision": 3, "seq": 3}, "latest_seq": 3, "cursor_gap": False}
+            w3 = {"operator": "TeodorDjelic", "wake": {"target_kind": "pr", "target_number": 104, "head_sha": "b" * 40, "dedup_key": "K0V4C/Erwin:pr:104", "revision": 4, "seq": 4}, "latest_seq": 4, "cursor_gap": False}
             r3 = obs_restarted.observe(wake_response=w3)
             self.assertEqual(r3["observations"][0]["classification"], "own_pr_feedback_pending")
+            self.assertIn("new feedback", r3["observations"][0]["summary"])
+            self.assertIn("since last observation", r3["observations"][0]["summary"])
             self.assertNotIn("PRRC_2", r3["observations"][0]["summary"])
+
+        # Indented closing `-->` on HTML-commented Cost Impact section must still be rejected!
+        indented_comment_cost = f"<!--\n{BOLD_COST_BODY}\n    -->\n"
+        self.assertFalse(parse_cost_impact(indented_comment_cost).valid)
 
     def test_resumable_sweep_commit_debounce_failure_cooldown_owner_mismatch_midrun_stop_and_crash_replay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1428,6 +1464,395 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 ObserverStore(unsafe_dir)
             with self.assertRaises(ValueError):
                 validate_private_dir(unsafe_dir)
+
+    def test_closure_group1_resumable_commit_fanout_across_restart_and_later_wakes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t0 = dt.datetime(2026, 12, 14, 0, 0, 0, tzinfo=dt.timezone.utc)
+            sha_multi = "f" * 40
+
+            class _CommitFanoutClient:
+                def __init__(self, max_tick: int) -> None:
+                    self.max_tick = max_tick
+                    self._used = 0
+                    self.read_prs: list[int] = []
+
+                @property
+                def requests_used(self) -> int:
+                    return self._used
+
+                def reset_tick_budget(self) -> None:
+                    self._used = 0
+
+                def _spend(self, n: int) -> None:
+                    for _ in range(n):
+                        if self._used >= self.max_tick:
+                            raise TickBudgetExhaustedError(f"Exceeded max_requests_per_tick ({self.max_tick})")
+                        self._used += 1
+
+                def get_authenticated_login(self) -> str:
+                    self._spend(1)
+                    return "TeodorDjelic"
+
+                def list_open_prs(self) -> list[int]:
+                    self._spend(1)
+                    return [201, 202, 203, 204, 205]
+
+                def list_prs_for_commit(self, head_sha: str) -> list[int]:
+                    self._spend(1)
+                    return [201, 202, 203, 204] if head_sha == sha_multi else []
+
+                def get_pr_bundle(self, pr_number: int) -> PrBundle:
+                    self._spend(11)
+                    self.read_prs.append(pr_number)
+                    return _make_pr(number=pr_number, head_sha=sha_multi if pr_number < 205 else "e" * 40)
+
+                def list_open_issues(self) -> list[IssueRecord]:
+                    self._spend(1)
+                    return []
+
+                def get_issue(self, issue_number: int) -> IssueRecord:
+                    self._spend(1)
+                    return IssueRecord(issue_number, "t", "TeodorDjelic", "OPEN", (), "2026-12-14T00:00:00Z")
+
+            cfg = OperatorConfig(
+                repo="K0V4C/Erwin", repo_root=REPO_ROOT, enabled=False, mode="shadow",
+                operator="TeodorDjelic", peer="K0V4C", state_dir=root / "obs-fanout",
+                max_requests_per_tick=25, min_target_read_interval_seconds=15,
+            )
+            gh = _CommitFanoutClient(max_tick=25)
+            commit_wake = {
+                "operator": "TeodorDjelic",
+                "receiver_generation": "gen-f",
+                "wake": {
+                    "operator": "TeodorDjelic",
+                    "repo": "K0V4C/Erwin",
+                    "target_kind": "commit",
+                    "target_number": None,
+                    "head_sha": sha_multi,
+                    "dedup_key": f"K0V4C/Erwin:commit:{sha_multi}",
+                    "revision": 1,
+                    "seq": 1,
+                },
+                "min_available_seq": 1,
+                "latest_seq": 2,
+                "cursor_gap": False,
+            }
+
+            # Tick 1: user(1)+list_prs(1)+PR201(11)+PR202(11)=24, PR203 exhausts budget mid-bundle -> checkpoints 201 & 202!
+            obs1 = ShadowObserver(cfg, github_client=gh, claims_reader=lambda: {}, clock=lambda: t0)
+            r1 = obs1.observe(wake_response=commit_wake)
+            self.assertTrue(r1.get("fanout_partial"))
+            self.assertEqual([o["number"] for o in r1["observations"]], [201, 202])
+            self.assertEqual(ObserverStore(cfg.state_dir).get_after_seq(), 0)
+
+            # Restart with fresh ObserverStore & ShadowObserver: resumes from PR 203 without re-reading 201 or 202!
+            obs2 = ShadowObserver(cfg, github_client=gh, claims_reader=lambda: {}, clock=lambda: t0)
+            r2 = obs2.observe(wake_response=commit_wake)
+            self.assertFalse(r2.get("fanout_partial", False))
+            self.assertEqual([o["number"] for o in r2["observations"]], [203, 204])
+            self.assertEqual(gh.read_prs, [201, 202, 203, 204])
+            self.assertEqual(ObserverStore(cfg.state_dir).get_after_seq(), 1)
+
+            # Later delivery (seq=2) now flows through cleanly!
+            later_wake = {
+                "operator": "TeodorDjelic",
+                "receiver_generation": "gen-f",
+                "wake": {
+                    "operator": "TeodorDjelic",
+                    "repo": "K0V4C/Erwin",
+                    "target_kind": "pr",
+                    "target_number": 205,
+                    "head_sha": "e" * 40,
+                    "dedup_key": "K0V4C/Erwin:pr:205",
+                    "revision": 1,
+                    "seq": 2,
+                },
+                "min_available_seq": 1,
+                "latest_seq": 2,
+                "cursor_gap": False,
+            }
+            r3 = obs2.observe(wake_response=later_wake)
+            self.assertEqual([o["number"] for o in r3["observations"]], [205])
+            self.assertEqual(ObserverStore(cfg.state_dir).get_after_seq(), 2)
+
+    def test_closure_group2_canonical_throttle_malformed_body_drift_early_hold_and_contradictory_feed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = root / "g2.json"
+            log_file = root / "g2.log"
+            head_sha = "b" * 40
+            missing_head = "9" * 40
+            base_state: dict[str, Any] = {
+                "auth_login": "K0V4C",
+                "null_rollup": True,
+                "prs": {
+                    "104": {
+                        "title": "t",
+                        "body": BOLD_COST_BODY,
+                        "author": "TeodorDjelic",
+                        "base_sha": "a" * 40,
+                        "head_sha": head_sha,
+                        "labels": ["a"],
+                        "commits": [{"commit": {"oid": head_sha, "message": "m", "author": {"user": {"login": "TeodorDjelic"}}, "committer": {"user": {"login": "web-flow"}}}}],
+                    }
+                },
+                "issues": {},
+                "commit_pulls": {},
+            }
+            state_file.write_text(json.dumps(base_state), encoding="utf-8")
+            stub_gh = _write_readonly_stub_gh(root, state_file, log_file)
+            client = SubprocessGitHubReadClient("K0V4C/Erwin", gh_executable=str(stub_gh))
+
+            # 1. Rate-limit 403 on required_status_checks raises CanonicalReadError (NOT unverified_non_admin);
+            #    malformed 2xx [] raises CanonicalReadError; confirmed non-admin still returns unverified_non_admin.
+            rl_state = json.loads(json.dumps(base_state))
+            rl_state["required_checks_error"] = "HTTP 403: API rate limit exceeded"
+            state_file.write_text(json.dumps(rl_state), encoding="utf-8")
+            with self.assertRaises(CanonicalReadError):
+                client.get_pr_bundle(104)
+
+            bad_2xx = json.loads(json.dumps(base_state))
+            bad_2xx["required_checks_raw"] = []
+            state_file.write_text(json.dumps(bad_2xx), encoding="utf-8")
+            with self.assertRaises(CanonicalReadError):
+                client.get_pr_bundle(104)
+
+            non_admin = json.loads(json.dumps(base_state))
+            non_admin["required_checks_error"] = "HTTP 403: Must have admin rights to Repository."
+            state_file.write_text(json.dumps(non_admin), encoding="utf-8")
+            self.assertEqual(client.get_pr_bundle(104).required_checks_status, "unverified_non_admin")
+
+            # 1b. Generic 404 on /branches/main/protection/required_status_checks (ordinary non-admin GitHub response):
+            #     falls back to /branches/main (counted in request budget!), returns unverified_non_admin on protected=true,
+            #     holds peer PR (never falsely ready), still reports own-PR feedback, and fails closed on nonexistent/throttled/malformed branch!
+            generic_404 = json.loads(json.dumps(base_state))
+            generic_404["required_checks_error"] = "gh: Not Found (HTTP 404)"
+            generic_404["branch_meta"] = {
+                "name": "main",
+                "protected": True,
+                "protection": {"required_status_checks": {"checks": [], "contexts": [], "enforcement_level": "off"}},
+            }
+            generic_404["prs"]["104"]["comments"] = [
+                {"id": "IC_kwDOFeedback", "body": "Required question: check this?", "createdAt": "2026-12-13T10:01:00Z", "author": {"login": "K0V4C"}}
+            ]
+            state_file.write_text(json.dumps(generic_404), encoding="utf-8")
+            client.reset_tick_budget()
+            bundle_404 = client.get_pr_bundle(104)
+            self.assertEqual(bundle_404.required_checks_status, "unverified_non_admin")
+            # Fallback call to /branches/main is counted in request accounting (10 requests instead of 9).
+            self.assertEqual(client.requests_used, 10)
+            # Peer PR is held (never falsely ready), while own PR still reports pending feedback!
+            cfg_peer = OperatorConfig(repo="K0V4C/Erwin", repo_root=REPO_ROOT, enabled=False, mode="shadow", operator="K0V4C", peer="TeodorDjelic", state_dir=root / "obs-404-peer")
+            obs_peer_res, _, _ = ShadowObserver(cfg_peer, github_client=client)._classify_pr(
+                _make_pr(author="TeodorDjelic", required_checks_status="unverified_non_admin"), {}
+            )
+            self.assertEqual(obs_peer_res["classification"], "hold_requires_human")
+            self.assertIn("required_checks_unverified_non_admin", obs_peer_res["holds"])
+            cfg_own = OperatorConfig(repo="K0V4C/Erwin", repo_root=REPO_ROOT, enabled=False, mode="shadow", operator="TeodorDjelic", peer="K0V4C", state_dir=root / "obs-404-own")
+            obs_own_res, _, _ = ShadowObserver(cfg_own, github_client=client)._classify_pr(bundle_404, {})
+            self.assertEqual(obs_own_res["classification"], "own_pr_feedback_pending")
+
+            # Nonexistent branch (fallback /branches/main also 404) -> CanonicalReadError!
+            missing_br = json.loads(json.dumps(generic_404))
+            del missing_br["branch_meta"]
+            state_file.write_text(json.dumps(missing_br), encoding="utf-8")
+            with self.assertRaises(CanonicalReadError):
+                client.get_pr_bundle(104)
+
+            # Malformed branch metadata (missing boolean protected) -> CanonicalReadError!
+            bad_br = json.loads(json.dumps(generic_404))
+            bad_br["branch_meta"] = {"name": "main"}
+            state_file.write_text(json.dumps(bad_br), encoding="utf-8")
+            with self.assertRaises(CanonicalReadError):
+                client.get_pr_bundle(104)
+
+            # Throttled fallback -> CanonicalReadError!
+            rl_br = json.loads(json.dumps(generic_404))
+            rl_br["branch_meta_error"] = "HTTP 403: API rate limit exceeded"
+            state_file.write_text(json.dumps(rl_br), encoding="utf-8")
+            with self.assertRaises(CanonicalReadError):
+                client.get_pr_bundle(104)
+
+            # 2. Malformed commit-to-PR state, missing issue state/labels, and nameless PR label fail closed!
+            bad_cp = json.loads(json.dumps(base_state))
+            bad_cp["commit_pulls"] = {head_sha: [{"number": 104}]}  # missing state
+            state_file.write_text(json.dumps(bad_cp), encoding="utf-8")
+            with self.assertRaises(CanonicalReadError):
+                client.list_prs_for_commit(head_sha)
+
+            bad_iss = json.loads(json.dumps(base_state))
+            bad_iss["issues"] = {"200": {"number": 200, "title": "x", "user": {"login": "K0V4C"}}}  # missing state & labels
+            state_file.write_text(json.dumps(bad_iss), encoding="utf-8")
+            with self.assertRaises(CanonicalReadError):
+                client.list_open_issues()
+
+            bad_lbl = json.loads(json.dumps(base_state))
+            bad_lbl["prs"]["104"]["raw_label_nodes"] = [{"name": ""}]
+            state_file.write_text(json.dumps(bad_lbl), encoding="utf-8")
+            with self.assertRaises(CanonicalReadError):
+                client.get_pr_bundle(104)
+
+            # 3. Same-head PR body drift (`low` -> `spike-risk`) caught by post-pagination drift check!
+            body_drift = json.loads(json.dumps(base_state))
+            body_drift["prs"]["104"]["drift_body"] = BOLD_COST_BODY.replace("`low`", "`spike-risk`")
+            state_file.write_text(json.dumps(body_drift), encoding="utf-8")
+            with self.assertRaises(CanonicalReadError):
+                client.get_pr_bundle(104)
+
+            # 4. Early isolated ownership hold: PR #104 has null headRepositoryOwner AND unavailable head object
+            #    (repository.object == null), yet sweep immediately holds #104 and still observes healthy PR #105!
+            early_hold = json.loads(json.dumps(base_state))
+            early_hold["null_object_oids"] = [missing_head]
+            early_hold["prs"]["104"]["head_owner"] = None
+            early_hold["prs"]["104"]["head_sha"] = missing_head
+            early_hold["prs"]["105"] = json.loads(json.dumps(base_state["prs"]["104"]))
+            state_file.write_text(json.dumps(early_hold), encoding="utf-8")
+            cfg_eh = OperatorConfig(
+                repo="K0V4C/Erwin", repo_root=REPO_ROOT, enabled=False, mode="shadow",
+                operator="K0V4C", peer="TeodorDjelic", state_dir=root / "obs-early-hold",
+            )
+            obs_eh = ShadowObserver(cfg_eh, github_client=client, claims_reader=lambda: {})
+            eh_res = obs_eh.observe(force_sweep=True)
+            by_num = {o["number"]: o for o in eh_res["observations"]}
+            self.assertEqual(by_num[104]["classification"], "hold_external_or_fork")
+            self.assertNotEqual(by_num[105]["classification"], "hold_external_or_fork")
+
+            # 5. Contradictory receiver poll data rejected before any GitHub call or cursor advance!
+            cfg_feed = OperatorConfig(
+                repo="K0V4C/Erwin", repo_root=REPO_ROOT, enabled=False, mode="shadow",
+                operator="TeodorDjelic", peer="K0V4C", state_dir=root / "obs-feed",
+            )
+            gh_fake = _FakeReadClient(auth_login="TeodorDjelic", prs={104: _make_pr()})
+            obs_feed = ShadowObserver(cfg_feed, github_client=gh_fake, claims_reader=lambda: {})
+            # Contradictory: min_available_seq=5 with before_seq=0 but cursor_gap=False
+            with self.assertRaises(ReceiverClientError):
+                obs_feed.observe(
+                    wake_response={
+                        "operator": "TeodorDjelic",
+                        "receiver_generation": "g1",
+                        "wake": None,
+                        "min_available_seq": 5,
+                        "latest_seq": 8,
+                        "cursor_gap": False,
+                    }
+                )
+            # Contradictory: arbitrary dedup_key not matching repo:kind:target
+            with self.assertRaises(ReceiverClientError):
+                obs_feed.observe(
+                    wake_response={
+                        "operator": "TeodorDjelic",
+                        "receiver_generation": "g1",
+                        "wake": {
+                            "operator": "TeodorDjelic",
+                            "repo": "K0V4C/Erwin",
+                            "target_kind": "pr",
+                            "target_number": 104,
+                            "head_sha": head_sha,
+                            "dedup_key": "other/repo:pr:999",
+                            "revision": 1,
+                            "seq": 1,
+                        },
+                        "min_available_seq": 1,
+                        "latest_seq": 1,
+                        "cursor_gap": False,
+                    }
+                )
+            self.assertEqual(gh_fake.requests_used, 0)
+            self.assertEqual(ObserverStore(cfg_feed.state_dir).get_after_seq(), 0)
+
+    def test_closure_group3_atomic_stop_commit_startup_sidecar_and_bounded_observer_storage(self) -> None:
+        from factory.operator.observer import _STOP_ABORTED_SENTINEL
+        from factory.operator.receiver import StorageQuotaExceededError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Atomic stop_commit.lock: stop written right before commit_progress aborts commit cleanly without advancing cursor!
+            store = ObserverStore(root / "obs-atomic-stop")
+            store.write_stop_sentinel("boundary_stop")
+            res = store.commit_progress(
+                expected_after_seq=0,
+                after_seq=5,
+                last_sweep_at="2026-12-14T00:00:00+00:00",
+                abort_if_stop_requested=True,
+            )
+            self.assertIs(res, _STOP_ABORTED_SENTINEL)
+            self.assertEqual(store.get_after_seq(), 0)
+            self.assertIsNone(store.get_last_sweep_at())
+            self.assertFalse(store.is_stop_requested())
+
+            # 2. CLI `stop` on unsafe existing state_dir returns structured JSON exit 2 (never a traceback)!
+            unsafe_dir = root / "unsafe_stop_dir"
+            unsafe_dir.mkdir()
+            if os.name == "posix":
+                os.chmod(unsafe_dir, 0o755)
+            elif os.name == "nt":
+                subprocess.run(["icacls", str(unsafe_dir), "/grant", "*S-1-1-0:(R)"], check=True, capture_output=True)
+            stop_proc = subprocess.run(
+                [
+                    sys.executable, "-m", "factory.operator", "stop",
+                    "--repo", str(REPO_ROOT), "--mode", "shadow", "--allow-shadow",
+                    "--operator", "TeodorDjelic", "--state-dir", str(unsafe_dir),
+                ],
+                cwd=str(REPO_ROOT), text=True, encoding="utf-8", capture_output=True, timeout=15, check=False,
+            )
+            self.assertEqual(stop_proc.returncode, 2)
+            self.assertEqual(json.loads(stop_proc.stdout)["status"], "error")
+
+            # 3. Concurrent ObserverStore startup (`stop`) while observer opens/closes WAL connections on Windows!
+            race_dir = root / "obs-wal-startup"
+            base_store = ObserverStore(race_dir)
+            stop_flag = threading.Event()
+            race_errors: list[Exception] = []
+
+            def _writer_loop() -> None:
+                seq = 0
+                while not stop_flag.is_set() and seq < 20:
+                    try:
+                        base_store.commit_progress(expected_after_seq=seq, after_seq=seq + 1)
+                        seq += 1
+                    except Exception as exc:  # pragma: no cover
+                        race_errors.append(exc)
+                        return
+
+            wt = threading.Thread(target=_writer_loop, daemon=True)
+            wt.start()
+            try:
+                for _ in range(15):
+                    ObserverStore(race_dir).is_stop_requested()
+            finally:
+                stop_flag.set()
+                wt.join(timeout=5)
+            self.assertEqual(race_errors, [])
+
+            # 4. Bounded observer SQLite storage: caps target_state rows & fails closed on max_db_bytes while preserving unflushed runs!
+            bounded = ObserverStore(root / "obs-bounded", max_target_rows=3)
+            bounded.commit_progress(
+                expected_after_seq=0,
+                after_seq=1,
+                target_updates=[
+                    {
+                        "dedup_key": f"K0V4C/Erwin:pr:{100 + i}",
+                        "last_revision": 1,
+                        "last_head_sha": "a" * 40,
+                        "last_read_at": f"2026-12-14T00:0{i}:00+00:00",
+                        "canonical_fingerprint": f"fp-{i}",
+                    }
+                    for i in range(6)
+                ],
+                observations_to_persist=[{"target_kind": "pr", "number": 105, "summary": "keep-unflushed"}],
+            )
+            # Pruned to max_target_rows=3 while keeping the unflushed observation intact!
+            kept = sum(1 for i in range(6) if bounded.get_target_state(f"K0V4C/Erwin:pr:{100 + i}") is not None)
+            self.assertEqual(kept, 3)
+            self.assertEqual(len(bounded.get_unflushed_runs()), 1)
+
+            # Exceeding max_db_bytes fails closed with StorageQuotaExceededError AND preserves unflushed observations!
+            tiny = ObserverStore(root / "obs-bounded", max_db_bytes=1, max_target_rows=3)
+            with self.assertRaises(StorageQuotaExceededError):
+                tiny.commit_progress(expected_after_seq=1, after_seq=2)
+            self.assertEqual(tiny.get_after_seq(), 1)
+            self.assertEqual(len(tiny.get_unflushed_runs()), 1)
 
 
 if __name__ == "__main__":

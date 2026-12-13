@@ -19,8 +19,8 @@ LEGACY_MARKER_RE = re.compile(
     r"(?m)^ {0,3}Re:[ \t]+([A-Za-z0-9_+/=-]{3,128})(?=$|[\s—–:;,.)\]!])"
 )
 
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,6}(`{3,}|~{3,})[ \t]*$")
 _BLOCKQUOTE_OPEN_RE = re.compile(r"^ {0,3}>")
 _INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
 _BACKTICK_RUN_RE = re.compile(r"`+")
@@ -74,20 +74,39 @@ def strip_non_authoritative_markdown(
     strip_code_spans: bool = True,
     strip_html_comments: bool = False,
 ) -> str:
-    """Normalize CRLF and strip fences, blockquotes (+ lazy continuations), indented code, and optional spans/HTML comments."""
+    """Normalize CRLF and strip fences (incl. list-item fences), HTML comments, blockquotes, indented code, and code spans."""
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
     kept_lines: list[str] = []
     fence_char: str | None = None
     fence_len = 0
     in_blockquote = False
+    in_html_comment = False
 
-    for line in normalized.split("\n"):
+    for raw_line in normalized.split("\n"):
         if fence_char is not None:
-            close_m = _FENCE_CLOSE_RE.match(line)
+            close_m = _FENCE_CLOSE_RE.match(raw_line)
             if close_m and close_m.group(1)[0] == fence_char and len(close_m.group(1)) >= fence_len:
                 fence_char = None
                 fence_len = 0
             continue
+
+        line = raw_line
+        if strip_html_comments:
+            # Strip HTML comments BEFORE dropping indented lines so an indented closing `-->`
+            # still closes the comment instead of leaking hidden declarations.
+            if in_html_comment:
+                end_idx = line.find("-->")
+                if end_idx == -1:
+                    continue
+                line = line[end_idx + 3 :]
+                in_html_comment = False
+            line = _HTML_COMMENT_RE.sub("", line)
+            start_idx = line.find("<!--")
+            if start_idx != -1:
+                line = line[:start_idx]
+                in_html_comment = True
+                if not line.strip():
+                    continue
 
         if not line.strip():
             in_blockquote = False
@@ -116,8 +135,6 @@ def strip_non_authoritative_markdown(
         kept_lines.append(line)
 
     joined = "\n".join(kept_lines)
-    if strip_html_comments:
-        joined = _HTML_COMMENT_RE.sub("", joined)
     if not strip_code_spans:
         return joined
     parts = _PARA_BREAK_RE.split(joined)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import math
@@ -178,6 +179,18 @@ if os.name == "nt":
             _kernel32.CloseHandle(tok)
 
     _WIN_DENY_ACE_TYPES = frozenset({1, 6, 10, 12})
+    _WIN_OWNER_AND_DACL_INFO = 0x00000001 | 0x00000004  # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+
+    def _win_verify_owner_sid(owner_sid: ctypes.c_void_p, path: Path) -> None:
+        """Fail-closed verification that the Windows security-descriptor owner is current user / SYSTEM / Administrators."""
+        if not owner_sid.value:
+            raise ValueError(f"Private path {path} has no verifiable Windows owner SID")
+        owner_str = _win_sid_to_str(owner_sid)
+        allowed = {_win_current_user_sid(), "S-1-5-18", "S-1-5-32-544"}
+        if owner_str not in allowed:
+            raise ValueError(
+                f"Private path {path} is owned by untrusted Windows SID {owner_str}; refusing access"
+            )
 
     def _win_verify_dacl_entries(dacl: ctypes.c_void_p, path: Path) -> None:
         """Fail-closed inspection of a Windows DACL: allow only owner/SYSTEM/Administrators grant ACEs and explicit deny ACEs."""
@@ -210,21 +223,23 @@ if os.name == "nt":
 
     def _win_verify_handle_acl(fd: int, path: Path) -> None:
         handle = _msvcrt.get_osfhandle(fd)
+        owner_sid = ctypes.c_void_p()
         dacl = ctypes.c_void_p()
         sd = ctypes.c_void_p()
         rc = _advapi32.GetSecurityInfo(
-            _wt.HANDLE(handle), 1, 0x00000004, None, None, ctypes.byref(dacl), None, ctypes.byref(sd)
+            _wt.HANDLE(handle), 1, _WIN_OWNER_AND_DACL_INFO, ctypes.byref(owner_sid), None, ctypes.byref(dacl), None, ctypes.byref(sd)
         )
         if rc != 0:
-            raise ValueError(f"Cannot verify Windows ACL on {path} (winerror {rc})")
+            raise ValueError(f"Cannot verify Windows owner/ACL on {path} (winerror {rc})")
         try:
+            _win_verify_owner_sid(owner_sid, path)
             _win_verify_dacl_entries(dacl, path)
         finally:
             if sd.value:
                 _kernel32.LocalFree(sd)
 
     def _win_validate_file_metadata_handle(path: Path, *, allow_transient_delete: bool = False) -> bool:
-        """Atomically open file handle with READ_CONTROL + SHARE_ALL + OPEN_REPARSE_POINT and verify DACL.
+        """Atomically open file handle with READ_CONTROL + SHARE_ALL + OPEN_REPARSE_POINT and verify owner + DACL.
 
         Returns False only when allow_transient_delete=True and a transient SQLite sidecar disappeared.
         Persistent access-denied ALWAYS fails closed.
@@ -250,14 +265,16 @@ if os.name == "nt":
                         raise ValueError(f"Private path must not be a symlink or reparse point: {path}")
                     if (info.dwFileAttributes & _WIN_ATTR_DIRECTORY) != 0:
                         raise ValueError(f"Private file path must be a regular file: {path}")
+                    owner_sid = ctypes.c_void_p()
                     dacl = ctypes.c_void_p()
                     sd = ctypes.c_void_p()
                     rc = _advapi32.GetSecurityInfo(
-                        handle, 1, 0x00000004, None, None, ctypes.byref(dacl), None, ctypes.byref(sd)
+                        handle, 1, _WIN_OWNER_AND_DACL_INFO, ctypes.byref(owner_sid), None, ctypes.byref(dacl), None, ctypes.byref(sd)
                     )
                     if rc != 0:
-                        raise ValueError(f"Cannot verify Windows ACL on {path} (winerror {rc})")
+                        raise ValueError(f"Cannot verify Windows owner/ACL on {path} (winerror {rc})")
                     try:
+                        _win_verify_owner_sid(owner_sid, path)
                         _win_verify_dacl_entries(dacl, path)
                     finally:
                         if sd.value:
@@ -280,14 +297,16 @@ if os.name == "nt":
         raise ValueError(f"Cannot open private file {path} for ACL validation (winerror {last_err})")
 
     def _win_verify_path_acl(path: Path) -> None:
+        owner_sid = ctypes.c_void_p()
         dacl = ctypes.c_void_p()
         sd = ctypes.c_void_p()
         rc = _advapi32.GetNamedSecurityInfoW(
-            str(path), 1, 0x00000004, None, None, ctypes.byref(dacl), None, ctypes.byref(sd)
+            str(path), 1, _WIN_OWNER_AND_DACL_INFO, ctypes.byref(owner_sid), None, ctypes.byref(dacl), None, ctypes.byref(sd)
         )
         if rc != 0:
-            raise ValueError(f"Cannot verify Windows ACL on {path} (winerror {rc})")
+            raise ValueError(f"Cannot verify Windows owner/ACL on {path} (winerror {rc})")
         try:
+            _win_verify_owner_sid(owner_sid, path)
             _win_verify_dacl_entries(dacl, path)
         finally:
             if sd.value:
@@ -714,7 +733,7 @@ class WebhookReceiverStore:
     ) -> None:
         self.db_path = Path(os.path.abspath(str(db_path)))
         prepare_private_dir(self.db_path.parent)
-        existed = self._validate_existing_db_files()
+        existed = self._validate_existing_db_files(runtime=True)
         self.max_deliveries = max_deliveries
         self.max_wake_targets_per_operator = max_wake_targets_per_operator
         self.delivery_ttl_seconds = delivery_ttl_seconds
@@ -1224,11 +1243,13 @@ class _DeadlineBufferedStream:
         deadline: float | None,
         *,
         clock: Callable[[], float] = time.monotonic,
+        on_close: Callable[[], None] | None = None,
     ) -> None:
         self._recv = recv_fn
         self._settimeout = settimeout_fn
         self.deadline: float | None = deadline
         self._clock = clock
+        self._on_close = on_close
         self._buf = bytearray()
 
     def _recv_more(self, hint: int = 4096) -> bytes:
@@ -1282,11 +1303,23 @@ class _DeadlineBufferedStream:
         del self._buf[:take]
         return out
 
+    def read1(self, size: int = -1) -> bytes:
+        if self._buf:
+            take = len(self._buf) if (size is None or size < 0) else min(size, len(self._buf))
+            out = bytes(self._buf[:take])
+            del self._buf[:take]
+            return out
+        return self._recv_more(8192 if (size is None or size < 0) else size)
+
     def flush(self) -> None:
         return
 
     def close(self) -> None:
         self._buf.clear()
+        if self._on_close is not None:
+            cb = self._on_close
+            self._on_close = None
+            cb()
 
 
 class ReceiverHTTPServer(ThreadingHTTPServer):
@@ -1342,8 +1375,10 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         self._rejected_timestamps: deque[float] = deque()
         self._req_lock = threading.Lock()
         self._conn_sem = threading.BoundedSemaphore(self.max_concurrent_connections)
-        # Reserve at least 1 slot for POST /webhook so waiting readers cannot starve deliveries.
+        # Reserve at least 1 slot for POST /webhook so waiting readers or stalled pre-parse connections cannot starve deliveries.
         self._waiter_sem = threading.BoundedSemaphore(max(1, self.max_concurrent_connections - 1))
+        self._preparse_limit = max(1, self.max_concurrent_connections - 1)
+        self._active_preparse = 0
         self._wake_cond = threading.Condition()
         self._active_cond = threading.Condition()
         self._active_handlers = 0
@@ -1354,27 +1389,68 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         super().__init__((str(addr), port), _ReceiverHandler)
         self.timeout = 0.25
 
+    def _send_immediate_reject(self, request, status_line: bytes, body: bytes) -> None:
+        try:
+            resp = (
+                b"HTTP/1.1 "
+                + status_line
+                + b"\r\nContent-Type: application/json; charset=utf-8\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + body
+            )
+            request.sendall(resp)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def _is_rejected_rate_limited(self) -> bool:
+        now = time.monotonic()
+        with self._req_lock:
+            while self._rejected_timestamps and (now - self._rejected_timestamps[0]) > self._rejected_window_seconds:
+                self._rejected_timestamps.popleft()
+            return len(self._rejected_timestamps) >= self._rejected_rate_limit
+
+    def acquire_preparse_slot(self) -> bool:
+        with self._req_lock:
+            now = time.monotonic()
+            while self._rejected_timestamps and (now - self._rejected_timestamps[0]) > self._rejected_window_seconds:
+                self._rejected_timestamps.popleft()
+            throttled = len(self._rejected_timestamps) >= self._rejected_rate_limit
+            cap = max(1, self.max_concurrent_connections // 2) if throttled else self._preparse_limit
+            if self._active_preparse >= cap:
+                return False
+            self._active_preparse += 1
+            return True
+
+    def release_preparse_slot(self) -> None:
+        with self._req_lock:
+            if self._active_preparse > 0:
+                self._active_preparse -= 1
+
     def process_request(self, request, client_address) -> None:
         if not self._conn_sem.acquire(blocking=False):
-            try:
-                body = b'{"reason":"too_many_connections","status":"busy"}'
-                resp = (
-                    b"HTTP/1.1 503 Service Unavailable\r\n"
-                    b"Content-Type: application/json; charset=utf-8\r\n"
-                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
-                    + body
-                )
-                request.sendall(resp)
-            except OSError:
-                pass
-            finally:
-                self.shutdown_request(request)
+            self._send_immediate_reject(
+                request,
+                b"503 Service Unavailable",
+                b'{"reason":"too_many_connections","status":"busy"}',
+            )
+            return
+        if not self.acquire_preparse_slot():
+            self._conn_sem.release()
+            status_line = b"429 Too Many Requests" if self._is_rejected_rate_limited() else b"503 Service Unavailable"
+            self._send_immediate_reject(
+                request,
+                status_line,
+                b'{"reason":"preparse_admission_limited","status":"busy"}',
+            )
             return
         with self._active_cond:
             self._active_handlers += 1
         try:
             super().process_request(request, client_address)
         except Exception:
+            self.release_preparse_slot()
             with self._active_cond:
                 self._active_handlers -= 1
                 self._active_cond.notify_all()
@@ -1474,6 +1550,7 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
+        self._preparse_released = False
         self.request.settimeout(self.server.socket_timeout)
         # Replace buffered SocketIO rfile with a per-recv deadline stream so fragmented reads cannot exceed socket_timeout.
         try:
@@ -1487,6 +1564,17 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
         )
         self.rfile = self._deadline_rfile
 
+    def _release_preparse(self) -> None:
+        if not getattr(self, "_preparse_released", True):
+            self._preparse_released = True
+            self.server.release_preparse_slot()
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        finally:
+            self._release_preparse()
+
     def handle_one_request(self) -> None:
         try:
             super().handle_one_request()
@@ -1496,17 +1584,23 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
                 self._reject(408, {"status": "rejected", "reason": "request_timeout"})
             except OSError:
                 pass
+        finally:
+            self._release_preparse()
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
     def _send_json(self, status: int, body: dict[str, Any]) -> None:
         encoded = json.dumps(body, sort_keys=True).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        self.wfile.write(encoded)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(encoded)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
     def _reject(self, status: int, payload: dict[str, Any]) -> None:
         if self.server.record_rejected_request():
@@ -1580,13 +1674,22 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
             self._deadline_rfile.deadline = None
             self.request.settimeout(max(self.server.socket_timeout, wait_seconds + 5.0))
 
+        self._release_preparse()
         result = self.server.wait_for_wake(operator, after_seq, wait_seconds)
         self._send_json(200, result)
         self.server.record_success_request()
 
     def do_POST(self) -> None:  # noqa: N802
+        self._release_preparse()
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path != "/webhook":
+            # Drain tiny unread request bodies before closing so Windows TCP does not RST the 404 response.
+            raw_len = self.headers.get("Content-Length")
+            if raw_len and raw_len.strip().isdigit() and 0 < int(raw_len.strip()) <= 1024:
+                try:
+                    self.rfile.read(int(raw_len.strip()))
+                except (TimeoutError, OSError):
+                    pass
             # Slice 1 intentionally has NO mutating /wakes/.../ack endpoint.
             self._reject(404, {"status": "not_found"})
             return
@@ -1634,6 +1737,49 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
         self.server.record_success_request()
 
 
+class _DeadlineSocketWrapper:
+    """Wrap a connected socket so http.client status/header/body reads obey one end-to-end deadline."""
+
+    def __init__(self, sock: socket.socket, deadline: float, clock: Callable[[], float]) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._clock = clock
+
+    def _apply_timeout(self) -> None:
+        remaining = self._deadline - self._clock()
+        if remaining <= 0:
+            raise TimeoutError("pull_deadline_exceeded")
+        if self._sock.fileno() != -1:
+            self._sock.settimeout(remaining)
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        self._apply_timeout()
+        data = self._sock.recv(bufsize, flags)
+        if self._clock() > self._deadline:
+            raise TimeoutError("pull_deadline_exceeded")
+        return data
+
+    def sendall(self, data: bytes, flags: int = 0) -> None:
+        self._apply_timeout()
+        self._sock.sendall(data, flags)
+
+    def makefile(self, mode: str = "r", buffering: int = -1, *args: Any, **kwargs: Any) -> Any:
+        if "r" in mode and "b" in mode:
+            # Keep an unbuffered SocketIO ref so urllib's h.close() does not close the OS socket before resp.read().
+            raw_io = self._sock.makefile("rb", buffering=0)
+            return _DeadlineBufferedStream(
+                raw_io.read,
+                lambda t: self._sock.settimeout(t) if self._sock.fileno() != -1 else None,
+                self._deadline,
+                clock=self._clock,
+                on_close=raw_io.close,
+            )
+        return self._sock.makefile(mode, buffering, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise ReceiverClientError(f"HTTP redirects are forbidden (status {code})")
@@ -1672,15 +1818,48 @@ class ReceiverPullClient:
         self.timeout_seconds = timeout_seconds
         self.max_response_bytes = max_response_bytes
         self._clock = clock or time.monotonic
+        self._tls_context = ssl.create_default_context()
         parsed = urllib.parse.urlparse(self.base_url)
+        self._is_loopback = bool(parsed.hostname and _is_numeric_loopback(parsed.hostname))
+
+    def _build_deadline_opener(self, deadline: float) -> urllib.request.OpenerDirector:
+        clock = self._clock
+        tls_ctx = self._tls_context
+
+        class _DeadlineHTTPConn(http.client.HTTPConnection):
+            def connect(self) -> None:
+                rem = deadline - clock()
+                if rem <= 0:
+                    raise TimeoutError("pull_deadline_exceeded")
+                self.timeout = rem
+                super().connect()
+                self.sock = _DeadlineSocketWrapper(self.sock, deadline, clock)  # type: ignore[assignment]
+
+        class _DeadlineHTTPSConn(http.client.HTTPSConnection):
+            def connect(self) -> None:
+                rem = deadline - clock()
+                if rem <= 0:
+                    raise TimeoutError("pull_deadline_exceeded")
+                self.timeout = rem
+                super().connect()
+                self.sock = _DeadlineSocketWrapper(self.sock, deadline, clock)  # type: ignore[assignment]
+
+        class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(_DeadlineHTTPConn, req)
+
+        class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+            def https_open(self, req):
+                return self.do_open(_DeadlineHTTPSConn, req, context=tls_ctx)
+
         handlers: list[Any] = [
             _NoRedirectHandler(),
-            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            _DeadlineHTTPHandler(),
+            _DeadlineHTTPSHandler(context=tls_ctx),
         ]
-        if parsed.hostname and _is_numeric_loopback(parsed.hostname):
-            # Disable environment proxies on loopback so local traffic never leaks to a proxy.
+        if self._is_loopback:
             handlers.insert(0, urllib.request.ProxyHandler({}))
-        self._opener = urllib.request.build_opener(*handlers)
+        return urllib.request.build_opener(*handlers)
 
     def _read_bounded_response(self, resp: Any, *, deadline: float) -> bytes:
         raw_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
@@ -1733,8 +1912,9 @@ class ReceiverPullClient:
         req = urllib.request.Request(url, headers=headers, method="GET")
         timeout = max(self.timeout_seconds, wait_seconds + 5.0) if wait_seconds > 0 else self.timeout_seconds
         deadline = self._clock() + timeout
+        opener = self._build_deadline_opener(deadline)
         try:
-            with self._opener.open(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 raw = self._read_bounded_response(resp, deadline=deadline).decode("utf-8")
                 data = json.loads(raw) if raw else {}
                 if not isinstance(data, dict):

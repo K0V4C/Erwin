@@ -952,6 +952,118 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                 ):
                     self.assertFalse(validate_private_sidecar_if_present(sidecar))
 
+    def test_windows_owner_sid_pull_header_deadline_and_preparse_admission_cap(self) -> None:
+        # 1. Windows security-descriptor owner SID verification rejects untrusted owner SIDs fail-closed!
+        if os.name == "nt":
+            import ctypes
+            from factory.operator import receiver as rx_mod
+
+            with (
+                mock.patch.object(rx_mod, "_win_current_user_sid", return_value="S-1-5-21-1-1-1-1000"),
+                mock.patch.object(rx_mod, "_win_sid_to_str", return_value="S-1-5-21-999-999-999-1001"),
+            ):
+                with self.assertRaises(ValueError):
+                    rx_mod._win_verify_owner_sid(ctypes.c_void_p(1), Path("dummy_owned_by_other"))
+
+        # 2. End-to-end pull deadline covers fragmented response headers (not only body)!
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        port = srv_sock.getsockname()[1]
+        stop_hdr = threading.Event()
+
+        def _slow_headers_server() -> None:
+            try:
+                srv_sock.settimeout(5.0)
+                conn, _ = srv_sock.accept()
+                try:
+                    conn.settimeout(2.0)
+                    conn.recv(4096)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                    idx = 0
+                    while not stop_hdr.is_set() and idx < 20:
+                        time.sleep(0.12)
+                        conn.sendall(f"X-Slow-{idx}: 1\r\n".encode("ascii"))
+                        idx += 1
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+            finally:
+                srv_sock.close()
+
+        t_hdr = threading.Thread(target=_slow_headers_server, daemon=True)
+        t_hdr.start()
+        try:
+            client = ReceiverPullClient(f"http://127.0.0.1:{port}", TOK_K, timeout_seconds=0.35)
+            started = time.monotonic()
+            with self.assertRaises(ReceiverClientError):
+                client.poll_next(after_seq=0, operator="K0V4C")
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.5, f"Pull header deadline failed to bound response headers ({elapsed:.2f}s)")
+        finally:
+            stop_hdr.set()
+            t_hdr.join(timeout=5)
+
+        # 3. Pre-parse unauthenticated admission cap throttles sustained rejected/stalled connections with 429!
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WebhookReceiverStore(Path(tmp) / "adm.sqlite3")
+            srv = ReceiverHTTPServer(
+                host="127.0.0.1",
+                port=0,
+                store=store,
+                webhook_secret=b"adm-secret",
+                expected_repo="K0V4C/Erwin",
+                operator_tokens={"K0V4C": TOK_K},
+                max_concurrent_connections=4,
+                socket_timeout=0.6,
+                rejected_rate_limit=2,
+                rejected_window_seconds=10.0,
+            )
+            t_adm = threading.Thread(target=srv.serve_forever, daemon=True)
+            t_adm.start()
+            held_socks: list[socket.socket] = []
+            try:
+                p = srv.server_address[1]
+                # Trip rejected rate limit (2 rejected requests).
+                for _ in range(2):
+                    c = http.client.HTTPConnection("127.0.0.1", p, timeout=3)
+                    c.request("GET", "/wakes/next", headers={"Authorization": "Bearer bad-token-0000000000"})
+                    c.getresponse().read()
+                    c.close()
+
+                # Hold 2 stalled pre-parse connections (= max_concurrent_connections // 2 when throttled).
+                for _ in range(2):
+                    s = socket.create_connection(("127.0.0.1", p), timeout=3)
+                    s.sendall(b"GET /wakes/next HTTP/1.1\r\n")
+                    held_socks.append(s)
+
+                # 3rd concurrent pre-parse connection MUST be fast-rejected with 429 before spawning!
+                got_429 = False
+                for _ in range(10):
+                    c3 = http.client.HTTPConnection("127.0.0.1", p, timeout=2)
+                    try:
+                        c3.request("GET", "/wakes/next", headers={"Authorization": f"Bearer {TOK_K}"})
+                        r3 = c3.getresponse()
+                        if r3.status == 429:
+                            got_429 = True
+                            c3.close()
+                            break
+                        c3.close()
+                    except OSError:
+                        c3.close()
+                    time.sleep(0.03)
+                self.assertTrue(got_429, "Expected 429 pre-parse admission throttle under sustained rejected traffic")
+            finally:
+                for s in held_socks:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+                srv.shutdown()
+                srv.server_close()
+                t_adm.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

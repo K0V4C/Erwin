@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -353,7 +354,10 @@ class SubprocessGitHubReadClient:
             num = item.get("number")
             if type(num) is not int or num < 1:
                 raise CanonicalReadError(f"Malformed PR number in commit pulls list: {num!r}")
-            if str(item.get("state") or "").lower() == "open":
+            raw_state = item.get("state")
+            if not isinstance(raw_state, str) or raw_state.strip().lower() not in {"open", "closed"}:
+                raise CanonicalReadError(f"Missing or invalid state on commit PR #{num}: {raw_state!r}")
+            if raw_state.strip().lower() == "open":
                 numbers.append(num)
         return numbers
 
@@ -371,21 +375,24 @@ class SubprocessGitHubReadClient:
         num = item.get("number")
         if type(num) is not int or num < 1:
             raise CanonicalReadError("Malformed issue number")
-        user = item.get("user") if isinstance(item.get("user"), dict) else {}
+        raw_state = item.get("state")
+        if not isinstance(raw_state, str) or raw_state.strip().lower() not in {"open", "closed"}:
+            raise CanonicalReadError(f"Missing or invalid state on issue #{num}: {raw_state!r}")
         raw_labels = item.get("labels")
-        if raw_labels is not None and not isinstance(raw_labels, list):
-            raise CanonicalReadError(f"Malformed labels on issue #{num}")
-        labels = tuple(
-            str(lbl["name"])
-            for lbl in (raw_labels or [])
-            if isinstance(lbl, dict) and isinstance(lbl.get("name"), str) and lbl["name"]
-        )
+        if not isinstance(raw_labels, list):
+            raise CanonicalReadError(f"Missing or malformed labels list on issue #{num}")
+        parsed_labels: list[str] = []
+        for lbl in raw_labels:
+            if not isinstance(lbl, dict) or not isinstance(lbl.get("name"), str) or not lbl["name"].strip():
+                raise CanonicalReadError(f"Malformed label entry on issue #{num}: {lbl!r}")
+            parsed_labels.append(lbl["name"].strip())
+        user = item.get("user") if isinstance(item.get("user"), dict) else {}
         return IssueRecord(
             number=num,
             title=str(item.get("title") or ""),
             author=user.get("login") if isinstance(user.get("login"), str) else None,
-            state=str(item.get("state") or "open").upper(),
-            labels=labels,
+            state=raw_state.strip().upper(),
+            labels=tuple(parsed_labels),
             created_at=str(item.get("created_at") or ""),
             is_pull_request="pull_request" in item,
         )
@@ -463,7 +470,14 @@ class SubprocessGitHubReadClient:
                     n=pr_number,
                 )
             )
-        names = [str(n["name"]) for n in raw_labels if isinstance(n.get("name"), str) and n["name"]]
+        names: list[str] = []
+        for n in raw_labels:
+            lbl_name = n.get("name")
+            if not isinstance(lbl_name, str) or not lbl_name.strip():
+                raise CanonicalReadError(f"Malformed or nameless label node on PR #{pr_number}: {n!r}")
+            names.append(lbl_name.strip())
+        if pr.get("body") is not None and not isinstance(pr.get("body"), str):
+            raise CanonicalReadError(f"Malformed PR body on PR #{pr_number}")
         return (pr, tuple(sorted(set(names))))
 
     def _fetch_required_checks(self, base_ref: str) -> tuple[tuple[str, ...], str]:
@@ -472,28 +486,73 @@ class SubprocessGitHubReadClient:
             ["api", f"repos/{self.repo}/branches/{encoded_ref}/protection/required_status_checks"]
         )
         if code != 0:
-            err = (stderr or "") + (stdout or "")
-            if "Branch not protected" in err or "Branch protection not enabled" in err:
+            err_low = ((stderr or "") + "\n" + (stdout or "")).lower()
+            # Distinguish throttling / rate-limit 403s from confirmed non-admin permission denials!
+            if any(
+                tok in err_low
+                for tok in ("rate limit", "secondary rate", "abuse detection", "retry-after", "too many requests", "http 429")
+            ):
+                raise CanonicalReadError(f"Rate-limited reading required status checks for {base_ref!r}")
+            if "branch not protected" in err_low or "branch protection not enabled" in err_low:
                 return ((), "unprotected")
-            if "403" in err or "Must have admin rights" in err or "Resource not accessible" in err:
+            if (
+                "must have admin rights" in err_low
+                or "resource not accessible by integration" in err_low
+                or "resource not accessible by personal access token" in err_low
+            ):
                 return ((), "unverified_non_admin")
+            # GitHub returns generic 404 Not Found to authenticated non-admin users on protected branches;
+            # confirm branch existence & protection status via GET /branches/{ref} (counted in request budget).
+            if "404" in err_low or "not found" in err_low:
+                b_code, b_stdout, b_stderr = self._run_gh_read(
+                    ["api", f"repos/{self.repo}/branches/{encoded_ref}"]
+                )
+                if b_code != 0:
+                    raise CanonicalReadError(
+                        f"Branch {base_ref!r} inaccessible or nonexistent while verifying protection (exit {b_code})"
+                    )
+                try:
+                    b_payload = json.loads(b_stdout) if b_stdout.strip() else None
+                except ValueError as exc:
+                    raise CanonicalReadError("Malformed JSON from branch metadata fallback") from exc
+                if (
+                    not isinstance(b_payload, dict)
+                    or b_payload.get("name") != base_ref
+                    or type(b_payload.get("protected")) is not bool
+                ):
+                    raise CanonicalReadError(f"Malformed branch metadata for {base_ref!r}")
+                if b_payload["protected"]:
+                    return ((), "unverified_non_admin")
+                return ((), "unprotected")
             raise CanonicalReadError(f"Required status checks inaccessible for {base_ref!r} (exit {code})")
         try:
-            payload = json.loads(stdout) if stdout.strip() else {}
+            payload = json.loads(stdout) if stdout.strip() else None
         except ValueError as exc:
             raise CanonicalReadError("Malformed JSON from required_status_checks") from exc
+        if not isinstance(payload, dict) or ("contexts" not in payload and "checks" not in payload):
+            raise CanonicalReadError("Malformed required_status_checks response shape")
         names: list[str] = []
-        if isinstance(payload, dict):
-            for c in payload.get("contexts") or []:
-                if isinstance(c, str) and c.strip():
-                    names.append(c.strip())
-            for ch in payload.get("checks") or []:
-                if isinstance(ch, dict) and isinstance(ch.get("context"), str) and ch["context"].strip():
-                    names.append(ch["context"].strip())
+        if "contexts" in payload:
+            raw_contexts = payload["contexts"]
+            if not isinstance(raw_contexts, list):
+                raise CanonicalReadError("Malformed required_status_checks.contexts")
+            for c in raw_contexts:
+                if not isinstance(c, str) or not c.strip():
+                    raise CanonicalReadError(f"Malformed required status check context: {c!r}")
+                names.append(c.strip())
+        if "checks" in payload:
+            raw_checks = payload["checks"]
+            if not isinstance(raw_checks, list):
+                raise CanonicalReadError("Malformed required_status_checks.checks")
+            for ch in raw_checks:
+                if not isinstance(ch, dict) or not isinstance(ch.get("context"), str) or not ch["context"].strip():
+                    raise CanonicalReadError(f"Malformed required status check entry: {ch!r}")
+                names.append(ch["context"].strip())
         return (tuple(sorted(set(names))), "verified")
 
     @staticmethod
     def _safety_snapshot(meta: dict[str, Any], labels: tuple[str, ...]) -> tuple[Any, ...]:
+        body_hash = hashlib.sha256(str(meta.get("body") or "").encode("utf-8")).hexdigest()
         return (
             meta.get("headRefOid"),
             meta.get("baseRefOid"),
@@ -504,6 +563,7 @@ class SubprocessGitHubReadClient:
             _nested_get(meta, "headRepositoryOwner", "login"),
             _nested_get(meta, "author", "login"),
             meta.get("reviewDecision"),
+            body_hash,
             labels,
         )
 
@@ -514,6 +574,65 @@ class SubprocessGitHubReadClient:
             head_sha = str(meta_before["headRefOid"])
             base_sha = str(meta_before["baseRefOid"])
             base_ref = str(meta_before.get("baseRefName") or "main")
+            head_owner = _nested_get(meta_before, "headRepositoryOwner", "login")
+
+            # Fetch commits first so confirmed missing-owner or empty-commits PRs produce an isolated per-PR
+            # hard hold immediately without depending on head-object / CI / feedback lookups.
+            commits_query = (
+                "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
+                "pullRequest(number:$n){commits(first:100,after:$c){pageInfo{hasNextPage endCursor}"
+                "nodes{commit{oid message author{user{login}} committer{user{login}}}}}}}}"
+            )
+            raw_commits = self._paginate_graphql(
+                commits_query,
+                lambda d: _nested_get(d, "repository", "pullRequest", "commits"),
+                o=self.owner,
+                r=self.name,
+                n=pr_number,
+            )
+            commits: list[CommitAuthorRecord] = []
+            for entry in raw_commits:
+                c_obj = entry.get("commit")
+                if not isinstance(c_obj, dict) or not isinstance(c_obj.get("oid"), str) or not c_obj["oid"]:
+                    raise CanonicalReadError(f"Malformed commit entry on PR #{pr_number}")
+                a_login = _nested_get(c_obj, "author", "user", "login")
+                cm_login = _nested_get(c_obj, "committer", "user", "login")
+                commits.append(
+                    CommitAuthorRecord(
+                        sha=c_obj["oid"],
+                        author_login=a_login if isinstance(a_login, str) else None,
+                        committer_login=cm_login if isinstance(cm_login, str) else None,
+                        message=str(c_obj.get("message") or ""),
+                    )
+                )
+
+            if head_owner is None or not commits:
+                meta_after, labels_after = self._fetch_pr_meta_and_labels(pr_number)
+                if self._safety_snapshot(meta_before, labels_before) != self._safety_snapshot(meta_after, labels_after):
+                    raise CanonicalReadError(f"PR #{pr_number} safety-relevant metadata drifted mid-read")
+                raw_decision = meta_before.get("reviewDecision")
+                return PrBundle(
+                    number=pr_number,
+                    title=str(meta_before.get("title") or ""),
+                    body=str(meta_before.get("body") or ""),
+                    author=_nested_get(meta_before, "author", "login"),
+                    state=str(meta_before.get("state") or "OPEN").upper(),
+                    is_draft=meta_before["isDraft"],
+                    is_cross_repository=meta_before["isCrossRepository"],
+                    head_repository_owner=head_owner,
+                    base_ref=base_ref,
+                    base_sha=base_sha,
+                    head_ref=str(meta_before.get("headRefName") or ""),
+                    head_sha=head_sha,
+                    mergeable=str(meta_before.get("mergeable") or "UNKNOWN"),
+                    merge_state_status=str(meta_before.get("mergeStateStatus") or "UNKNOWN"),
+                    created_at=str(meta_before.get("createdAt") or ""),
+                    labels=labels_before,
+                    commits=tuple(commits),
+                    review_decision=str(raw_decision) if isinstance(raw_decision, str) and raw_decision else None,
+                    merged=meta_before["merged"],
+                    merge_commit_sha=_nested_get(meta_before, "mergeCommit", "oid"),
+                )
 
             # Use opaque node IDs (avoid GraphQL 32-bit databaseId overflow) and allow null/deleted authors.
             comments_query = (
@@ -647,34 +766,6 @@ class SubprocessGitHubReadClient:
                         path=str(t.get("path") or ""),
                         line=t.get("line") if type(t.get("line")) is int else None,
                         comments=tuple(parsed_tc),
-                    )
-                )
-
-            commits_query = (
-                "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
-                "pullRequest(number:$n){commits(first:100,after:$c){pageInfo{hasNextPage endCursor}"
-                "nodes{commit{oid message author{user{login}} committer{user{login}}}}}}}}"
-            )
-            raw_commits = self._paginate_graphql(
-                commits_query,
-                lambda d: _nested_get(d, "repository", "pullRequest", "commits"),
-                o=self.owner,
-                r=self.name,
-                n=pr_number,
-            )
-            commits: list[CommitAuthorRecord] = []
-            for entry in raw_commits:
-                c_obj = entry.get("commit")
-                if not isinstance(c_obj, dict) or not isinstance(c_obj.get("oid"), str) or not c_obj["oid"]:
-                    raise CanonicalReadError(f"Malformed commit entry on PR #{pr_number}")
-                a_login = _nested_get(c_obj, "author", "user", "login")
-                cm_login = _nested_get(c_obj, "committer", "user", "login")
-                commits.append(
-                    CommitAuthorRecord(
-                        sha=c_obj["oid"],
-                        author_login=a_login if isinstance(a_login, str) else None,
-                        committer_login=cm_login if isinstance(cm_login, str) else None,
-                        message=str(c_obj.get("message") or ""),
                     )
                 )
 

@@ -196,6 +196,31 @@ class TestOperatorCommentsReadOnly(unittest.TestCase):
         self.assertEqual(rec2.targets[0].latest_peer_comment_id, "PRRC_B")
         self.assertNotEqual(rec1.targets[0].latest_peer_comment_id, rec2.targets[0].latest_peer_comment_id)
 
+    def test_list_item_fenced_example_and_indented_html_comment_close_ignored(self) -> None:
+        from factory.operator.comments import strip_non_authoritative_markdown
+
+        # Fenced example opened on a list-item line must NOT mark a peer question answered!
+        list_fenced = (
+            "Example format:\n"
+            "- ```markdown\n"
+            "  Re: IC_kwDOListFenced1 — example only\n"
+            "  <!-- erwin: Re: IC_kwDOListFenced2 -->\n"
+            "  ```\n"
+        )
+        self.assertEqual(extract_reply_targets(list_fenced), [])
+
+        # HTML comment whose closing `-->` is indented by 4 spaces must still strip the entire commented block!
+        indented_close = (
+            "<!--\n"
+            "## Cost Impact\n"
+            "- **Cost-Spike Risk:** `none`\n"
+            "    -->\n"
+            "Visible prose\n"
+        )
+        cleaned = strip_non_authoritative_markdown(indented_close, strip_code_spans=False, strip_html_comments=True)
+        self.assertNotIn("Cost Impact", cleaned)
+        self.assertIn("Visible prose", cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()
