@@ -5,11 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
 
-from factory.operator.config import DEFAULT_TRUSTED_OWNERS, atomic_write_json, load_operator_config
+from factory.operator.config import atomic_write_json, load_operator_config
 from factory.operator.github_client import CanonicalReadError, SubprocessGitHubReadClient
 from factory.operator.observer import ObserverStore, ShadowObserver
 from factory.operator.receiver import (
@@ -139,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
                     "peer": cfg.peer,
                     "repo": cfg.repo,
                     "reconcile_interval_seconds": cfg.reconcile_interval_seconds,
-                    "trusted_owners": list(DEFAULT_TRUSTED_OWNERS),
+                    "trusted_owners": list(cfg.trusted_owners),
                     "writes": 0,
                 },
                 sort_keys=True,
@@ -153,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
             sentinel = store.write_stop_sentinel(reason=args.reason)
             print(json.dumps({"status": "stop_requested", "sentinel": str(sentinel), "writes": 0}, sort_keys=True))
             return 0
-        except OSError as exc:
+        except (OSError, sqlite3.Error, RuntimeError) as exc:
             return _emit_error(str(exc))
 
     if cmd == "serve-receiver":
@@ -188,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_concurrent_connections=cfg.max_concurrent_connections,
                 max_requests=args.max_requests,
             )
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
             return _emit_error(str(exc))
 
         try:
@@ -221,7 +222,11 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.receiver_token_file:
                     return _emit_error("--receiver-token-file is required with --receiver-url")
                 token = read_private_token_file(Path(args.receiver_token_file))
-                pull_client = ReceiverPullClient(args.receiver_url, token)
+                pull_client = ReceiverPullClient(
+                    args.receiver_url,
+                    token,
+                    max_response_bytes=cfg.max_body_bytes,
+                )
 
             gh = SubprocessGitHubReadClient(
                 cfg.repo,
@@ -240,10 +245,13 @@ def main(argv: list[str] | None = None) -> int:
                 pull_client=pull_client,
                 wait_seconds=args.wait_seconds,
                 force_sweep=bool(args.sweep),
+                auto_flush=False,
             )
             print(json.dumps(result, sort_keys=True))
+            sys.stdout.flush()
+            observer.ack_flushed_runs()
             return 0
-        except (ValueError, OSError, CanonicalReadError, ReceiverClientError) as exc:
+        except (ValueError, OSError, CanonicalReadError, ReceiverClientError, sqlite3.Error, RuntimeError) as exc:
             return _emit_error(str(exc))
 
     return 0

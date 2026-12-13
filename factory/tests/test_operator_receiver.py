@@ -5,14 +5,19 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socket
 import sqlite3
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+
+from unittest import mock
 
 from factory.operator.receiver import (
     ReceiverClientError,
@@ -20,10 +25,15 @@ from factory.operator.receiver import (
     ReceiverPullClient,
     StorageQuotaExceededError,
     WebhookReceiverStore,
+    _DeadlineBufferedStream,
+    ensure_private_file,
     load_operator_tokens_file,
+    prepare_private_dir,
     read_private_secret_file,
     sign_payload,
     validate_operator_tokens,
+    validate_private_dir,
+    validate_private_sidecar_if_present,
     validate_pull_base_url,
     validate_webhook_delivery,
 )
@@ -86,6 +96,12 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     read_private_secret_file(p)
                 os.chmod(p, 0o600)
+            elif os.name == "nt":
+                # Permissive Windows NTFS ACL (Everyone read) must be rejected; hardening restores acceptance.
+                subprocess.run(["icacls", str(p), "/grant", "*S-1-1-0:(R)"], check=True, capture_output=True)
+                with self.assertRaises(ValueError):
+                    read_private_secret_file(p)
+                ensure_private_file(p)
             self.assertEqual(read_private_secret_file(p), b"real-secret-value-1234")
 
             tok_file = Path(tmp) / "tokens.json"
@@ -244,12 +260,14 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
             now_box = [1_700_000_000.0]
             secret = b"quota-secret"
 
-            # Measure baseline open DB+SHM size, then allow exactly +1 page of growth.
+            # Measure baseline open DB+SHM size, then allow enough headroom for upper-bound WAL frames + bounded growth.
             probe = WebhookReceiverStore(db_path, delivery_ttl_seconds=60, now_fn=lambda: now_box[0])
             with closing(probe._connect()) as conn:
                 page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+                page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
                 baseline_bytes = probe._projected_db_bytes(conn)
-            quota_bytes = baseline_bytes + page_size
+            # Upper bound accounts for up to page_count WAL frames on small DBs; allow headroom for accepted writes + growth.
+            quota_bytes = baseline_bytes + (page_count + 8) * (page_size + 24)
 
             store = WebhookReceiverStore(
                 db_path,
@@ -436,6 +454,503 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
         finally:
             t.join(timeout=5)
             srv.server_close()
+
+    def test_unroutable_payload_rejected_and_multi_pr_check_run_routes_via_commit(self) -> None:
+        secret = b"route-secret"
+        # 1. status without sha -> 400 unroutable_payload
+        raw_bad_status = json.dumps({"repository": {"full_name": "K0V4C/Erwin"}, "state": "success"}).encode("utf-8")
+        st, body, env = validate_webhook_delivery(
+            {"X-Hub-Signature-256": sign_payload(secret, raw_bad_status), "X-GitHub-Delivery": "del-bad-st", "X-GitHub-Event": "status"},
+            raw_bad_status,
+            secret=secret,
+            expected_repo="K0V4C/Erwin",
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(body["reason"], "unroutable_payload")
+        self.assertIsNone(env)
+
+        # 2. issues without number -> 400 unroutable_payload
+        raw_bad_issue = json.dumps({"action": "opened", "repository": {"full_name": "K0V4C/Erwin"}, "issue": {}}).encode("utf-8")
+        st, body, env = validate_webhook_delivery(
+            {"X-Hub-Signature-256": sign_payload(secret, raw_bad_issue), "X-GitHub-Delivery": "del-bad-iss", "X-GitHub-Event": "issues"},
+            raw_bad_issue,
+            secret=secret,
+            expected_repo="K0V4C/Erwin",
+        )
+        self.assertEqual(st, 400)
+        self.assertIsNone(env)
+
+        # 3. check_run referencing multiple PRs -> routes via commit SHA so all PRs are woken canonically
+        sha = "c" * 40
+        raw_multi = json.dumps(
+            {
+                "action": "completed",
+                "repository": {"full_name": "K0V4C/Erwin"},
+                "check_run": {"id": 9001, "head_sha": sha, "pull_requests": [{"number": 101}, {"number": 102}]},
+            }
+        ).encode("utf-8")
+        st, _, env = validate_webhook_delivery(
+            {"X-Hub-Signature-256": sign_payload(secret, raw_multi), "X-GitHub-Delivery": "del-multi-cr", "X-GitHub-Event": "check_run"},
+            raw_multi,
+            secret=secret,
+            expected_repo="K0V4C/Erwin",
+        )
+        self.assertEqual(st, 200)
+        assert env is not None
+        self.assertEqual(env.target_kind, "commit")
+        self.assertIsNone(env.target_number)
+        self.assertEqual(env.head_sha, sha)
+
+    def test_initial_cursor_retention_gap_pinned_reader_wal_quota_and_507_http(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "gap_wal.sqlite3"
+            secret = b"gap-wal-secret"
+            store = WebhookReceiverStore(db_path, max_wake_targets_per_operator=2, max_deliveries=10)
+
+            def _make_env(pr_num: int, del_id: str):
+                raw = _sample_issue_comment_payload(pr_number=pr_num, comment_id=pr_num)
+                st, _, env = validate_webhook_delivery(
+                    {"X-Hub-Signature-256": sign_payload(secret, raw), "X-GitHub-Delivery": del_id, "X-GitHub-Event": "issue_comment"},
+                    raw,
+                    secret=secret,
+                    expected_repo="K0V4C/Erwin",
+                )
+                self.assertEqual(st, 200)
+                assert env is not None
+                return env
+
+            # Enqueue 4 distinct targets so seq 1..2 are pruned (min_available_seq == 3).
+            for idx in range(1, 5):
+                store.enqueue_delivery(_make_env(100 + idx, f"del-init-{idx}"), ["K0V4C"])
+
+            # Fresh observer starting at after_seq == 0 MUST see cursor_gap=True and operator echoed!
+            fresh = store.read_next_wake("K0V4C", after_seq=0)
+            self.assertTrue(fresh["cursor_gap"])
+            self.assertEqual(fresh["operator"], "K0V4C")
+            self.assertEqual(fresh["min_available_seq"], 3)
+
+            # Pinned-reader WAL quota: open a read transaction pinning the WAL, enforce physical DB+WAL+SHM <= quota.
+            wal_db = Path(tmp) / "pinned.sqlite3"
+            now_pin = [1_700_000_000.0]
+            probe = WebhookReceiverStore(wal_db, delivery_ttl_seconds=60, now_fn=lambda: now_pin[0])
+            with closing(probe._connect()) as conn:
+                page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+                page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+                base_bytes = probe._projected_db_bytes(conn)
+            quota = base_bytes + (page_count + 10) * (page_size + 24)
+            pinned_store = WebhookReceiverStore(wal_db, delivery_ttl_seconds=60, max_db_bytes=quota, now_fn=lambda: now_pin[0])
+
+            reader_conn = sqlite3.connect(str(wal_db), timeout=10.0)
+            try:
+                reader_conn.execute("BEGIN")
+                reader_conn.execute("SELECT COUNT(*) FROM wake_queue").fetchone()
+
+                hit_507 = False
+                for idx in range(40):
+                    try:
+                        pinned_store.enqueue_delivery(_make_env(200 + idx, f"del-pin-{idx}"), ["K0V4C", "TeodorDjelic"])
+                    except StorageQuotaExceededError:
+                        hit_507 = True
+                        break
+                    # Actual physical DB + WAL + SHM on disk must NEVER exceed max_db_bytes!
+                    self.assertLessEqual(pinned_store._db_total_bytes(), quota)
+                self.assertTrue(hit_507)
+                self.assertLessEqual(pinned_store._db_total_bytes(), quota)
+
+                # Even when TTL expires while reader still pins the WAL, pruning must NEVER push physical DB+WAL+SHM past quota!
+                now_pin[0] += 120.0
+                try:
+                    pinned_store.enqueue_delivery(_make_env(998, "del-pin-prune"), ["K0V4C", "TeodorDjelic"])
+                except StorageQuotaExceededError:
+                    pass
+                self.assertLessEqual(pinned_store._db_total_bytes(), quota)
+
+                # Verify HTTP 507 mapping through ReceiverHTTPServer!
+                srv = ReceiverHTTPServer(
+                    host="127.0.0.1",
+                    port=0,
+                    store=pinned_store,
+                    webhook_secret=secret,
+                    expected_repo="K0V4C/Erwin",
+                    operator_tokens={"K0V4C": TOK_K},
+                )
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    raw = _sample_issue_comment_payload(pr_number=999, comment_id=999)
+                    c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+                    c.request(
+                        "POST",
+                        "/webhook",
+                        body=raw,
+                        headers={
+                            "Content-Length": str(len(raw)),
+                            "X-Hub-Signature-256": sign_payload(secret, raw),
+                            "X-GitHub-Delivery": "del-http-507",
+                            "X-GitHub-Event": "issue_comment",
+                        },
+                    )
+                    self.assertEqual(c.getresponse().status, 507)
+                    c.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    t.join(timeout=5)
+            finally:
+                reader_conn.commit()
+                reader_conn.close()
+
+    def test_bounded_concurrency_503_slow_deadline_max_requests_ipv6_and_response_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WebhookReceiverStore(Path(tmp) / "conc.sqlite3")
+            secret = b"conc-secret"
+            tokens = {"K0V4C": TOK_K, "TeodorDjelic": TOK_T}
+            wait_entered = threading.Event()
+
+            # 1. Bounded concurrency (503) + slow-client absolute request deadline (408) + clean max_requests=2 exit!
+            srv = ReceiverHTTPServer(
+                host="127.0.0.1",
+                port=0,
+                store=store,
+                webhook_secret=secret,
+                expected_repo="K0V4C/Erwin",
+                operator_tokens=tokens,
+                max_concurrent_connections=2,
+                socket_timeout=0.5,
+                max_requests=2,
+                on_wait_enter=lambda _op: wait_entered.set(),
+            )
+            port = srv.server_address[1]
+            bounded_out: dict[str, int] = {}
+
+            def _run_bounded() -> None:
+                bounded_out["handled"] = srv.serve_bounded(duration_seconds=10.0)
+
+            st_thread = threading.Thread(target=_run_bounded, daemon=True)
+            st_thread.start()
+            try:
+                # Start 1 waiting reader (occupies 1 of 2 slots) and synchronize deterministically on wait_entered.
+                waiter_res: dict[str, Any] = {}
+                client_k = ReceiverPullClient(f"http://127.0.0.1:{port}", TOK_K)
+
+                def _waiter() -> None:
+                    waiter_res["data"] = client_k.poll_next(after_seq=0, wait_seconds=5.0, operator="K0V4C")
+
+                wt = threading.Thread(target=_waiter, daemon=True)
+                wt.start()
+                self.assertTrue(wait_entered.wait(timeout=5.0))
+
+                # Open 2nd connection as a slow partial client dripping headers -> occupies 2nd slot.
+                slow_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                slow_sock.sendall(b"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                # Wait briefly for accept so 3rd connection hits 503 too_many_connections!
+                got_503 = False
+                for _ in range(10):
+                    c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    try:
+                        c3.request("GET", "/wakes/next", headers={"Authorization": f"Bearer {TOK_T}"})
+                        resp3 = c3.getresponse()
+                        if resp3.status == 503:
+                            got_503 = True
+                            c3.close()
+                            break
+                        c3.close()
+                    except OSError:
+                        c3.close()
+                    time.sleep(0.03)
+                self.assertTrue(got_503, "Expected HTTP 503 when max_concurrent_connections=2 is saturated")
+
+                # Drip a header byte every 0.15s: absolute deadline (0.5s) MUST still terminate the slow client!
+                slow_resp = b""
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline:
+                    try:
+                        slow_sock.sendall(b"X-Drip: 1\r\n")
+                    except OSError:
+                        break
+                    slow_sock.settimeout(0.15)
+                    try:
+                        chunk = slow_sock.recv(1024)
+                        if chunk:
+                            slow_resp += chunk
+                            break
+                        if chunk == b"":
+                            break
+                    except socket.timeout:
+                        pass
+                slow_sock.close()
+                self.assertTrue(b"408" in slow_resp or b"429" in slow_resp or slow_resp == b"")
+
+                # Once slow client timed out, valid POST /webhook succeeds (200) and wakes the waiting reader!
+                # Because max_requests=2, BOTH the webhook 200 and the woken GET 200 must complete cleanly before serve_bounded exits!
+                raw = _sample_issue_comment_payload(pr_number=104, comment_id=888)
+                c_wh = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c_wh.request(
+                    "POST",
+                    "/webhook",
+                    body=raw,
+                    headers={
+                        "Content-Length": str(len(raw)),
+                        "X-Hub-Signature-256": sign_payload(secret, raw),
+                        "X-GitHub-Delivery": "del-after-slow",
+                        "X-GitHub-Event": "issue_comment",
+                    },
+                )
+                wh_resp = c_wh.getresponse()
+                self.assertEqual(wh_resp.status, 200)
+                self.assertEqual(json.loads(wh_resp.read().decode("utf-8"))["status"], "accepted")
+                c_wh.close()
+
+                wt.join(timeout=5.0)
+                self.assertFalse(wt.is_alive())
+                self.assertEqual(waiter_res["data"]["operator"], "K0V4C")
+                self.assertEqual(waiter_res["data"]["wake"]["delivery_id"], "del-after-slow")
+
+                st_thread.join(timeout=5.0)
+                self.assertFalse(st_thread.is_alive())
+                self.assertEqual(bounded_out.get("handled"), 2)
+            finally:
+                with srv._wake_cond:
+                    srv._stopping = True
+                    srv._wake_cond.notify_all()
+                st_thread.join(timeout=5.0)
+                srv.server_close()
+
+            # 2. Bounded ReceiverPullClient response size cap rejects oversized JSON!
+            srv_cap = ReceiverHTTPServer(
+                host="127.0.0.1",
+                port=0,
+                store=store,
+                webhook_secret=secret,
+                expected_repo="K0V4C/Erwin",
+                operator_tokens={"K0V4C": TOK_K},
+            )
+            t_cap = threading.Thread(target=srv_cap.serve_forever, daemon=True)
+            t_cap.start()
+            try:
+                tiny_client = ReceiverPullClient(
+                    f"http://127.0.0.1:{srv_cap.server_address[1]}",
+                    TOK_K,
+                    max_response_bytes=32,
+                )
+                with self.assertRaises(ReceiverClientError):
+                    tiny_client.poll_next(after_seq=0, operator="K0V4C")
+            finally:
+                srv_cap.shutdown()
+                srv_cap.server_close()
+                t_cap.join(timeout=5)
+
+            # 3. IPv6 loopback (::1) selects AF_INET6 and binds/serves cleanly where host supports IPv6!
+            if socket.has_ipv6:
+                try:
+                    srv6 = ReceiverHTTPServer(
+                        host="::1",
+                        port=0,
+                        store=store,
+                        webhook_secret=secret,
+                        expected_repo="K0V4C/Erwin",
+                        operator_tokens={"K0V4C": TOK_K},
+                    )
+                except OSError:
+                    pass
+                else:
+                    self.assertEqual(srv6.address_family, socket.AF_INET6)
+                    t6 = threading.Thread(target=srv6.serve_forever, daemon=True)
+                    t6.start()
+                    try:
+                        c6 = ReceiverPullClient(f"http://[::1]:{srv6.server_address[1]}", TOK_K)
+                        res6 = c6.poll_next(after_seq=0, operator="K0V4C")
+                        self.assertEqual(res6["operator"], "K0V4C")
+                    finally:
+                        srv6.shutdown()
+                        srv6.server_close()
+                        t6.join(timeout=5)
+
+    def test_existing_dir_never_mutated_unsafe_rejected_and_unknown_ace_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            unsafe_dir = Path(tmp) / "preexisting_unsafe"
+            unsafe_dir.mkdir()
+            if os.name == "posix":
+                os.chmod(unsafe_dir, 0o755)
+            elif os.name == "nt":
+                subprocess.run(["icacls", str(unsafe_dir), "/grant", "*S-1-1-0:(R)"], check=True, capture_output=True)
+
+            # Opening a store in a pre-existing unsafe directory MUST fail closed AND NEVER mutate its permissions!
+            with self.assertRaises(ValueError):
+                WebhookReceiverStore(unsafe_dir / "rx.sqlite3")
+            with self.assertRaises(ValueError):
+                validate_private_dir(unsafe_dir)
+
+            # Symlinked state directory MUST be rejected without following the link!
+            good_dir = Path(tmp) / "good_target"
+            prepare_private_dir(good_dir)
+            link_dir = Path(tmp) / "link_dir"
+            try:
+                link_dir.symlink_to(good_dir, target_is_directory=True)
+            except OSError:
+                pass
+            else:
+                with self.assertRaises(ValueError):
+                    prepare_private_dir(link_dir)
+
+            # On Windows, unknown/callback grant ACEs (e.g. AceType=9 ACCESS_ALLOWED_CALLBACK_ACE_TYPE) fail closed!
+            if os.name == "nt":
+                import ctypes
+                from factory.operator import receiver as rx_mod
+
+                fake_ace = rx_mod._WinAccessAllowedAce()
+                fake_ace.Header.AceType = 9  # ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+
+                def _fake_get_acl_info(_dacl, info_ptr, _sz, _cls):
+                    info_obj = ctypes.cast(info_ptr, ctypes.POINTER(rx_mod._WinAclSizeInfo)).contents
+                    info_obj.AceCount = 1
+                    return 1
+
+                def _fake_get_ace(_dacl, _idx, out_ptr):
+                    ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = ctypes.addressof(fake_ace)
+                    return 1
+
+                with (
+                    mock.patch.object(rx_mod._advapi32, "GetAclInformation", side_effect=_fake_get_acl_info),
+                    mock.patch.object(rx_mod._advapi32, "GetAce", side_effect=_fake_get_ace),
+                ):
+                    with self.assertRaises(ValueError):
+                        rx_mod._win_verify_dacl_entries(ctypes.c_void_p(1), Path(tmp) / "dummy")
+
+    def test_genuine_transport_deadlines_with_mocked_clock_and_fragmented_streams(self) -> None:
+        # 1. Server _DeadlineBufferedStream: fragmented 1-byte recv() loop must fail once total clock exceeds deadline!
+        now_box = [100.0]
+        timeouts_seen: list[float | None] = []
+        line_bytes = b"GET /wakes/next HTTP/1.1\r\n"
+        pos = [0]
+
+        def _frag_recv(_n: int) -> bytes:
+            now_box[0] += 0.2
+            if pos[0] >= len(line_bytes):
+                return b""
+            b = line_bytes[pos[0] : pos[0] + 1]
+            pos[0] += 1
+            return b
+
+        stream = _DeadlineBufferedStream(
+            _frag_recv,
+            timeouts_seen.append,
+            deadline=100.5,
+            clock=lambda: now_box[0],
+        )
+        with self.assertRaises(TimeoutError):
+            stream.readline(1024)
+        # Verify per-recv remaining timeout strictly shrank before timing out at 0.5s total!
+        self.assertGreaterEqual(len(timeouts_seen), 2)
+        self.assertGreater(timeouts_seen[0], timeouts_seen[1])
+
+        # 2. Server _DeadlineBufferedStream.read(): fragmented body exceeding total deadline raises TimeoutError!
+        now_box[0] = 200.0
+        body_pos = [0]
+
+        def _frag_body_recv(_n: int) -> bytes:
+            now_box[0] += 0.25
+            body_pos[0] += 1
+            return b"x"
+
+        body_stream = _DeadlineBufferedStream(
+            _frag_body_recv,
+            lambda _t: None,
+            deadline=200.6,
+            clock=lambda: now_box[0],
+        )
+        with self.assertRaises(TimeoutError):
+            body_stream.read(10)
+
+        # 3. Client ReceiverPullClient._read_bounded_response: fragmented read1() exceeding total deadline fails closed!
+        client_now = [300.0]
+        client = ReceiverPullClient("http://127.0.0.1:1", TOK_K, timeout_seconds=0.5, clock=lambda: client_now[0])
+
+        class _FragmentedResp:
+            def __init__(self) -> None:
+                self.fp = None
+
+            def read1(self, _n: int) -> bytes:
+                client_now[0] += 0.2
+                return b"{"
+
+        with self.assertRaises(ReceiverClientError):
+            client._read_bounded_response(_FragmentedResp(), deadline=300.5)
+
+    def test_concurrent_two_reader_wal_close_lifecycle_and_persistent_access_denied_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "concurrent_wal.sqlite3"
+            store = WebhookReceiverStore(db_path)
+            secret = b"wal-race-secret"
+            stop_readers = threading.Event()
+            errors: list[Exception] = []
+
+            def _reader(op: str) -> None:
+                seq = 0
+                while not stop_readers.is_set():
+                    try:
+                        res = store.read_next_wake(op, after_seq=seq)
+                        if res["wake"] is not None:
+                            seq = res["wake"]["seq"]
+                    except Exception as exc:  # pragma: no cover - asserted empty below
+                        errors.append(exc)
+                        return
+
+            readers = [
+                threading.Thread(target=_reader, args=("K0V4C",), daemon=True),
+                threading.Thread(target=_reader, args=("TeodorDjelic",), daemon=True),
+            ]
+            for rt in readers:
+                rt.start()
+            try:
+                # Enqueue 25 deliveries while two concurrent readers continuously open/close WAL connections!
+                for idx in range(1, 26):
+                    raw = _sample_issue_comment_payload(pr_number=300 + idx, comment_id=idx)
+                    st, _, env = validate_webhook_delivery(
+                        {
+                            "X-Hub-Signature-256": sign_payload(secret, raw),
+                            "X-GitHub-Delivery": f"del-wal-race-{idx}",
+                            "X-GitHub-Event": "issue_comment",
+                        },
+                        raw,
+                        secret=secret,
+                        expected_repo="K0V4C/Erwin",
+                    )
+                    self.assertEqual(st, 200)
+                    assert env is not None
+                    outcome, _ = store.enqueue_delivery(env, ["K0V4C", "TeodorDjelic"])
+                    self.assertEqual(outcome, "accepted")
+            finally:
+                stop_readers.set()
+                for rt in readers:
+                    rt.join(timeout=5)
+            self.assertEqual(errors, [])
+
+            # Deterministic Windows sidecar metadata tests: persistent ERROR_ACCESS_DENIED (5) MUST fail closed,
+            # while transient delete-pending (5 -> 2 ERROR_FILE_NOT_FOUND) returns False cleanly!
+            if os.name == "nt":
+                from factory.operator import receiver as rx_mod
+
+                sidecar = Path(tmp) / "fake.sqlite3-wal"
+                sidecar.write_bytes(b"wal")
+
+                # Persistent ERROR_ACCESS_DENIED (winerror 5) -> MUST fail closed (ValueError)!
+                with (
+                    mock.patch.object(rx_mod._kernel32, "CreateFileW", return_value=rx_mod._WIN_INVALID_HANDLE),
+                    mock.patch.object(rx_mod.ctypes, "get_last_error", return_value=5),
+                    mock.patch.object(rx_mod.time, "sleep", return_value=None),
+                ):
+                    with self.assertRaises(ValueError):
+                        validate_private_sidecar_if_present(sidecar)
+
+                # Transient STATUS_DELETE_PENDING (winerror 5 then 2 ERROR_FILE_NOT_FOUND) -> returns False cleanly!
+                err_seq = iter([5, 2])
+                with (
+                    mock.patch.object(rx_mod._kernel32, "CreateFileW", return_value=rx_mod._WIN_INVALID_HANDLE),
+                    mock.patch.object(rx_mod.ctypes, "get_last_error", side_effect=lambda: next(err_seq)),
+                    mock.patch.object(rx_mod.time, "sleep", return_value=None),
+                ):
+                    self.assertFalse(validate_private_sidecar_if_present(sidecar))
 
 
 if __name__ == "__main__":

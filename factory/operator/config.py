@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,8 +79,6 @@ class OperatorConfig:
     max_requests_per_pr: int = 30
     max_requests_per_tick: int = 120
     parking_labels: tuple[str, ...] = DEFAULT_PARKING_LABELS
-    receiver_bind_host: str = "127.0.0.1"
-    receiver_port: int = 0
     state_dir: Path = field(default_factory=lambda: Path("factory/jobs/operator/K0V4C"))
 
     def __post_init__(self) -> None:
@@ -164,9 +163,9 @@ def load_operator_config(
         raise ValueError(f"operator.min_target_read_interval_seconds must be >= 0, got {min_read_interval!r}")
 
     state_dir = (
-        Path(state_dir_override).resolve()
+        Path(os.path.abspath(str(state_dir_override)))
         if state_dir_override is not None
-        else (repo_root / "factory" / "jobs" / "operator" / me).resolve()
+        else (repo_root / "factory" / "jobs" / "operator" / me)
     )
 
     return OperatorConfig(
@@ -189,8 +188,6 @@ def load_operator_config(
         max_requests_per_pr=_positive_int_opt(op_raw, "max_requests_per_pr", 30),
         max_requests_per_tick=_positive_int_opt(op_raw, "max_requests_per_tick", 120),
         parking_labels=DEFAULT_PARKING_LABELS,
-        receiver_bind_host=str(op_raw.get("receiver_bind_host", "127.0.0.1")),
-        receiver_port=int(op_raw.get("receiver_port", 0)),
         state_dir=state_dir,
     )
 

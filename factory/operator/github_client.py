@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -14,15 +15,29 @@ OID_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _CLAIM_REF_RE = re.compile(r"^refs/heads/factory-claims/issue-(\d+)$")
 
 
+def _nested_get(obj: Any, *keys: str) -> Any:
+    """Safely traverse nested dicts, returning None if any intermediate value is not a dict."""
+    cur = obj
+    for key in keys:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+    return cur
+
+
 class CanonicalReadError(RuntimeError):
     """Raised when canonical reads fail, exhaust budgets, paginate invalidly, or drift mid-read."""
+
+
+class TickBudgetExhaustedError(CanonicalReadError):
+    """Raised specifically when max_requests_per_tick is reached so sweeps can checkpoint completed progress."""
 
 
 @dataclass(frozen=True)
 class CommentRecord:
     id: str
     database_id: int | None
-    author: str
+    author: str | None
     body: str
     created_at: str
 
@@ -30,7 +45,7 @@ class CommentRecord:
 @dataclass(frozen=True)
 class ReviewRecord:
     id: str
-    author: str
+    author: str | None
     state: str
     body: str
     commit_id: str | None
@@ -40,8 +55,8 @@ class ReviewRecord:
 @dataclass(frozen=True)
 class ReviewThreadComment:
     id: str
-    database_id: int
-    author: str
+    database_id: int | None
+    author: str | None
     body: str
     created_at: str
 
@@ -110,6 +125,7 @@ class PrBundle:
     commits: tuple[CommitAuthorRecord, ...] = ()
     linked_issue_numbers: tuple[int, ...] = ()
     linked_issue_authors: dict[int, str | None] = field(default_factory=dict)
+    linked_issue_refs: tuple[tuple[str, int, str | None], ...] = ()
     changed_files: tuple[str, ...] = ()
     review_decision: str | None = None
     required_check_names: tuple[str, ...] = ()
@@ -202,7 +218,7 @@ class SubprocessGitHubReadClient:
 
     def _consume_request(self) -> None:
         if self._tick_requests >= self.max_requests_per_tick:
-            raise CanonicalReadError(
+            raise TickBudgetExhaustedError(
                 f"Exceeded max_requests_per_tick budget ({self.max_requests_per_tick})"
             )
         if self._pr_requests is not None and self._pr_requests >= self.max_requests_per_pr:
@@ -238,6 +254,8 @@ class SubprocessGitHubReadClient:
             raise CanonicalReadError("Malformed JSON from gh") from exc
 
     def _graphql(self, query: str, **variables: Any) -> dict[str, Any]:
+        if not query.lstrip().startswith("query"):
+            raise CanonicalReadError("Read-only client refuses non-query GraphQL document")
         args = ["api", "graphql", "-f", f"query={query}"]
         for key, value in variables.items():
             if value is None:
@@ -253,11 +271,22 @@ class SubprocessGitHubReadClient:
             raise CanonicalReadError("Missing GraphQL data object")
         return payload
 
-    def _paginate_graphql(self, query: str, extractor, **base_vars: Any) -> list[dict[str, Any]]:
+    def _paginate_graphql(
+        self,
+        query: str,
+        extractor,
+        *,
+        initial_cursor: str | None = None,
+        max_pages: int | None = None,
+        **base_vars: Any,
+    ) -> list[dict[str, Any]]:
         nodes: list[dict[str, Any]] = []
         seen_cursors: set[str] = set()
-        cursor: str | None = None
-        for _ in range(self.max_pages_per_query):
+        cursor: str | None = initial_cursor
+        if cursor is not None:
+            seen_cursors.add(cursor)
+        limit = self.max_pages_per_query if max_pages is None else max_pages
+        for _ in range(limit):
             data = self._graphql(query, c=cursor, **base_vars)
             conn = extractor(data)
             if not isinstance(conn, dict):
@@ -361,41 +390,86 @@ class SubprocessGitHubReadClient:
             is_pull_request="pull_request" in item,
         )
 
-    def _fetch_pr_meta(self, pr_number: int) -> dict[str, Any]:
+    @staticmethod
+    def _optional_login(obj: Any, *, field_name: str, pr_number: int) -> str | None:
+        if obj is None:
+            return None
+        if not isinstance(obj, dict):
+            raise CanonicalReadError(f"Malformed {field_name} object on PR #{pr_number}")
+        login = obj.get("login")
+        if login is None:
+            return None
+        if not isinstance(login, str):
+            raise CanonicalReadError(f"Malformed {field_name}.login on PR #{pr_number}")
+        return login.strip() or None
+
+    def _fetch_pr_meta_and_labels(self, pr_number: int) -> tuple[dict[str, Any], tuple[str, ...]]:
         query = (
             "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){"
             "pullRequest(number:$n){number title body state isDraft isCrossRepository "
             "baseRefName baseRefOid headRefName headRefOid mergeable mergeStateStatus "
             "reviewDecision createdAt merged mergeCommit{oid} author{login} "
-            "headRepositoryOwner{login}}}}"
+            "headRepositoryOwner{login} "
+            "labels(first:100){pageInfo{hasNextPage endCursor}nodes{name}}}}}"
         )
         data = self._graphql(query, o=self.owner, r=self.name, n=pr_number)
-        pr = data.get("repository", {}).get("pullRequest")
-        if not isinstance(pr, dict) or not pr.get("headRefOid") or not pr.get("baseRefOid"):
+        pr = _nested_get(data, "repository", "pullRequest")
+        if (
+            not isinstance(pr, dict)
+            or not isinstance(pr.get("headRefOid"), str)
+            or not pr["headRefOid"]
+            or not isinstance(pr.get("baseRefOid"), str)
+            or not pr["baseRefOid"]
+        ):
             raise CanonicalReadError(f"Incomplete PR metadata for #{pr_number}")
-        head_owner = (pr.get("headRepositoryOwner") or {}).get("login")
-        if not isinstance(head_owner, str) or not head_owner.strip():
-            raise CanonicalReadError(f"Missing headRepositoryOwner on PR #{pr_number}")
-        return pr
+        for flag in ("isDraft", "isCrossRepository", "merged"):
+            if type(pr.get(flag)) is not bool:
+                raise CanonicalReadError(f"Missing or non-boolean {flag} on PR #{pr_number}")
+        # Validate headRepositoryOwner shape if present; None is allowed so observer records a per-PR hard hold.
+        self._optional_login(pr.get("headRepositoryOwner"), field_name="headRepositoryOwner", pr_number=pr_number)
+        self._optional_login(pr.get("author"), field_name="author", pr_number=pr_number)
 
-    def _fetch_pr_labels(self, pr_number: int) -> tuple[str, ...]:
-        labels_query = (
-            "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
-            "pullRequest(number:$n){labels(first:100,after:$c){pageInfo{hasNextPage endCursor}nodes{name}}}}}"
-        )
-        raw_labels = self._paginate_graphql(
-            labels_query,
-            lambda d: d.get("repository", {}).get("pullRequest", {}).get("labels"),
-            o=self.owner,
-            r=self.name,
-            n=pr_number,
-        )
+        labels_conn = pr.get("labels")
+        if not isinstance(labels_conn, dict):
+            raise CanonicalReadError(f"Missing labels connection on PR #{pr_number}")
+        first_nodes = labels_conn.get("nodes")
+        page_info = labels_conn.get("pageInfo")
+        if not isinstance(first_nodes, list) or not isinstance(page_info, dict):
+            raise CanonicalReadError(f"Malformed labels pageInfo/nodes on PR #{pr_number}")
+        has_next = page_info.get("hasNextPage")
+        if type(has_next) is not bool:
+            raise CanonicalReadError(f"Malformed labels hasNextPage on PR #{pr_number}")
+        raw_labels: list[dict[str, Any]] = []
+        for entry in first_nodes:
+            if not isinstance(entry, dict):
+                raise CanonicalReadError(f"Non-object label node on PR #{pr_number}")
+            raw_labels.append(entry)
+        if has_next:
+            next_cursor = page_info.get("endCursor")
+            if not isinstance(next_cursor, str) or not next_cursor:
+                raise CanonicalReadError(f"Missing labels endCursor on PR #{pr_number}")
+            labels_query = (
+                "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
+                "pullRequest(number:$n){labels(first:100,after:$c){pageInfo{hasNextPage endCursor}nodes{name}}}}}"
+            )
+            raw_labels.extend(
+                self._paginate_graphql(
+                    labels_query,
+                    lambda d: _nested_get(d, "repository", "pullRequest", "labels"),
+                    initial_cursor=next_cursor,
+                    max_pages=max(1, self.max_pages_per_query - 1),
+                    o=self.owner,
+                    r=self.name,
+                    n=pr_number,
+                )
+            )
         names = [str(n["name"]) for n in raw_labels if isinstance(n.get("name"), str) and n["name"]]
-        return tuple(sorted(set(names)))
+        return (pr, tuple(sorted(set(names))))
 
     def _fetch_required_checks(self, base_ref: str) -> tuple[tuple[str, ...], str]:
+        encoded_ref = urllib.parse.quote(base_ref, safe="")
         code, stdout, stderr = self._run_gh_read(
-            ["api", f"repos/{self.repo}/branches/{base_ref}/protection/required_status_checks"]
+            ["api", f"repos/{self.repo}/branches/{encoded_ref}/protection/required_status_checks"]
         )
         if code != 0:
             err = (stderr or "") + (stdout or "")
@@ -425,10 +499,10 @@ class SubprocessGitHubReadClient:
             meta.get("baseRefOid"),
             meta.get("baseRefName"),
             str(meta.get("state") or "").upper(),
-            bool(meta.get("isDraft")),
-            bool(meta.get("isCrossRepository")),
-            (meta.get("headRepositoryOwner") or {}).get("login"),
-            (meta.get("author") or {}).get("login"),
+            meta.get("isDraft"),
+            meta.get("isCrossRepository"),
+            _nested_get(meta, "headRepositoryOwner", "login"),
+            _nested_get(meta, "author", "login"),
             meta.get("reviewDecision"),
             labels,
         )
@@ -436,33 +510,34 @@ class SubprocessGitHubReadClient:
     def get_pr_bundle(self, pr_number: int) -> PrBundle:
         self._pr_requests = 0
         try:
-            meta_before = self._fetch_pr_meta(pr_number)
-            labels_before = self._fetch_pr_labels(pr_number)
+            meta_before, labels_before = self._fetch_pr_meta_and_labels(pr_number)
             head_sha = str(meta_before["headRefOid"])
             base_sha = str(meta_before["baseRefOid"])
             base_ref = str(meta_before.get("baseRefName") or "main")
 
+            # Use opaque node IDs (avoid GraphQL 32-bit databaseId overflow) and allow null/deleted authors.
             comments_query = (
                 "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
                 "pullRequest(number:$n){comments(first:100,after:$c){pageInfo{hasNextPage endCursor}"
-                "nodes{id databaseId body createdAt author{login}}}}}}"
+                "nodes{id body createdAt author{login}}}}}}"
             )
             raw_comments = self._paginate_graphql(
                 comments_query,
-                lambda d: d.get("repository", {}).get("pullRequest", {}).get("comments"),
+                lambda d: _nested_get(d, "repository", "pullRequest", "comments"),
                 o=self.owner,
                 r=self.name,
                 n=pr_number,
             )
             comments = []
             for c in raw_comments:
-                author = (c.get("author") or {}).get("login")
-                if not isinstance(author, str) or not author:
-                    raise CanonicalReadError(f"Missing author on PR #{pr_number} comment {c.get('id')}")
+                cid = c.get("id")
+                if not isinstance(cid, str) or not cid:
+                    raise CanonicalReadError(f"Missing id on PR #{pr_number} comment")
+                author = self._optional_login(c.get("author"), field_name="comment.author", pr_number=pr_number)
                 comments.append(
                     CommentRecord(
-                        id=str(c["id"]),
-                        database_id=c.get("databaseId"),
+                        id=cid,
+                        database_id=None,
                         author=author,
                         body=str(c.get("body") or ""),
                         created_at=str(c.get("createdAt") or ""),
@@ -476,23 +551,24 @@ class SubprocessGitHubReadClient:
             )
             raw_reviews = self._paginate_graphql(
                 reviews_query,
-                lambda d: d.get("repository", {}).get("pullRequest", {}).get("reviews"),
+                lambda d: _nested_get(d, "repository", "pullRequest", "reviews"),
                 o=self.owner,
                 r=self.name,
                 n=pr_number,
             )
             reviews = []
             for r in raw_reviews:
-                author = (r.get("author") or {}).get("login")
-                if not isinstance(author, str) or not author:
-                    raise CanonicalReadError(f"Missing author on PR #{pr_number} review {r.get('id')}")
+                rid = r.get("id")
+                if not isinstance(rid, str) or not rid:
+                    raise CanonicalReadError(f"Missing id on PR #{pr_number} review")
+                author = self._optional_login(r.get("author"), field_name="review.author", pr_number=pr_number)
                 reviews.append(
                     ReviewRecord(
-                        id=str(r["id"]),
+                        id=rid,
                         author=author,
                         state=str(r.get("state") or ""),
                         body=str(r.get("body") or ""),
-                        commit_id=(r.get("commit") or {}).get("oid"),
+                        commit_id=_nested_get(r, "commit", "oid"),
                         submitted_at=str(r.get("submittedAt") or ""),
                     )
                 )
@@ -501,47 +577,63 @@ class SubprocessGitHubReadClient:
                 "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
                 "pullRequest(number:$n){reviewThreads(first:100,after:$c){pageInfo{hasNextPage endCursor}"
                 "nodes{id isResolved isOutdated path line comments(first:100){pageInfo{hasNextPage endCursor}"
-                "nodes{id databaseId body createdAt author{login}}}}}}}}"
+                "nodes{id body createdAt author{login}}}}}}}}"
             )
             thread_comments_query = (
                 "query($tid:ID!,$c:String){node(id:$tid){... on PullRequestReviewThread{"
                 "comments(first:100,after:$c){pageInfo{hasNextPage endCursor}"
-                "nodes{id databaseId body createdAt author{login}}}}}}"
+                "nodes{id body createdAt author{login}}}}}}"
             )
             raw_threads = self._paginate_graphql(
                 threads_query,
-                lambda d: d.get("repository", {}).get("pullRequest", {}).get("reviewThreads"),
+                lambda d: _nested_get(d, "repository", "pullRequest", "reviewThreads"),
                 o=self.owner,
                 r=self.name,
                 n=pr_number,
             )
             review_threads: list[ReviewThreadRecord] = []
             for t in raw_threads:
-                tid = str(t.get("id") or "")
-                c_conn = t.get("comments") if isinstance(t.get("comments"), dict) else {}
-                c_nodes = list(c_conn.get("nodes") or [])
-                c_page = c_conn.get("pageInfo") if isinstance(c_conn.get("pageInfo"), dict) else {}
+                tid = t.get("id")
+                if not isinstance(tid, str) or not tid:
+                    raise CanonicalReadError(f"Missing id on PR #{pr_number} reviewThread")
+                if type(t.get("isResolved")) is not bool or type(t.get("isOutdated")) is not bool:
+                    raise CanonicalReadError(f"Missing boolean isResolved/isOutdated on PR #{pr_number} thread {tid}")
+                c_conn = t.get("comments")
+                if not isinstance(c_conn, dict):
+                    raise CanonicalReadError(f"Missing comments connection on PR #{pr_number} thread {tid}")
+                c_nodes_raw = c_conn.get("nodes")
+                c_page = c_conn.get("pageInfo")
+                if not isinstance(c_nodes_raw, list) or not isinstance(c_page, dict):
+                    raise CanonicalReadError(f"Malformed thread comments nodes/pageInfo on PR #{pr_number} thread {tid}")
                 c_has_next = c_page.get("hasNextPage")
-                if c_has_next is not None and type(c_has_next) is not bool:
-                    raise CanonicalReadError(f"Malformed thread comments hasNextPage on PR #{pr_number}")
+                if type(c_has_next) is not bool:
+                    raise CanonicalReadError(f"Missing or non-boolean thread comments hasNextPage on PR #{pr_number}")
+                c_nodes = list(c_nodes_raw)
                 if c_has_next:
-                    c_nodes = self._paginate_graphql(
-                        thread_comments_query,
-                        lambda d: d.get("node", {}).get("comments"),
-                        tid=tid,
+                    next_cursor = c_page.get("endCursor")
+                    if not isinstance(next_cursor, str) or not next_cursor:
+                        raise CanonicalReadError(f"Missing thread comments endCursor on PR #{pr_number} thread {tid}")
+                    c_nodes.extend(
+                        self._paginate_graphql(
+                            thread_comments_query,
+                            lambda d: _nested_get(d, "node", "comments"),
+                            initial_cursor=next_cursor,
+                            max_pages=max(1, self.max_pages_per_query - 1),
+                            tid=tid,
+                        )
                     )
                 parsed_tc: list[ReviewThreadComment] = []
                 for tc in c_nodes:
                     if not isinstance(tc, dict):
                         raise CanonicalReadError(f"Non-object thread comment on PR #{pr_number}")
-                    tc_author = (tc.get("author") or {}).get("login")
-                    db_id = tc.get("databaseId")
-                    if not isinstance(tc_author, str) or not tc_author or type(db_id) is not int:
-                        raise CanonicalReadError(f"Missing author/databaseId on PR #{pr_number} thread {tid}")
+                    tc_id = tc.get("id")
+                    if not isinstance(tc_id, str) or not tc_id:
+                        raise CanonicalReadError(f"Missing id on PR #{pr_number} thread {tid} comment")
+                    tc_author = self._optional_login(tc.get("author"), field_name="threadComment.author", pr_number=pr_number)
                     parsed_tc.append(
                         ReviewThreadComment(
-                            id=str(tc["id"]),
-                            database_id=db_id,
+                            id=tc_id,
+                            database_id=None,
                             author=tc_author,
                             body=str(tc.get("body") or ""),
                             created_at=str(tc.get("createdAt") or ""),
@@ -550,8 +642,8 @@ class SubprocessGitHubReadClient:
                 review_threads.append(
                     ReviewThreadRecord(
                         id=tid,
-                        is_resolved=bool(t.get("isResolved")),
-                        is_outdated=bool(t.get("isOutdated")),
+                        is_resolved=t["isResolved"],
+                        is_outdated=t["isOutdated"],
                         path=str(t.get("path") or ""),
                         line=t.get("line") if type(t.get("line")) is int else None,
                         comments=tuple(parsed_tc),
@@ -565,26 +657,23 @@ class SubprocessGitHubReadClient:
             )
             raw_commits = self._paginate_graphql(
                 commits_query,
-                lambda d: d.get("repository", {}).get("pullRequest", {}).get("commits"),
+                lambda d: _nested_get(d, "repository", "pullRequest", "commits"),
                 o=self.owner,
                 r=self.name,
                 n=pr_number,
             )
-            if not raw_commits:
-                raise CanonicalReadError(f"PR #{pr_number} returned empty commits list; failing closed")
             commits: list[CommitAuthorRecord] = []
             for entry in raw_commits:
-                c_obj = entry.get("commit") if isinstance(entry.get("commit"), dict) else {}
-                oid = c_obj.get("oid")
-                if not isinstance(oid, str) or not oid:
+                c_obj = entry.get("commit")
+                if not isinstance(c_obj, dict) or not isinstance(c_obj.get("oid"), str) or not c_obj["oid"]:
                     raise CanonicalReadError(f"Malformed commit entry on PR #{pr_number}")
-                a_user = (c_obj.get("author") or {}).get("user") or {}
-                cm_user = (c_obj.get("committer") or {}).get("user") or {}
+                a_login = _nested_get(c_obj, "author", "user", "login")
+                cm_login = _nested_get(c_obj, "committer", "user", "login")
                 commits.append(
                     CommitAuthorRecord(
-                        sha=oid,
-                        author_login=a_user.get("login") if isinstance(a_user.get("login"), str) else None,
-                        committer_login=cm_user.get("login") if isinstance(cm_user.get("login"), str) else None,
+                        sha=c_obj["oid"],
+                        author_login=a_login if isinstance(a_login, str) else None,
+                        committer_login=cm_login if isinstance(cm_login, str) else None,
                         message=str(c_obj.get("message") or ""),
                     )
                 )
@@ -592,23 +681,28 @@ class SubprocessGitHubReadClient:
             closing_query = (
                 "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
                 "pullRequest(number:$n){closingIssuesReferences(first:100,after:$c){"
-                "pageInfo{hasNextPage endCursor}nodes{number author{login}}}}}}"
+                "pageInfo{hasNextPage endCursor}nodes{number repository{nameWithOwner} author{login}}}}}}"
             )
             raw_closing = self._paginate_graphql(
                 closing_query,
-                lambda d: d.get("repository", {}).get("pullRequest", {}).get("closingIssuesReferences"),
+                lambda d: _nested_get(d, "repository", "pullRequest", "closingIssuesReferences"),
                 o=self.owner,
                 r=self.name,
                 n=pr_number,
             )
             linked_nums: list[int] = []
             linked_authors: dict[int, str | None] = {}
+            linked_refs: list[tuple[str, int, str | None]] = []
             for ref in raw_closing:
                 num = ref.get("number")
-                if type(num) is not int:
+                repo_name = _nested_get(ref, "repository", "nameWithOwner")
+                if type(num) is not int or not isinstance(repo_name, str) or not repo_name.strip():
                     raise CanonicalReadError(f"Malformed closingIssuesReferences on PR #{pr_number}")
-                linked_nums.append(num)
-                linked_authors[num] = (ref.get("author") or {}).get("login")
+                ref_author = self._optional_login(ref.get("author"), field_name="closingIssue.author", pr_number=pr_number)
+                linked_refs.append((repo_name.strip(), num, ref_author))
+                if repo_name.strip().lower() == self.repo.lower():
+                    linked_nums.append(num)
+                    linked_authors[num] = ref_author
 
             # statusCheckRollup may legitimately be null when no checks have run on the commit.
             checks_query = (
@@ -619,7 +713,7 @@ class SubprocessGitHubReadClient:
             )
 
             def _extract_checks_conn(d: dict[str, Any]) -> dict[str, Any] | None:
-                obj = d.get("repository", {}).get("object")
+                obj = _nested_get(d, "repository", "object")
                 if not isinstance(obj, dict) or obj.get("oid") != head_sha:
                     return None
                 rollup = obj.get("statusCheckRollup")
@@ -659,26 +753,10 @@ class SubprocessGitHubReadClient:
                         )
                     )
 
-            files_query = (
-                "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
-                "pullRequest(number:$n){files(first:100,after:$c){pageInfo{hasNextPage endCursor}nodes{path}}}}}"
-            )
-            raw_files = self._paginate_graphql(
-                files_query,
-                lambda d: d.get("repository", {}).get("pullRequest", {}).get("files"),
-                o=self.owner,
-                r=self.name,
-                n=pr_number,
-            )
-            changed_files = tuple(
-                str(f["path"]) for f in raw_files if isinstance(f.get("path"), str) and f["path"]
-            )
-
             required_check_names, required_checks_status = self._fetch_required_checks(base_ref)
 
             # Re-read metadata + labels to verify zero drift across ALL safety-relevant fields!
-            meta_after = self._fetch_pr_meta(pr_number)
-            labels_after = self._fetch_pr_labels(pr_number)
+            meta_after, labels_after = self._fetch_pr_meta_and_labels(pr_number)
             if self._safety_snapshot(meta_before, labels_before) != self._safety_snapshot(meta_after, labels_after):
                 raise CanonicalReadError(f"PR #{pr_number} safety-relevant metadata drifted mid-read")
 
@@ -687,11 +765,11 @@ class SubprocessGitHubReadClient:
                 number=pr_number,
                 title=str(meta_before.get("title") or ""),
                 body=str(meta_before.get("body") or ""),
-                author=(meta_before.get("author") or {}).get("login"),
+                author=_nested_get(meta_before, "author", "login"),
                 state=str(meta_before.get("state") or "OPEN").upper(),
-                is_draft=bool(meta_before.get("isDraft")),
-                is_cross_repository=bool(meta_before.get("isCrossRepository")),
-                head_repository_owner=(meta_before.get("headRepositoryOwner") or {}).get("login"),
+                is_draft=meta_before["isDraft"],
+                is_cross_repository=meta_before["isCrossRepository"],
+                head_repository_owner=_nested_get(meta_before, "headRepositoryOwner", "login"),
                 base_ref=base_ref,
                 base_sha=base_sha,
                 head_ref=str(meta_before.get("headRefName") or ""),
@@ -707,12 +785,13 @@ class SubprocessGitHubReadClient:
                 commits=tuple(commits),
                 linked_issue_numbers=tuple(linked_nums),
                 linked_issue_authors=linked_authors,
-                changed_files=changed_files,
+                linked_issue_refs=tuple(linked_refs),
+                changed_files=(),
                 review_decision=str(raw_decision) if isinstance(raw_decision, str) and raw_decision else None,
                 required_check_names=required_check_names,
                 required_checks_status=required_checks_status,
-                merged=bool(meta_before.get("merged")),
-                merge_commit_sha=(meta_before.get("mergeCommit") or {}).get("oid"),
+                merged=meta_before["merged"],
+                merge_commit_sha=_nested_get(meta_before, "mergeCommit", "oid"),
             )
         finally:
             self._pr_requests = None

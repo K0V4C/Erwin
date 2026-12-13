@@ -25,6 +25,7 @@ _BLOCKQUOTE_OPEN_RE = re.compile(r"^ {0,3}>")
 _INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _PARA_BREAK_RE = re.compile(r"(\n[ \t]*\n)")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 # Non-whitespace sentinel replaces inline code spans so "`note` <!-- erwin: Re: ID -->" is never standalone.
 _CODE_SPAN_SENTINEL = "\x00"
 
@@ -67,8 +68,13 @@ def _strip_paragraph_code_spans(para: str) -> str:
     return "".join(out)
 
 
-def strip_non_authoritative_markdown(body: str) -> str:
-    """Normalize CRLF and strip fences, blockquotes (+ lazy continuations), indented code, and code spans."""
+def strip_non_authoritative_markdown(
+    body: str,
+    *,
+    strip_code_spans: bool = True,
+    strip_html_comments: bool = False,
+) -> str:
+    """Normalize CRLF and strip fences, blockquotes (+ lazy continuations), indented code, and optional spans/HTML comments."""
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
     kept_lines: list[str] = []
     fence_char: str | None = None
@@ -110,6 +116,10 @@ def strip_non_authoritative_markdown(body: str) -> str:
         kept_lines.append(line)
 
     joined = "\n".join(kept_lines)
+    if strip_html_comments:
+        joined = _HTML_COMMENT_RE.sub("", joined)
+    if not strip_code_spans:
+        return joined
     parts = _PARA_BREAK_RE.split(joined)
     return "".join(
         part if i % 2 == 1 else _strip_paragraph_code_spans(part)
@@ -151,6 +161,7 @@ class ReconciledTarget:
     answered_by_id: str | None = None
     root_comment_database_id: int | None = None
     blocker_status: str = "none"  # "none" | "open_blocker" | "awaiting_peer_acceptance"
+    latest_peer_comment_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -217,6 +228,7 @@ def reconcile_comment_targets(
                 answered=matched_reply_id is not None,
                 answered_by_id=matched_reply_id,
                 blocker_status=blocker_status,
+                latest_peer_comment_id=c.id,
             )
         )
 
@@ -246,6 +258,7 @@ def reconcile_comment_targets(
                 answered=matched_reply_id is not None,
                 answered_by_id=matched_reply_id,
                 blocker_status=blocker_status,
+                latest_peer_comment_id=r.id,
             )
         )
 
@@ -288,6 +301,7 @@ def reconcile_comment_targets(
                 answered_by_id=matched_reply_id,
                 root_comment_database_id=root_db_id,
                 blocker_status=blocker_status,
+                latest_peer_comment_id=thread.comments[latest_peer_idx].id,
             )
         )
 

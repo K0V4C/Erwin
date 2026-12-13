@@ -5,8 +5,10 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import uuid
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -32,9 +34,19 @@ from factory.operator.github_client import (
     GitHubReadClient,
     IssueRecord,
     PrBundle,
+    SubprocessGitHubReadClient,
+    TickBudgetExhaustedError,
     read_remote_claims,
 )
-from factory.operator.receiver import ReceiverPullClient
+from factory.operator.receiver import (
+    SHA_RE,
+    ReceiverClientError,
+    ReceiverPullClient,
+    ensure_private_file,
+    prepare_private_dir,
+    validate_private_file,
+    validate_private_sidecar_if_present,
+)
 
 CLAIM_MARKER_RE = re.compile(r"<!--\s*erwin-claim:([0-9a-f]{40}(?:[0-9a-f]{24})?)\s*-->")
 CO_AUTHOR_RE = re.compile(r"(?im)^\s*Co-authored-by:\s*(.+)$")
@@ -55,7 +67,8 @@ REQUIRED_COST_DIMENSIONS = (
     "AI Factory Spend",
 )
 _COST_SECTION_HEADING_RE = re.compile(r"(?im)^##[ \t]+Cost Impact[ \t]*$")
-_NEXT_H2_RE = re.compile(r"(?m)^##[ \t]+")
+_NEXT_H1_OR_H2_RE = re.compile(r"(?m)^#{1,2}[ \t]+")
+_VALID_TARGET_KINDS = frozenset({"pr", "issue", "commit"})
 
 
 def _parse_iso_utc(ts: str) -> dt.datetime:
@@ -148,10 +161,17 @@ def evaluate_trust_and_holds(
     if "suspicious" in pr.labels or "external-contribution" in pr.labels:
         hold_reasons.append("PR carries prior external-risk label")
 
-    for issue_num in pr.linked_issue_numbers:
-        issue_author = pr.linked_issue_authors.get(issue_num)
-        if normalize_owner(issue_author, owners) is None:
-            hold_reasons.append(f"linked closing issue #{issue_num} authored by non-owner {issue_author!r}")
+    if pr.linked_issue_refs:
+        for repo_name, issue_num, issue_author in pr.linked_issue_refs:
+            if normalize_owner(issue_author, owners) is None:
+                hold_reasons.append(
+                    f"linked closing issue {repo_name}#{issue_num} authored by non-owner {issue_author!r}"
+                )
+    else:
+        for issue_num in pr.linked_issue_numbers:
+            issue_author = pr.linked_issue_authors.get(issue_num)
+            if normalize_owner(issue_author, owners) is None:
+                hold_reasons.append(f"linked closing issue #{issue_num} authored by non-owner {issue_author!r}")
 
     if not pr.commits:
         hold_reasons.append("PR has no verifiable commits")
@@ -254,20 +274,6 @@ def evaluate_ci_terminal_pass(
     )
 
 
-def _extract_cost_impact_section(raw_body: str) -> tuple[str | None, str | None]:
-    """Strip non-authoritative Markdown and extract the single ## Cost Impact section."""
-    cleaned = strip_non_authoritative_markdown(raw_body or "")
-    matches = list(_COST_SECTION_HEADING_RE.finditer(cleaned))
-    if not matches:
-        return (None, "missing '## Cost Impact' section")
-    if len(matches) > 1:
-        return (None, "duplicate '## Cost Impact' sections")
-    start = matches[0].end()
-    next_h2 = _NEXT_H2_RE.search(cleaned, start)
-    end = next_h2.start() if next_h2 else len(cleaned)
-    return (cleaned[start:end], None)
-
-
 def _strip_single_backticks(raw: str) -> str:
     s = raw.strip()
     if len(s) >= 2 and s[0] == "`" and s[-1] == "`" and "`" not in s[1:-1]:
@@ -276,39 +282,13 @@ def _strip_single_backticks(raw: str) -> str:
 
 
 def parse_cost_impact(pr_body: str) -> CostImpactCheck:
-    """Strictly parse only the ## Cost Impact section (plain or bold labels, exact risk value, 6 dims + AI Factory Spend)."""
-    # Preserve raw text inside the section for backtick-wrapped risk values by stripping only fences/blockquotes/indented code,
-    # not inline backticks inside values; out-of-section examples are ignored because we slice strictly to ## Cost Impact.
-    normalized = (pr_body or "").replace("\r\n", "\n").replace("\r", "\n")
-    # Remove fenced blocks, blockquotes, and indented code lines first without stripping inline backticks in values.
-    kept_lines: list[str] = []
-    fence_char: str | None = None
-    fence_len = 0
-    in_bq = False
-    for line in normalized.split("\n"):
-        if fence_char is not None:
-            cm = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", line)
-            if cm and cm.group(1)[0] == fence_char and len(cm.group(1)) >= fence_len:
-                fence_char = None
-                fence_len = 0
-            continue
-        if not line.strip():
-            in_bq = False
-            kept_lines.append(line)
-            continue
-        if re.match(r"^ {0,3}>", line):
-            in_bq = True
-            continue
-        om = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
-        if om and (om.group(1)[0] == "~" or "`" not in om.group(2)):
-            in_bq = False
-            fence_char = om.group(1)[0]
-            fence_len = len(om.group(1))
-            continue
-        if in_bq or re.match(r"^(?: {4,}|\t)", line):
-            continue
-        kept_lines.append(line)
-    structural = "\n".join(kept_lines)
+    """Strictly parse only the visible ## Cost Impact section (plain or bold labels, exact risk value, 6 dims + AI Factory Spend)."""
+    # Strip fences, blockquotes (+ lazy continuations), indented code, and hidden HTML comments while keeping inline backticks.
+    structural = strip_non_authoritative_markdown(
+        pr_body or "",
+        strip_code_spans=False,
+        strip_html_comments=True,
+    )
 
     matches = list(_COST_SECTION_HEADING_RE.finditer(structural))
     if not matches:
@@ -316,15 +296,17 @@ def parse_cost_impact(pr_body: str) -> CostImpactCheck:
     if len(matches) > 1:
         return CostImpactCheck(False, None, False, ("duplicate '## Cost Impact' sections",))
     start = matches[0].end()
-    next_h2 = _NEXT_H2_RE.search(structural, start)
-    section = structural[start : (next_h2.start() if next_h2 else len(structural))]
+    next_heading = _NEXT_H1_OR_H2_RE.search(structural, start)
+    section = structural[start : (next_heading.start() if next_heading else len(structural))]
 
-    # Match plain or bold entry lines: `- **Label:** value` or `- Label: value` or `Label: value`
-    entry_re = re.compile(r"(?m)^[ \t]*(?:[-*][ \t]+)?(?:\*\*([^*\n:]+):\*\*|([^*\n:]+):)[ \t]*(.*)$")
+    # Match plain or bold entry lines: `- **Label:** value`, `- **Label**: value`, or `- Label: value`
+    entry_re = re.compile(
+        r"(?m)^[ \t]*(?:[-*][ \t]+)?(?:\*\*([^*\n:]+):\*\*|\*\*([^*\n:]+)\*\*:|([^*\n:]+):)[ \t]*(.*)$"
+    )
     entries: dict[str, list[str]] = {}
     for m in entry_re.finditer(section):
-        label = (m.group(1) or m.group(2) or "").strip()
-        value = (m.group(3) or "").strip()
+        label = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        value = (m.group(4) or "").strip()
         entries.setdefault(label.lower(), []).append(value)
 
     risk_vals = entries.get("cost-spike risk", [])
@@ -368,15 +350,56 @@ def parse_cost_impact(pr_body: str) -> CostImpactCheck:
     return CostImpactCheck(True, risk_clean, True)
 
 
+_UNSET: Any = object()
+
+
 class ObserverStore:
-    """Per-observer local SQLite WAL store for cursor, last_sweep_at, debounce, and stop sentinel."""
+    """Per-observer local SQLite WAL store for cursor, last_sweep_at, debounce, resumable sweeps, and stop sentinel."""
 
     def __init__(self, state_dir: Path) -> None:
-        self.state_dir = Path(state_dir).resolve()
+        self.state_dir = Path(os.path.abspath(str(state_dir)))
         self.db_path = self.state_dir / "observer.sqlite3"
         self.stop_sentinel_path = self.state_dir / "stop.sentinel"
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        prepare_private_dir(self.state_dir)
+        existed = self._validate_existing_db_files()
         self._init_db()
+        self._harden_newly_created_db_files(existed)
+
+    def _validate_existing_db_files(self, *, runtime: bool = False) -> set[str]:
+        existed: set[str] = set()
+        if os.path.lexists(self.db_path):
+            validate_private_file(self.db_path)
+            existed.add("")
+        for suffix in ("-wal", "-shm"):
+            p = Path(str(self.db_path) + suffix)
+            if runtime:
+                if validate_private_sidecar_if_present(p):
+                    existed.add(suffix)
+            elif os.path.lexists(p):
+                validate_private_file(p)
+                existed.add(suffix)
+        return existed
+
+    def _harden_newly_created_db_files(self, existed_before: set[str]) -> None:
+        if os.path.lexists(self.db_path):
+            if "" in existed_before:
+                validate_private_file(self.db_path)
+            else:
+                ensure_private_file(self.db_path)
+        for suffix in ("-wal", "-shm"):
+            p = Path(str(self.db_path) + suffix)
+            if not os.path.lexists(p):
+                continue
+            if os.name == "nt":
+                validate_private_sidecar_if_present(p)
+            elif suffix in existed_before:
+                validate_private_sidecar_if_present(p)
+            else:
+                try:
+                    ensure_private_file(p)
+                except (FileNotFoundError, ValueError):
+                    if os.path.lexists(p):
+                        raise
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
@@ -403,6 +426,25 @@ class ObserverStore:
                     last_head_sha TEXT,
                     last_read_at TEXT NOT NULL,
                     canonical_fingerprint TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS target_failures (
+                    dedup_key TEXT PRIMARY KEY,
+                    failed_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS observation_runs (
+                    run_id TEXT PRIMARY KEY,
+                    committed_at TEXT NOT NULL,
+                    after_seq INTEGER NOT NULL,
+                    observations_json TEXT NOT NULL,
+                    flushed INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -470,6 +512,79 @@ class ObserverStore:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_pending_sweep(self) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'pending_sweep'").fetchone()
+            if not row:
+                return None
+            try:
+                parsed = json.loads(str(row["value"]))
+            except ValueError:
+                return None
+            return parsed if isinstance(parsed, dict) else None
+
+    def get_target_failure(self, dedup_key: str) -> str | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT failed_at FROM target_failures WHERE dedup_key = ?",
+                (dedup_key,),
+            ).fetchone()
+            return str(row["failed_at"]) if row else None
+
+    def record_target_failure(self, dedup_key: str, failed_at: str) -> None:
+        if not dedup_key:
+            return
+        existed = self._validate_existing_db_files(runtime=True)
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO target_failures (dedup_key, failed_at) VALUES (?, ?) "
+                "ON CONFLICT(dedup_key) DO UPDATE SET failed_at = excluded.failed_at",
+                (dedup_key, failed_at),
+            )
+            conn.commit()
+        self._harden_newly_created_db_files(existed)
+
+    def get_unflushed_runs(self) -> list[tuple[str, list[dict[str, Any]]]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT run_id, observations_json FROM observation_runs WHERE flushed = 0 ORDER BY rowid ASC"
+            ).fetchall()
+            out: list[tuple[str, list[dict[str, Any]]]] = []
+            for r in rows:
+                try:
+                    obs = json.loads(str(r["observations_json"]))
+                except ValueError:
+                    obs = []
+                if isinstance(obs, list):
+                    out.append((str(r["run_id"]), obs))
+            return out
+
+    def mark_runs_flushed(self, run_ids: Iterable[str]) -> None:
+        ids = [rid for rid in run_ids if rid]
+        if not ids:
+            return
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for rid in ids:
+                    conn.execute("UPDATE observation_runs SET flushed = 1 WHERE run_id = ?", (rid,))
+                # Keep bounded history of flushed runs (last 32) so observer DB stays small.
+                conn.execute(
+                    """
+                    DELETE FROM observation_runs
+                    WHERE flushed = 1 AND run_id NOT IN (
+                        SELECT run_id FROM observation_runs
+                        WHERE flushed = 1
+                        ORDER BY rowid DESC
+                        LIMIT 32
+                    )
+                    """
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
     def commit_progress(
         self,
         *,
@@ -478,8 +593,14 @@ class ObserverStore:
         receiver_generation: str | None = None,
         last_sweep_at: str | None = None,
         target_updates: list[dict[str, Any]] | None = None,
-    ) -> None:
-        """Atomically CAS-persist observer cursor, receiver generation, sweep timestamp, and target fingerprints."""
+        pending_sweep: Any = _UNSET,
+        clear_failure_keys: Iterable[str] = (),
+        observations_to_persist: list[dict[str, Any]] | None = None,
+        committed_at: str | None = None,
+    ) -> str | None:
+        """Atomically CAS-persist observer cursor, generation, sweep state, fingerprints, and recoverable observations."""
+        run_id: str | None = None
+        existed = self._validate_existing_db_files(runtime=True)
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -507,6 +628,15 @@ class ObserverStore:
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                         (last_sweep_at,),
                     )
+                if pending_sweep is not _UNSET:
+                    if pending_sweep is None:
+                        conn.execute("DELETE FROM meta WHERE key = 'pending_sweep'")
+                    else:
+                        conn.execute(
+                            "INSERT INTO meta (key, value) VALUES ('pending_sweep', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (json.dumps(pending_sweep, sort_keys=True),),
+                        )
                 for upd in target_updates or ():
                     conn.execute(
                         """
@@ -527,10 +657,31 @@ class ObserverStore:
                             upd["canonical_fingerprint"],
                         ),
                     )
+                for fkey in clear_failure_keys:
+                    if fkey:
+                        conn.execute("DELETE FROM target_failures WHERE dedup_key = ?", (fkey,))
+                if observations_to_persist:
+                    run_id = uuid.uuid4().hex
+                    eff_seq = after_seq if after_seq is not None else cur_seq
+                    conn.execute(
+                        """
+                        INSERT INTO observation_runs (
+                            run_id, committed_at, after_seq, observations_json, flushed
+                        ) VALUES (?, ?, ?, ?, 0)
+                        """,
+                        (
+                            run_id,
+                            committed_at or utc_now(),
+                            eff_seq,
+                            json.dumps(observations_to_persist, sort_keys=True),
+                        ),
+                    )
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
+        self._harden_newly_created_db_files(existed)
+        return run_id
 
     def write_stop_sentinel(self, reason: str = "operator_stop") -> Path:
         atomic_write_json(self.stop_sentinel_path, {"stop": True, "reason": reason, "requested_at": utc_now()})
@@ -565,6 +716,15 @@ class ShadowObserver:
         self._claims_reader = claims_reader or (
             lambda: read_remote_claims(config.repo_root, remote=remote, git_executable=git_executable)
         )
+        self._pending_flush_run_ids: list[str] = []
+
+    def ack_flushed_runs(self) -> None:
+        """Mark observations from the last observe() call as durably flushed to stdout."""
+        if not self._pending_flush_run_ids:
+            return
+        store = self.store or ObserverStore(self.config.state_dir)
+        store.mark_runs_flushed(self._pending_flush_run_ids)
+        self._pending_flush_run_ids = []
 
     def _now(self) -> dt.datetime:
         return self._clock().astimezone(dt.timezone.utc)
@@ -592,7 +752,13 @@ class ShadowObserver:
         cost = parse_cost_impact(pr.body)
         rec_me = reconcile_comment_targets(pr, self.config.operator, self.config.trusted_owners)
         body_claim = extract_claim_sha(pr.body)
-        linked_claim_sha = next((claims[n] for n in pr.linked_issue_numbers if n in claims), None)
+        if pr.linked_issue_refs:
+            local_linked = [
+                num for repo_name, num, _ in pr.linked_issue_refs if repo_name.lower() == self.config.repo.lower()
+            ]
+        else:
+            local_linked = list(pr.linked_issue_numbers)
+        linked_claim_sha = next((claims[n] for n in local_linked if n in claims), None)
         pr_author = normalize_owner(pr.author, self.config.trusted_owners)
 
         holds: list[str] = []
@@ -667,7 +833,13 @@ class ShadowObserver:
                 "ci_passed": ci.passed,
                 "cost_valid": cost.valid,
                 "cost_risk": cost.risk_level,
-                "unanswered": sorted(rec_me.unanswered_target_ids),
+                # Include latest peer comment ID on each unanswered target so a second comment on an
+                # already-open inline thread changes the fingerprint without leaking node IDs to summaries.
+                "unanswered": sorted(
+                    f"{t.target_id}:{t.latest_peer_comment_id or t.target_id}"
+                    for t in rec_me.targets
+                    if not t.answered
+                ),
                 "outsider_comments": list(trust.outsider_comment_ids),
                 "claim": linked_claim_sha or body_claim,
             }
@@ -737,6 +909,163 @@ class ShadowObserver:
         elapsed = (now - _parse_iso_utc(last_sweep_at)).total_seconds()
         return elapsed >= float(self.config.reconcile_interval_seconds)
 
+    @staticmethod
+    def _make_no_change_obs(obs: dict[str, Any]) -> dict[str, Any]:
+        kind = obs["target_kind"]
+        num = obs["number"]
+        head_sha = obs.get("head_sha")
+        if kind == "pr":
+            short_sha = str(head_sha)[:7] if head_sha else "unknown"
+            summary = (
+                f"PR #{num} ({short_sha}): no change since last observation. "
+                "Shadow only — no GitHub reply, review, or merge performed."
+            )
+        else:
+            summary = (
+                f"Issue #{num}: no change since last observation. "
+                "Shadow only — no GitHub reply, review, or merge performed."
+            )
+        return {
+            "target_kind": kind,
+            "number": num,
+            "head_sha": head_sha,
+            "classification": "no_change",
+            "holds": [],
+            "ci_passed": obs.get("ci_passed"),
+            "cost_impact": obs.get("cost_impact"),
+            "unanswered_peer_count": 0,
+            "summary": summary,
+        }
+
+    def _validate_poll_data(
+        self,
+        poll_data: Any,
+        *,
+        require_operator: bool,
+        before_seq: int,
+    ) -> tuple[dict[str, Any] | None, bool, int, str | None]:
+        """Fail-closed validation of receiver response shape, owner binding, watermarks, and wake fields."""
+        if not isinstance(poll_data, dict):
+            raise ReceiverClientError("Malformed receiver response: expected JSON object")
+
+        if require_operator or "operator" in poll_data:
+            rx_op = normalize_owner(poll_data.get("operator"), self.config.trusted_owners)
+            if rx_op != self.config.operator:
+                raise ReceiverClientError(
+                    f"Receiver token owner {poll_data.get('operator')!r} does not match configured operator {self.config.operator!r}"
+                )
+
+        if "latest_seq" in poll_data:
+            raw_latest = poll_data["latest_seq"]
+            if type(raw_latest) is not int or raw_latest < 0:
+                raise ReceiverClientError(f"Malformed receiver latest_seq: {raw_latest!r}")
+            latest_seq = raw_latest
+        else:
+            latest_seq = before_seq
+
+        if "min_available_seq" in poll_data and poll_data["min_available_seq"] is not None:
+            raw_min = poll_data["min_available_seq"]
+            if type(raw_min) is not int or raw_min < 0 or raw_min > latest_seq + 1:
+                raise ReceiverClientError(f"Malformed receiver min_available_seq: {raw_min!r}")
+
+        if "cursor_gap" in poll_data:
+            if type(poll_data["cursor_gap"]) is not bool:
+                raise ReceiverClientError(f"Malformed receiver cursor_gap: {poll_data['cursor_gap']!r}")
+            cursor_gap = poll_data["cursor_gap"]
+        else:
+            cursor_gap = False
+
+        rx_gen = poll_data.get("receiver_generation")
+        if rx_gen is not None and (not isinstance(rx_gen, str) or not rx_gen.strip()):
+            raise ReceiverClientError(f"Malformed receiver_generation: {rx_gen!r}")
+
+        wake = poll_data.get("wake")
+        if wake is not None:
+            if not isinstance(wake, dict):
+                raise ReceiverClientError("Malformed receiver wake: expected object or null")
+            if wake.get("operator") is not None:
+                w_op = normalize_owner(wake.get("operator"), self.config.trusted_owners)
+                if w_op != self.config.operator:
+                    raise ReceiverClientError(
+                        f"Receiver wake operator {wake.get('operator')!r} does not match {self.config.operator!r}"
+                    )
+            if wake.get("repo") is not None and wake.get("repo") != self.config.repo:
+                raise ReceiverClientError(
+                    f"Receiver wake repo {wake.get('repo')!r} does not match {self.config.repo!r}"
+                )
+            tkind = wake.get("target_kind")
+            if tkind not in _VALID_TARGET_KINDS:
+                raise ReceiverClientError(f"Unsupported receiver wake target_kind: {tkind!r}")
+            wseq = wake.get("seq")
+            if type(wseq) is not int or wseq < 1 or ("latest_seq" in poll_data and wseq > latest_seq):
+                raise ReceiverClientError(f"Invalid receiver wake seq: {wseq!r}")
+            wrev = wake.get("revision")
+            if type(wrev) is not int or wrev < 1:
+                raise ReceiverClientError(f"Invalid receiver wake revision: {wrev!r}")
+            tnum = wake.get("target_number")
+            tsha = wake.get("head_sha")
+            if tsha is not None and (not isinstance(tsha, str) or not SHA_RE.fullmatch(tsha.strip().lower())):
+                raise ReceiverClientError(f"Invalid receiver wake head_sha: {tsha!r}")
+            if tkind in {"pr", "issue"} and (type(tnum) is not int or tnum < 1):
+                raise ReceiverClientError(f"Invalid receiver wake target_number for {tkind}: {tnum!r}")
+            if tkind == "commit" and (not isinstance(tsha, str) or not SHA_RE.fullmatch(tsha.strip().lower())):
+                raise ReceiverClientError(f"Missing or invalid head_sha for commit wake: {tsha!r}")
+
+        return (wake, cursor_gap, latest_seq, rx_gen)
+
+    def _base_result(
+        self,
+        *,
+        before_seq: int,
+        after_seq: int,
+        cursor_gap: bool,
+        sweep_ran: bool,
+        observations: list[dict[str, Any]],
+        replayed_observations: list[dict[str, Any]],
+        **extra: Any,
+    ) -> dict[str, Any]:
+        merged_obs = [*replayed_observations, *observations]
+        out: dict[str, Any] = {
+            "mode": "shadow",
+            "enabled": self.config.enabled,
+            "operator": self.config.operator,
+            "writes": 0,
+            "live_queue_acked": False,
+            "observer_cursor": {
+                "before_seq": before_seq,
+                "after_seq": after_seq,
+                "cursor_gap": cursor_gap,
+            },
+            "sweep_ran": sweep_ran,
+            "api_requests_used": self.github.requests_used if self.github else 0,
+            "observations": merged_obs,
+        }
+        if replayed_observations:
+            out["replayed_observations"] = replayed_observations
+        out.update(extra)
+        return out
+
+    def _check_stop_one_shot(
+        self,
+        store: ObserverStore,
+        *,
+        before_seq: int,
+        replayed_observations: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        if not store.is_stop_requested():
+            return None
+        # Clear one-shot stop sentinel so a subsequent observe() resumes cleanly without manual deletion.
+        store.clear_stop_sentinel()
+        return self._base_result(
+            before_seq=before_seq,
+            after_seq=before_seq,
+            cursor_gap=False,
+            sweep_ran=False,
+            observations=[],
+            replayed_observations=replayed_observations,
+            stopped=True,
+        )
+
     def observe(
         self,
         *,
@@ -744,6 +1073,7 @@ class ShadowObserver:
         wait_seconds: float = 0.0,
         force_sweep: bool = False,
         wake_response: dict[str, Any] | None = None,
+        auto_flush: bool = True,
     ) -> dict[str, Any]:
         """Run one finite read-only shadow observation cycle (zero writes, zero receiver acks)."""
         if self.config.mode == "disabled":
@@ -752,6 +1082,7 @@ class ShadowObserver:
         if self.github is None:
             raise ValueError("Shadow observer requires a GitHubReadClient")
 
+        self._pending_flush_run_ids = []
         store = self.store or ObserverStore(self.config.state_dir)
         with file_lock(store.state_dir / "observer.lock"):
             store.ensure_identity(self.config.repo, self.config.operator)
@@ -759,110 +1090,252 @@ class ShadowObserver:
             last_sweep_at = store.get_last_sweep_at()
             last_attempt_at = store.get_last_sweep_attempt_at()
             stored_gen = store.get_receiver_generation()
+            pending_sweep = store.get_pending_sweep()
 
-            if store.is_stop_requested():
-                return {
-                    "mode": "shadow",
-                    "enabled": self.config.enabled,
-                    "operator": self.config.operator,
-                    "stopped": True,
-                    "writes": 0,
-                    "live_queue_acked": False,
-                    "observer_cursor": {"before_seq": before_seq, "after_seq": before_seq, "cursor_gap": False},
-                    "sweep_ran": False,
-                    "api_requests_used": 0,
-                    "observations": [],
-                }
+            unflushed = store.get_unflushed_runs()
+            replayed_run_ids = [rid for rid, _ in unflushed]
+            replayed_obs = [item for _, items in unflushed for item in items]
+
+            def _finalize(result: dict[str, Any], new_run_id: str | None = None) -> dict[str, Any]:
+                all_ids = [*replayed_run_ids, *([new_run_id] if new_run_id else [])]
+                if auto_flush:
+                    store.mark_runs_flushed(all_ids)
+                    self._pending_flush_run_ids = []
+                else:
+                    self._pending_flush_run_ids = all_ids
+                return result
+
+            stopped_res = self._check_stop_one_shot(
+                store, before_seq=before_seq, replayed_observations=replayed_obs
+            )
+            if stopped_res is not None:
+                return _finalize(stopped_res)
 
             self.github.reset_tick_budget()
             now = self._now()
             now_iso = _format_iso_utc(now)
 
-            # 1. Poll receiver feed (non-mutating GET) if configured.
+            # 1. Poll receiver feed (non-mutating GET, owner-bound) if configured.
             poll_data: dict[str, Any] | None = wake_response
+            polled_from_client = False
             if poll_data is None and pull_client is not None:
-                poll_data = pull_client.poll_next(after_seq=before_seq, wait_seconds=wait_seconds)
+                poll_data = pull_client.poll_next(
+                    after_seq=before_seq,
+                    wait_seconds=wait_seconds,
+                    operator=self.config.operator,
+                )
+                polled_from_client = True
 
-            wake = poll_data.get("wake") if isinstance(poll_data, dict) else None
-            cursor_gap = bool(poll_data.get("cursor_gap")) if isinstance(poll_data, dict) else False
-            latest_seq = int(poll_data.get("latest_seq", before_seq)) if isinstance(poll_data, dict) else before_seq
-            rx_gen = poll_data.get("receiver_generation") if isinstance(poll_data, dict) else None
+            # Recheck stop sentinel immediately after long-poll wait!
+            stopped_res = self._check_stop_one_shot(
+                store, before_seq=before_seq, replayed_observations=replayed_obs
+            )
+            if stopped_res is not None:
+                return _finalize(stopped_res)
+
+            wake: dict[str, Any] | None = None
+            cursor_gap = False
+            latest_seq = before_seq
+            rx_gen: str | None = None
+            if poll_data is not None:
+                wake, cursor_gap, latest_seq, rx_gen = self._validate_poll_data(
+                    poll_data,
+                    require_operator=polled_from_client,
+                    before_seq=before_seq,
+                )
             if isinstance(rx_gen, str) and rx_gen and stored_gen is not None and rx_gen != stored_gen:
                 cursor_gap = True
 
-            # All sweeps (explicit, gap, and periodic timeout) respect both last success AND last failed attempt.
+            # Determine whether a sweep should start or resume.
             effective_last = max(
                 (t for t in (last_sweep_at, last_attempt_at) if t is not None),
                 key=_parse_iso_utc,
                 default=None,
             )
-            should_sweep = False
-            if cursor_gap or force_sweep or (wake is None and pull_client is not None):
+            resuming_sweep = False
+            if pending_sweep is not None:
+                # Restart sweep from scratch if receiver generation changed or watermark moved backward (reset).
+                ps_gen = pending_sweep.get("target_rx_gen")
+                ps_target_seq = int(pending_sweep.get("target_after_seq", before_seq))
+                gen_changed = (
+                    isinstance(rx_gen, str)
+                    and bool(rx_gen)
+                    and isinstance(ps_gen, str)
+                    and bool(ps_gen)
+                    and rx_gen != ps_gen
+                )
+                seq_rewound = poll_data is not None and latest_seq < ps_target_seq
+                if gen_changed or seq_rewound:
+                    pending_sweep = None
+                    cursor_gap = True
+                else:
+                    # Resume a cleanly checkpointed partial sweep unless a failure occurred after its last checkpoint.
+                    ps_updated = pending_sweep.get("updated_at")
+                    failed_after_checkpoint = (
+                        last_attempt_at is not None
+                        and isinstance(ps_updated, str)
+                        and _parse_iso_utc(last_attempt_at) > _parse_iso_utc(ps_updated)
+                    )
+                    resuming_sweep = (not failed_after_checkpoint) or self._sweep_due(now, last_attempt_at)
+
+            should_sweep = resuming_sweep
+            if not should_sweep and (cursor_gap or force_sweep or (wake is None and pull_client is not None)):
                 should_sweep = self._sweep_due(now, effective_last)
 
             if not should_sweep and (wake is None or cursor_gap or force_sweep):
-                return {
-                    "mode": "shadow",
-                    "enabled": self.config.enabled,
-                    "operator": self.config.operator,
-                    "writes": 0,
-                    "live_queue_acked": False,
-                    "observer_cursor": {
-                        "before_seq": before_seq,
-                        "after_seq": before_seq,
-                        "cursor_gap": cursor_gap,
-                    },
-                    "sweep_ran": False,
-                    "api_requests_used": self.github.requests_used,
-                    "observations": [],
-                }
+                return _finalize(
+                    self._base_result(
+                        before_seq=before_seq,
+                        after_seq=before_seq,
+                        cursor_gap=cursor_gap,
+                        sweep_ran=False,
+                        observations=[],
+                        replayed_observations=replayed_obs,
+                    )
+                )
 
-            # 2. Debounce check on targeted wake: NEVER consume/advance after_seq for an unverified change!
+            # 2. Debounce & failure-cooldown check on targeted wake: NEVER consume/advance after_seq!
             if not should_sweep and isinstance(wake, dict):
                 dedup_key = str(wake.get("dedup_key") or "")
                 wake_head = wake.get("head_sha")
-                prev = store.get_target_state(dedup_key) if dedup_key else None
-                if prev is not None and self.config.min_target_read_interval_seconds > 0:
-                    elapsed = (now - _parse_iso_utc(prev["last_read_at"])).total_seconds()
-                    same_sha = (wake_head is None) or (wake_head == prev.get("last_head_sha"))
-                    if elapsed < float(self.config.min_target_read_interval_seconds) and same_sha:
-                        retry_after = max(1, int(self.config.min_target_read_interval_seconds - elapsed))
-                        return {
-                            "mode": "shadow",
-                            "enabled": self.config.enabled,
-                            "operator": self.config.operator,
-                            "writes": 0,
-                            "live_queue_acked": False,
-                            "observer_cursor": {
-                                "before_seq": before_seq,
-                                "after_seq": before_seq,
-                                "cursor_gap": False,
-                            },
-                            "sweep_ran": False,
-                            "debounced": True,
-                            "retry_after_seconds": retry_after,
-                            "api_requests_used": self.github.requests_used,
-                            "observations": [],
-                        }
+                if self.config.min_target_read_interval_seconds > 0 and dedup_key:
+                    prev = store.get_target_state(dedup_key)
+                    if prev is not None:
+                        elapsed = (now - _parse_iso_utc(prev["last_read_at"])).total_seconds()
+                        same_sha = (wake_head is None) or (wake_head == prev.get("last_head_sha"))
+                        if elapsed < float(self.config.min_target_read_interval_seconds) and same_sha:
+                            retry_after = max(1, int(self.config.min_target_read_interval_seconds - elapsed))
+                            return _finalize(
+                                self._base_result(
+                                    before_seq=before_seq,
+                                    after_seq=before_seq,
+                                    cursor_gap=False,
+                                    sweep_ran=False,
+                                    observations=[],
+                                    replayed_observations=replayed_obs,
+                                    debounced=True,
+                                    retry_after_seconds=retry_after,
+                                )
+                            )
+                    last_fail = store.get_target_failure(dedup_key)
+                    if last_fail is not None:
+                        fail_elapsed = (now - _parse_iso_utc(last_fail)).total_seconds()
+                        if fail_elapsed < float(self.config.min_target_read_interval_seconds):
+                            retry_after = max(1, int(self.config.min_target_read_interval_seconds - fail_elapsed))
+                            return _finalize(
+                                self._base_result(
+                                    before_seq=before_seq,
+                                    after_seq=before_seq,
+                                    cursor_gap=False,
+                                    sweep_ran=False,
+                                    observations=[],
+                                    replayed_observations=replayed_obs,
+                                    debounced=True,
+                                    retry_after_seconds=retry_after,
+                                )
+                            )
 
-            # 3. Verify authenticated login & read-only remote claims (fail closed before advancing cursor!).
+            # 3. Bounded resumable recovery sweep path.
             if should_sweep:
-                store.record_sweep_attempt(now_iso)
-            self._verify_identity()
-            claims = self._claims_reader()
+                try:
+                    self._verify_identity()
+                    claims = self._claims_reader()
 
-            observations: list[dict[str, Any]] = []
-            target_updates: list[dict[str, Any]] = []
+                    if resuming_sweep and pending_sweep is not None:
+                        pr_nums = [int(n) for n in pending_sweep.get("pr_nums", [])]
+                        pr_index = int(pending_sweep.get("pr_index", 0))
+                        # Pin the exact watermark and generation captured at sweep start so new wakes
+                        # arriving mid-sweep for already-scanned PRs are NEVER skipped!
+                        target_after_seq = int(pending_sweep.get("target_after_seq", before_seq))
+                        target_rx_gen = pending_sweep.get("target_rx_gen")
+                        sweep_cursor_gap = bool(pending_sweep.get("cursor_gap"))
+                    else:
+                        pr_nums = self.github.list_open_prs()
+                        pr_index = 0
+                        target_after_seq = latest_seq if cursor_gap else before_seq
+                        target_rx_gen = (
+                            rx_gen
+                            if isinstance(rx_gen, str) and rx_gen
+                            else stored_gen
+                        )
+                        sweep_cursor_gap = cursor_gap
+                except CanonicalReadError:
+                    store.record_sweep_attempt(now_iso)
+                    raise
 
-            if should_sweep:
-                pr_nums = self.github.list_open_prs()
-                for num in pr_nums:
-                    pr = self.github.get_pr_bundle(num)
+                observations: list[dict[str, Any]] = []
+                target_updates: list[dict[str, Any]] = []
+                min_pr_cost = 9 if isinstance(self.github, SubprocessGitHubReadClient) else 1
+                processed_this_tick = 0
+
+                def _checkpoint_partial_sweep() -> dict[str, Any]:
+                    checkpoint = {
+                        "pr_nums": pr_nums,
+                        "pr_index": pr_index,
+                        "target_after_seq": target_after_seq,
+                        "target_rx_gen": target_rx_gen,
+                        "cursor_gap": sweep_cursor_gap,
+                        "updated_at": now_iso,
+                    }
+                    stopped_inner = self._check_stop_one_shot(
+                        store, before_seq=before_seq, replayed_observations=replayed_obs
+                    )
+                    if stopped_inner is not None:
+                        return _finalize(stopped_inner)
+                    run_id_inner = store.commit_progress(
+                        expected_after_seq=before_seq,
+                        target_updates=target_updates,
+                        pending_sweep=checkpoint,
+                        observations_to_persist=observations,
+                        committed_at=now_iso,
+                    )
+                    return _finalize(
+                        self._base_result(
+                            before_seq=before_seq,
+                            after_seq=before_seq,
+                            cursor_gap=sweep_cursor_gap,
+                            sweep_ran=True,
+                            observations=observations,
+                            replayed_observations=replayed_obs,
+                            sweep_partial=True,
+                            sweep_remaining_prs=max(0, len(pr_nums) - pr_index),
+                        ),
+                        new_run_id=run_id_inner,
+                    )
+
+                while pr_index < len(pr_nums):
+                    stopped_res = self._check_stop_one_shot(
+                        store, before_seq=before_seq, replayed_observations=replayed_obs
+                    )
+                    if stopped_res is not None:
+                        return _finalize(stopped_res)
+
+                    remaining_budget = self.config.max_requests_per_tick - self.github.requests_used
+                    if remaining_budget < min_pr_cost:
+                        if processed_this_tick > 0:
+                            return _checkpoint_partial_sweep()
+                        store.record_sweep_attempt(now_iso)
+                        raise TickBudgetExhaustedError(
+                            f"Tick request budget ({self.config.max_requests_per_tick}) too small to read PR #{pr_nums[pr_index]}"
+                        )
+
+                    num = pr_nums[pr_index]
+                    try:
+                        pr = self.github.get_pr_bundle(num)
+                    except TickBudgetExhaustedError:
+                        # Mid-bundle pagination exhausted the tick budget: preserve all completed PRs and retry this PR next tick!
+                        if processed_this_tick > 0:
+                            return _checkpoint_partial_sweep()
+                        store.record_sweep_attempt(now_iso)
+                        raise
+                    except CanonicalReadError:
+                        store.record_sweep_attempt(now_iso)
+                        raise
                     obs, fp = self._classify_pr(pr, claims)
                     dkey = f"{self.config.repo}:pr:{num}"
                     prev = store.get_target_state(dkey)
                     if prev is not None and prev["canonical_fingerprint"] == fp:
-                        obs = {**obs, "classification": "no_change"}
+                        obs = self._make_no_change_obs(obs)
                     observations.append(obs)
                     target_updates.append(
                         {
@@ -873,14 +1346,31 @@ class ShadowObserver:
                             "canonical_fingerprint": fp,
                         }
                     )
-                for issue in self.github.list_open_issues():
+                    pr_index += 1
+                    processed_this_tick += 1
+
+                # Issues phase: checkpoint completed PRs if budget is exhausted before or mid-pagination!
+                if self.github.requests_used + 1 > self.config.max_requests_per_tick and processed_this_tick > 0:
+                    return _checkpoint_partial_sweep()
+
+                try:
+                    open_issues = self.github.list_open_issues()
+                except TickBudgetExhaustedError:
+                    if processed_this_tick > 0:
+                        return _checkpoint_partial_sweep()
+                    store.record_sweep_attempt(now_iso)
+                    raise
+                except CanonicalReadError:
+                    store.record_sweep_attempt(now_iso)
+                    raise
+                for issue in open_issues:
                     if issue.is_pull_request:
                         continue
                     obs, fp = self._classify_issue(issue, claims)
                     dkey = f"{self.config.repo}:issue:{issue.number}"
                     prev = store.get_target_state(dkey)
                     if prev is not None and prev["canonical_fingerprint"] == fp:
-                        obs = {**obs, "classification": "no_change"}
+                        obs = self._make_no_change_obs(obs)
                     observations.append(obs)
                     target_updates.append(
                         {
@@ -891,109 +1381,150 @@ class ShadowObserver:
                             "canonical_fingerprint": fp,
                         }
                     )
-                new_after_seq = latest_seq if cursor_gap else before_seq
-                store.commit_progress(
+
+                # Final stop check immediately before committing sweep progress!
+                stopped_res = self._check_stop_one_shot(
+                    store, before_seq=before_seq, replayed_observations=replayed_obs
+                )
+                if stopped_res is not None:
+                    return _finalize(stopped_res)
+
+                run_id = store.commit_progress(
                     expected_after_seq=before_seq,
-                    after_seq=new_after_seq,
-                    receiver_generation=rx_gen if isinstance(rx_gen, str) and rx_gen else None,
+                    after_seq=target_after_seq,
+                    receiver_generation=target_rx_gen if isinstance(target_rx_gen, str) and target_rx_gen else None,
                     last_sweep_at=now_iso,
                     target_updates=target_updates,
+                    pending_sweep=None,
+                    observations_to_persist=observations,
+                    committed_at=now_iso,
                 )
-                return {
-                    "mode": "shadow",
-                    "enabled": self.config.enabled,
-                    "operator": self.config.operator,
-                    "writes": 0,
-                    "live_queue_acked": False,
-                    "observer_cursor": {
-                        "before_seq": before_seq,
-                        "after_seq": new_after_seq,
-                        "cursor_gap": cursor_gap,
-                    },
-                    "sweep_ran": True,
-                    "api_requests_used": self.github.requests_used,
-                    "observations": observations,
-                }
+                return _finalize(
+                    self._base_result(
+                        before_seq=before_seq,
+                        after_seq=target_after_seq,
+                        cursor_gap=sweep_cursor_gap,
+                        sweep_ran=True,
+                        observations=observations,
+                        replayed_observations=replayed_obs,
+                        sweep_partial=False,
+                    ),
+                    new_run_id=run_id,
+                )
 
             # 4. Targeted wake processing (reads ONLY affected PR / issue / commit).
             assert isinstance(wake, dict)
-            tkind = wake.get("target_kind")
+            tkind = wake["target_kind"]
             tnum = wake.get("target_number")
             tsha = wake.get("head_sha")
             dkey = str(wake.get("dedup_key") or "")
-            wrev = int(wake.get("revision") or 1)
-            wseq = int(wake.get("seq") or before_seq)
+            wrev = int(wake["revision"])
+            wseq = int(wake["seq"])
+            effective_dkey = dkey or (
+                f"{self.config.repo}:{tkind}:{tnum if tnum is not None else tsha}"
+            )
 
-            if tkind == "pr" and type(tnum) is int:
-                pr = self.github.get_pr_bundle(tnum)
-                obs, fp = self._classify_pr(pr, claims)
-                prev = store.get_target_state(dkey)
-                if prev is not None and prev["canonical_fingerprint"] == fp:
-                    obs = {**obs, "classification": "no_change"}
-                observations.append(obs)
-                target_updates.append(
-                    {
-                        "dedup_key": dkey or f"{self.config.repo}:pr:{tnum}",
-                        "last_revision": wrev,
-                        "last_head_sha": pr.head_sha,
-                        "last_read_at": now_iso,
-                        "canonical_fingerprint": fp,
-                    }
-                )
-            elif tkind == "commit" and isinstance(tsha, str) and tsha:
-                for num in self.github.list_prs_for_commit(tsha):
-                    pr = self.github.get_pr_bundle(num)
+            observations = []
+            target_updates = []
+            try:
+                self._verify_identity()
+                claims = self._claims_reader()
+
+                if tkind == "pr":
+                    assert type(tnum) is int
+                    pr = self.github.get_pr_bundle(tnum)
                     obs, fp = self._classify_pr(pr, claims)
-                    pr_dkey = f"{self.config.repo}:pr:{num}"
-                    prev = store.get_target_state(pr_dkey)
+                    prev = store.get_target_state(effective_dkey)
                     if prev is not None and prev["canonical_fingerprint"] == fp:
-                        obs = {**obs, "classification": "no_change"}
+                        obs = self._make_no_change_obs(obs)
                     observations.append(obs)
                     target_updates.append(
                         {
-                            "dedup_key": pr_dkey,
+                            "dedup_key": effective_dkey,
                             "last_revision": wrev,
                             "last_head_sha": pr.head_sha,
                             "last_read_at": now_iso,
                             "canonical_fingerprint": fp,
                         }
                     )
-            elif tkind == "issue" and type(tnum) is int:
-                issue = self.github.get_issue(tnum)
-                obs, fp = self._classify_issue(issue, claims)
-                prev = store.get_target_state(dkey)
-                if prev is not None and prev["canonical_fingerprint"] == fp:
-                    obs = {**obs, "classification": "no_change"}
-                observations.append(obs)
-                target_updates.append(
-                    {
-                        "dedup_key": dkey or f"{self.config.repo}:issue:{tnum}",
-                        "last_revision": wrev,
-                        "last_head_sha": None,
-                        "last_read_at": now_iso,
-                        "canonical_fingerprint": fp,
-                    }
-                )
+                elif tkind == "commit":
+                    assert isinstance(tsha, str) and tsha
+                    pr_fps: list[str] = []
+                    for num in self.github.list_prs_for_commit(tsha):
+                        pr = self.github.get_pr_bundle(num)
+                        obs, fp = self._classify_pr(pr, claims)
+                        pr_dkey = f"{self.config.repo}:pr:{num}"
+                        prev = store.get_target_state(pr_dkey)
+                        if prev is not None and prev["canonical_fingerprint"] == fp:
+                            obs = self._make_no_change_obs(obs)
+                        observations.append(obs)
+                        pr_fps.append(f"{num}:{fp}")
+                        target_updates.append(
+                            {
+                                "dedup_key": pr_dkey,
+                                "last_revision": wrev,
+                                "last_head_sha": pr.head_sha,
+                                "last_read_at": now_iso,
+                                "canonical_fingerprint": fp,
+                            }
+                        )
+                    # Record commit-keyed debounce state so repeated status/check wakes for the same SHA debounce!
+                    commit_fp = hashlib.sha256(",".join(sorted(pr_fps)).encode("utf-8")).hexdigest()[:24]
+                    target_updates.append(
+                        {
+                            "dedup_key": effective_dkey,
+                            "last_revision": wrev,
+                            "last_head_sha": tsha,
+                            "last_read_at": now_iso,
+                            "canonical_fingerprint": commit_fp,
+                        }
+                    )
+                elif tkind == "issue":
+                    assert type(tnum) is int
+                    issue = self.github.get_issue(tnum)
+                    obs, fp = self._classify_issue(issue, claims)
+                    prev = store.get_target_state(effective_dkey)
+                    if prev is not None and prev["canonical_fingerprint"] == fp:
+                        obs = self._make_no_change_obs(obs)
+                    observations.append(obs)
+                    target_updates.append(
+                        {
+                            "dedup_key": effective_dkey,
+                            "last_revision": wrev,
+                            "last_head_sha": None,
+                            "last_read_at": now_iso,
+                            "canonical_fingerprint": fp,
+                        }
+                    )
+            except CanonicalReadError:
+                store.record_target_failure(effective_dkey, now_iso)
+                raise
+
+            # Final stop check immediately before committing targeted progress!
+            stopped_res = self._check_stop_one_shot(
+                store, before_seq=before_seq, replayed_observations=replayed_obs
+            )
+            if stopped_res is not None:
+                return _finalize(stopped_res)
 
             new_after_seq = max(before_seq, wseq)
-            store.commit_progress(
+            run_id = store.commit_progress(
                 expected_after_seq=before_seq,
                 after_seq=new_after_seq,
                 receiver_generation=rx_gen if isinstance(rx_gen, str) and rx_gen else None,
                 target_updates=target_updates,
+                clear_failure_keys=(effective_dkey,),
+                observations_to_persist=observations,
+                committed_at=now_iso,
             )
-            return {
-                "mode": "shadow",
-                "enabled": self.config.enabled,
-                "operator": self.config.operator,
-                "writes": 0,
-                "live_queue_acked": False,
-                "observer_cursor": {
-                    "before_seq": before_seq,
-                    "after_seq": new_after_seq,
-                    "cursor_gap": False,
-                },
-                "sweep_ran": False,
-                "api_requests_used": self.github.requests_used,
-                "observations": observations,
-            }
+            return _finalize(
+                self._base_result(
+                    before_seq=before_seq,
+                    after_seq=new_after_seq,
+                    cursor_gap=False,
+                    sweep_ran=False,
+                    observations=observations,
+                    replayed_observations=replayed_obs,
+                ),
+                new_run_id=run_id,
+            )

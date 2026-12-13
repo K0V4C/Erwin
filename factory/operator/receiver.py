@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import hmac
 import ipaddress
@@ -9,6 +10,7 @@ import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import ssl
 import stat
@@ -25,6 +27,10 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+if os.name == "nt":
+    import ctypes.wintypes as _wt
+    import msvcrt as _msvcrt
 
 from factory.operator.config import DEFAULT_TRUSTED_OWNERS, normalize_owner
 
@@ -82,27 +88,389 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _validate_private_regular_file(path: Path) -> Path:
-    p = Path(path)
-    if p.is_symlink():
-        raise ValueError(f"Secret/token file must not be a symlink: {p}")
+if os.name == "nt":
+    _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.GetCurrentProcess.restype = _wt.HANDLE
+    _kernel32.CloseHandle.argtypes = [_wt.HANDLE]
+    _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    _advapi32.OpenProcessToken.argtypes = [_wt.HANDLE, _wt.DWORD, ctypes.POINTER(_wt.HANDLE)]
+    _advapi32.GetTokenInformation.argtypes = [_wt.HANDLE, _wt.DWORD, ctypes.c_void_p, _wt.DWORD, ctypes.POINTER(_wt.DWORD)]
+    _advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_wt.LPWSTR)]
+    _advapi32.GetSecurityInfo.argtypes = [
+        _wt.HANDLE, _wt.DWORD, _wt.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _advapi32.GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, _wt.DWORD, _wt.DWORD]
+    _advapi32.GetAce.argtypes = [ctypes.c_void_p, _wt.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        _wt.LPCWSTR, _wt.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+    ]
+    _advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(_wt.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(_wt.BOOL),
+    ]
+    _advapi32.GetNamedSecurityInfoW.argtypes = [
+        _wt.LPWSTR, _wt.DWORD, _wt.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _advapi32.SetNamedSecurityInfoW.argtypes = [
+        _wt.LPWSTR, _wt.DWORD, _wt.DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+
+    class _WinByHandleFileInfo(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", _wt.DWORD),
+            ("ftCreationTime", _wt.FILETIME),
+            ("ftLastAccessTime", _wt.FILETIME),
+            ("ftLastWriteTime", _wt.FILETIME),
+            ("dwVolumeSerialNumber", _wt.DWORD),
+            ("nFileSizeHigh", _wt.DWORD),
+            ("nFileSizeLow", _wt.DWORD),
+            ("nNumberOfLinks", _wt.DWORD),
+            ("nFileIndexHigh", _wt.DWORD),
+            ("nFileIndexLow", _wt.DWORD),
+        ]
+
+    _kernel32.CreateFileW.argtypes = [
+        _wt.LPCWSTR, _wt.DWORD, _wt.DWORD, ctypes.c_void_p, _wt.DWORD, _wt.DWORD, _wt.HANDLE,
+    ]
+    _kernel32.CreateFileW.restype = _wt.HANDLE
+    _kernel32.GetFileInformationByHandle.argtypes = [_wt.HANDLE, ctypes.POINTER(_WinByHandleFileInfo)]
+    _WIN_INVALID_HANDLE = ctypes.c_void_p(-1).value
+    _WIN_READ_CONTROL = 0x00020000
+    _WIN_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+    _WIN_OPEN_EXISTING = 3
+    _WIN_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    _WIN_ATTR_DIRECTORY = 0x10
+    _WIN_ATTR_REPARSE_POINT = 0x400
+
+    class _WinAclSizeInfo(ctypes.Structure):
+        _fields_ = [("AceCount", _wt.DWORD), ("AclBytesInUse", _wt.DWORD), ("AclBytesFree", _wt.DWORD)]
+
+    class _WinAceHeader(ctypes.Structure):
+        _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", _wt.WORD)]
+
+    class _WinAccessAllowedAce(ctypes.Structure):
+        _fields_ = [("Header", _WinAceHeader), ("Mask", _wt.DWORD), ("SidStart", _wt.DWORD)]
+
+    def _win_sid_to_str(sid_ptr: ctypes.c_void_p) -> str:
+        out = _wt.LPWSTR()
+        if not _advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(out)):
+            raise OSError(ctypes.get_last_error(), "ConvertSidToStringSidW failed")
+        try:
+            return str(out.value)
+        finally:
+            _kernel32.LocalFree(out)
+
+    def _win_current_user_sid() -> str:
+        tok = _wt.HANDLE()
+        if not _advapi32.OpenProcessToken(_kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(tok)):
+            raise OSError(ctypes.get_last_error(), "OpenProcessToken failed")
+        try:
+            needed = _wt.DWORD(0)
+            _advapi32.GetTokenInformation(tok, 1, None, 0, ctypes.byref(needed))
+            buf = ctypes.create_string_buffer(needed.value)
+            if not _advapi32.GetTokenInformation(tok, 1, buf, needed.value, ctypes.byref(needed)):
+                raise OSError(ctypes.get_last_error(), "GetTokenInformation failed")
+            sid_ptr = ctypes.c_void_p.from_buffer(buf).value
+            return _win_sid_to_str(ctypes.c_void_p(sid_ptr))
+        finally:
+            _kernel32.CloseHandle(tok)
+
+    _WIN_DENY_ACE_TYPES = frozenset({1, 6, 10, 12})
+
+    def _win_verify_dacl_entries(dacl: ctypes.c_void_p, path: Path) -> None:
+        """Fail-closed inspection of a Windows DACL: allow only owner/SYSTEM/Administrators grant ACEs and explicit deny ACEs."""
+        if not dacl.value:
+            raise ValueError(f"Private path {path} has a null DACL (world-accessible)")
+        info = _WinAclSizeInfo()
+        if not _advapi32.GetAclInformation(dacl, ctypes.byref(info), ctypes.sizeof(info), 2):
+            raise ValueError(f"Cannot inspect Windows DACL on {path}")
+        allowed = {_win_current_user_sid(), "S-1-5-18", "S-1-5-32-544"}
+        for i in range(info.AceCount):
+            ace_ptr = ctypes.c_void_p()
+            if not _advapi32.GetAce(dacl, i, ctypes.byref(ace_ptr)):
+                raise ValueError(f"Cannot read Windows ACE on {path}")
+            ace = _WinAccessAllowedAce.from_address(ace_ptr.value)
+            ace_type = int(ace.Header.AceType)
+            if ace_type == 0:  # ACCESS_ALLOWED_ACE_TYPE
+                sid_addr = ace_ptr.value + _WinAccessAllowedAce.SidStart.offset
+                sid_str = _win_sid_to_str(ctypes.c_void_p(sid_addr))
+                if sid_str not in allowed:
+                    raise ValueError(
+                        f"Private path {path} grants access to non-owner SID {sid_str}; restrict NTFS ACL to owner only"
+                    )
+            elif ace_type in _WIN_DENY_ACE_TYPES:
+                continue
+            else:
+                # Unknown or object/callback grant ACEs cannot be safely assumed owner-only: fail closed.
+                raise ValueError(
+                    f"Private path {path} contains unsupported/unverified Windows ACE type {ace_type}; failing closed"
+                )
+
+    def _win_verify_handle_acl(fd: int, path: Path) -> None:
+        handle = _msvcrt.get_osfhandle(fd)
+        dacl = ctypes.c_void_p()
+        sd = ctypes.c_void_p()
+        rc = _advapi32.GetSecurityInfo(
+            _wt.HANDLE(handle), 1, 0x00000004, None, None, ctypes.byref(dacl), None, ctypes.byref(sd)
+        )
+        if rc != 0:
+            raise ValueError(f"Cannot verify Windows ACL on {path} (winerror {rc})")
+        try:
+            _win_verify_dacl_entries(dacl, path)
+        finally:
+            if sd.value:
+                _kernel32.LocalFree(sd)
+
+    def _win_validate_file_metadata_handle(path: Path, *, allow_transient_delete: bool = False) -> bool:
+        """Atomically open file handle with READ_CONTROL + SHARE_ALL + OPEN_REPARSE_POINT and verify DACL.
+
+        Returns False only when allow_transient_delete=True and a transient SQLite sidecar disappeared.
+        Persistent access-denied ALWAYS fails closed.
+        """
+        attempts = 6 if allow_transient_delete else 1
+        last_err = 0
+        for attempt in range(attempts):
+            handle = _kernel32.CreateFileW(
+                str(path),
+                _WIN_READ_CONTROL,
+                _WIN_SHARE_ALL,
+                None,
+                _WIN_OPEN_EXISTING,
+                _WIN_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            if handle != _WIN_INVALID_HANDLE:
+                try:
+                    info = _WinByHandleFileInfo()
+                    if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+                        raise ValueError(f"Cannot inspect Windows file handle for {path}")
+                    if (info.dwFileAttributes & _WIN_ATTR_REPARSE_POINT) != 0:
+                        raise ValueError(f"Private path must not be a symlink or reparse point: {path}")
+                    if (info.dwFileAttributes & _WIN_ATTR_DIRECTORY) != 0:
+                        raise ValueError(f"Private file path must be a regular file: {path}")
+                    dacl = ctypes.c_void_p()
+                    sd = ctypes.c_void_p()
+                    rc = _advapi32.GetSecurityInfo(
+                        handle, 1, 0x00000004, None, None, ctypes.byref(dacl), None, ctypes.byref(sd)
+                    )
+                    if rc != 0:
+                        raise ValueError(f"Cannot verify Windows ACL on {path} (winerror {rc})")
+                    try:
+                        _win_verify_dacl_entries(dacl, path)
+                    finally:
+                        if sd.value:
+                            _kernel32.LocalFree(sd)
+                    return True
+                finally:
+                    _kernel32.CloseHandle(handle)
+
+            last_err = ctypes.get_last_error()
+            if allow_transient_delete and last_err in (2, 3):  # ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+                return False
+            # On Windows NTFS, SQLite deleting -wal/-shm on close briefly leaves the sidecar in
+            # STATUS_DELETE_PENDING (mapped to ERROR_ACCESS_DENIED=5 or ERROR_SHARING_VIOLATION=32).
+            # Retry briefly: if it disappears or reopens with a valid owner-only DACL it is safe;
+            # persistent ERROR_ACCESS_DENIED fails closed below.
+            if allow_transient_delete and last_err in (5, 32) and attempt + 1 < attempts:
+                time.sleep(0.005)
+                continue
+            raise ValueError(f"Cannot open private file {path} for ACL validation (winerror {last_err})")
+        raise ValueError(f"Cannot open private file {path} for ACL validation (winerror {last_err})")
+
+    def _win_verify_path_acl(path: Path) -> None:
+        dacl = ctypes.c_void_p()
+        sd = ctypes.c_void_p()
+        rc = _advapi32.GetNamedSecurityInfoW(
+            str(path), 1, 0x00000004, None, None, ctypes.byref(dacl), None, ctypes.byref(sd)
+        )
+        if rc != 0:
+            raise ValueError(f"Cannot verify Windows ACL on {path} (winerror {rc})")
+        try:
+            _win_verify_dacl_entries(dacl, path)
+        finally:
+            if sd.value:
+                _kernel32.LocalFree(sd)
+
+    def _win_set_private_acl(path: Path, *, is_dir: bool) -> None:
+        user_sid = _win_current_user_sid()
+        inherit = "OICI" if is_dir else ""
+        sddl = f"D:P(A;{inherit};FA;;;{user_sid})(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)"
+        sd = ctypes.c_void_p()
+        if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+            raise OSError(ctypes.get_last_error(), f"Failed to build private Windows DACL for {path}")
+        try:
+            present = _wt.BOOL()
+            dacl = ctypes.c_void_p()
+            defaulted = _wt.BOOL()
+            if not _advapi32.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)):
+                raise OSError(ctypes.get_last_error(), f"Failed to extract Windows DACL for {path}")
+            rc = _advapi32.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, dacl, None)
+            if rc != 0:
+                raise OSError(rc, f"Failed to apply private Windows DACL to {path}")
+        finally:
+            _kernel32.LocalFree(sd)
+
+
+def _reject_symlink_or_reparse(path: Path) -> os.stat_result:
+    """lstat path without following links; reject symlinks and Windows reparse points."""
     try:
-        st = os.lstat(p)
+        st = os.lstat(path)
     except OSError as exc:
-        raise ValueError(f"Cannot stat secret/token file {p}: {exc}") from exc
+        raise ValueError(f"Cannot stat private path {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & 0x400) != 0:
+        raise ValueError(f"Private path must not be a symlink or reparse point: {path}")
+    return st
+
+
+def validate_private_dir(path: Path) -> None:
+    """Validate an existing directory is not a link and is owner-restricted (NEVER modifies permissions)."""
+    p = Path(os.path.abspath(str(path)))
+    st = _reject_symlink_or_reparse(p)
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Private state path must be a directory: {p}")
+    if os.name == "posix":
+        if (st.st_mode & 0o077) != 0:
+            raise ValueError(f"Existing state directory {p} is group/world-accessible (chmod 700 required)")
+    elif os.name == "nt":
+        _win_verify_path_acl(p)
+
+
+def prepare_private_dir(path: Path) -> None:
+    """Validate an existing private directory (never mutating it) or create only new private leaf directories."""
+    p = Path(os.path.abspath(str(path)))
+    if os.path.lexists(p):
+        validate_private_dir(p)
+        return
+
+    # Walk up to find the first existing ancestor; never mutate pre-existing ancestors and reject links.
+    to_create: list[Path] = []
+    cur = p
+    while not os.path.lexists(cur):
+        to_create.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    if os.path.lexists(cur):
+        anc_st = _reject_symlink_or_reparse(cur)
+        if not stat.S_ISDIR(anc_st.st_mode):
+            raise ValueError(f"Parent path is not a directory: {cur}")
+
+    for new_dir in reversed(to_create):
+        if os.name == "posix":
+            os.mkdir(new_dir, 0o700)
+            os.chmod(new_dir, 0o700)
+        else:
+            os.mkdir(new_dir)
+            if os.name == "nt":
+                _win_set_private_acl(new_dir, is_dir=True)
+
+
+def ensure_private_file(path: Path) -> None:
+    """Apply owner-only permissions to a newly created regular file (never call on pre-existing user files)."""
+    p = Path(os.path.abspath(str(path)))
+    if not os.path.lexists(p):
+        return
+    st = _reject_symlink_or_reparse(p)
     if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"Secret/token path must be a regular file: {p}")
-    if os.name == "posix" and (st.st_mode & 0o077) != 0:
-        raise ValueError(f"Secret/token file {p} must not be group/world-accessible (chmod 600 required)")
-    return p
+        raise ValueError(f"Private file path must be a regular file: {p}")
+    if os.name == "posix":
+        os.chmod(p, 0o600)
+    elif os.name == "nt":
+        _win_set_private_acl(p, is_dir=False)
+
+
+def validate_private_file(path: Path) -> None:
+    """Atomically open and validate an existing private regular file without mutating permissions."""
+    p = Path(os.path.abspath(str(path)))
+    if os.name == "nt":
+        _win_validate_file_metadata_handle(p, allow_transient_delete=False)
+        return
+    _read_private_regular_bytes(p, read_content=False)
+
+
+def validate_private_sidecar_if_present(path: Path) -> bool:
+    """Validate a transient SQLite sidecar (-wal/-shm) if present without conflicting with SQLite close/unlink.
+
+    Returns True if present and validated, False if absent/disappeared during SQLite checkpoint/close.
+    Persistent access-denied, symlinks/reparse points, and unsafe permissions/ACLs fail closed.
+    """
+    p = Path(os.path.abspath(str(path)))
+    if not os.path.lexists(p):
+        return False
+    if os.name == "nt":
+        return _win_validate_file_metadata_handle(p, allow_transient_delete=True)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ValueError(f"Cannot open private sidecar {p} (symlinks forbidden): {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Private sidecar path must be a regular file: {p}")
+        if (st.st_mode & 0o077) != 0:
+            raise ValueError(f"Private sidecar {p} must not be group/world-accessible (chmod 600 required)")
+        return True
+    finally:
+        os.close(fd)
+
+
+def _read_private_regular_bytes(path: Path, *, read_content: bool = True) -> bytes:
+    """Atomically open and validate a private regular file without following symlinks (POSIX + Windows)."""
+    p = Path(os.path.abspath(str(path)))
+    if os.name == "posix":
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(p), flags)
+        except OSError as exc:
+            raise ValueError(f"Cannot open private regular file {p} (symlinks forbidden): {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Private file path must be a regular file: {p}")
+            if (st.st_mode & 0o077) != 0:
+                raise ValueError(f"Private file {p} must not be group/world-accessible (chmod 600 required)")
+            if not read_content:
+                return b""
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                return fh.read()
+        finally:
+            os.close(fd)
+
+    # Windows: reject symlinks/reparse points, open handle, verify same file identity + owner-only NTFS ACL.
+    st_lstat = _reject_symlink_or_reparse(p)
+    if not stat.S_ISREG(st_lstat.st_mode):
+        raise ValueError(f"Private file path must be a regular file: {p}")
+    try:
+        fd = os.open(str(p), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError as exc:
+        raise ValueError(f"Cannot open private file {p}: {exc}") from exc
+    try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise ValueError(f"Private file path must be a regular file: {p}")
+        if (st_fd.st_dev, st_fd.st_ino) != (st_lstat.st_dev, st_lstat.st_ino):
+            raise ValueError(f"Private file {p} changed during open; refusing read")
+        if os.name == "nt":
+            _win_verify_handle_acl(fd, p)
+        if not read_content:
+            return b""
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            return fh.read()
+    finally:
+        os.close(fd)
 
 
 def read_private_secret_file(path: Path) -> bytes:
     """Read raw webhook secret or bearer token from a private regular file (never argv)."""
-    p = _validate_private_regular_file(path)
-    data = p.read_bytes().strip()
+    data = _read_private_regular_bytes(path).strip()
     if not data:
-        raise ValueError(f"Secret/token file is empty: {p}")
+        raise ValueError(f"Secret/token file is empty: {path}")
     return data
 
 
@@ -145,11 +513,10 @@ def load_operator_tokens_file(
     path: Path,
     trusted_owners: Iterable[str] = DEFAULT_TRUSTED_OWNERS,
 ) -> dict[str, str]:
-    p = _validate_private_regular_file(path)
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise ValueError(f"Invalid tokens JSON file {p}: {exc}") from exc
+        raw = json.loads(_read_private_regular_bytes(path).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"Invalid tokens JSON file {path}: {exc}") from exc
     return validate_operator_tokens(raw, trusted_owners)
 
 
@@ -240,19 +607,26 @@ def _extract_routing_metadata(
     elif event == "check_run":
         cr = payload.get("check_run") if isinstance(payload.get("check_run"), dict) else {}
         prs = cr.get("pull_requests") if isinstance(cr.get("pull_requests"), list) else []
-        first_pr = prs[0] if prs and isinstance(prs[0], dict) else {}
-        pr_num = _positive_int(first_pr.get("number"))
-        target_kind = "pr" if pr_num else "commit"
-        target_number = pr_num
+        valid_prs = [n for p in prs if isinstance(p, dict) for n in (_positive_int(p.get("number")),) if n is not None]
+        if len(valid_prs) == 1:
+            target_kind = "pr"
+            target_number = valid_prs[0]
+        else:
+            # Zero or multiple PRs: route via commit SHA so observer fans out canonically to all open PRs.
+            target_kind = "commit"
+            target_number = None
         item_id = _clean_id(cr.get("id"))
         head_sha = _clean_sha(cr.get("head_sha"))
     elif event == "check_suite":
         cs = payload.get("check_suite") if isinstance(payload.get("check_suite"), dict) else {}
         prs = cs.get("pull_requests") if isinstance(cs.get("pull_requests"), list) else []
-        first_pr = prs[0] if prs and isinstance(prs[0], dict) else {}
-        pr_num = _positive_int(first_pr.get("number"))
-        target_kind = "pr" if pr_num else "commit"
-        target_number = pr_num
+        valid_prs = [n for p in prs if isinstance(p, dict) for n in (_positive_int(p.get("number")),) if n is not None]
+        if len(valid_prs) == 1:
+            target_kind = "pr"
+            target_number = valid_prs[0]
+        else:
+            target_kind = "commit"
+            target_number = None
         item_id = _clean_id(cs.get("id"))
         head_sha = _clean_sha(cs.get("head_sha"))
     elif event == "status":
@@ -318,6 +692,10 @@ def validate_webhook_delivery(
         return (403, {"status": "rejected", "reason": "untrusted_repository"}, None)
 
     envelope = _extract_routing_metadata(event, payload, expected_repo, delivery_id)
+    if envelope.target_kind in {"pr", "issue"} and envelope.target_number is None:
+        return (400, {"status": "rejected", "reason": "unroutable_payload"}, None)
+    if envelope.target_kind == "commit" and not envelope.head_sha:
+        return (400, {"status": "rejected", "reason": "unroutable_payload"}, None)
     return (200, {"status": "accepted"}, envelope)
 
 
@@ -334,14 +712,65 @@ class WebhookReceiverStore:
         max_db_bytes: int = 16_777_216,
         now_fn: Callable[[], float] | None = None,
     ) -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path = Path(os.path.abspath(str(db_path)))
+        prepare_private_dir(self.db_path.parent)
+        existed = self._validate_existing_db_files()
         self.max_deliveries = max_deliveries
         self.max_wake_targets_per_operator = max_wake_targets_per_operator
         self.delivery_ttl_seconds = delivery_ttl_seconds
         self.max_db_bytes = max_db_bytes
         self._now_fn = now_fn or time.time
         self._init_db()
+        self._harden_newly_created_db_files(existed)
+
+    def _validate_existing_db_files(self, *, runtime: bool = False) -> set[str]:
+        """Validate DB/WAL/SHM files without mutating permissions (sidecar-safe under concurrent SQLite closes)."""
+        existed: set[str] = set()
+        if os.path.lexists(self.db_path):
+            validate_private_file(self.db_path)
+            existed.add("")
+        for suffix in ("-wal", "-shm"):
+            p = Path(str(self.db_path) + suffix)
+            if runtime:
+                if validate_private_sidecar_if_present(p):
+                    existed.add(suffix)
+            elif os.path.lexists(p):
+                validate_private_file(p)
+                existed.add(suffix)
+        return existed
+
+    def _harden_newly_created_db_files(self, existed_before: set[str]) -> None:
+        """Apply owner-only permissions only to newly created DB/WAL/SHM files; validate pre-existing ones."""
+        if os.path.lexists(self.db_path):
+            if "" in existed_before:
+                validate_private_file(self.db_path)
+            else:
+                ensure_private_file(self.db_path)
+        for suffix in ("-wal", "-shm"):
+            p = Path(str(self.db_path) + suffix)
+            if not os.path.lexists(p):
+                continue
+            if os.name == "nt":
+                # Sidecars inherit the validated owner-only parent directory DACL; validate via handle without
+                # racing SetNamedSecurityInfoW against SQLite's DeleteFileW on connection close.
+                validate_private_sidecar_if_present(p)
+            elif suffix in existed_before:
+                validate_private_sidecar_if_present(p)
+            else:
+                try:
+                    ensure_private_file(p)
+                except (FileNotFoundError, ValueError):
+                    if os.path.lexists(p):
+                        raise
+
+    @staticmethod
+    def _max_wal_frames_bound(page_count_before: int, page_count_after: int, *, btree_ops: int) -> int:
+        """Mathematical upper bound on WAL frames a transaction can append (never exceeds total DB pages)."""
+        if page_count_after <= 0:
+            return 0
+        new_pages = max(0, page_count_after - page_count_before)
+        tree_depth = max(3, page_count_after.bit_length())
+        return min(page_count_after, new_pages + 2 + btree_ops * tree_depth)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
@@ -358,8 +787,8 @@ class WebhookReceiverStore:
                 total += p.stat().st_size
         return total
 
-    def _projected_db_bytes(self, conn: sqlite3.Connection) -> int:
-        """Account for uncommitted transaction page growth plus on-disk DB/WAL/SHM bytes."""
+    def _projected_db_bytes(self, conn: sqlite3.Connection, *, pending_wal_frames: int = 0) -> int:
+        """Account for uncommitted transaction page growth and pending WAL frames plus on-disk DB/WAL/SHM bytes."""
         page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
         page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
         logical_main = page_count * page_size
@@ -368,7 +797,11 @@ class WebhookReceiverStore:
         shm_path = Path(f"{self.db_path}-shm")
         wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
         shm_size = shm_path.stat().st_size if shm_path.is_file() else 0
-        return max(main_size, logical_main) + wal_size + shm_size
+        pending_wal = 0
+        if pending_wal_frames > 0:
+            header = 32 if wal_size == 0 else 0
+            pending_wal = header + pending_wal_frames * (page_size + 24)
+        return max(main_size, logical_main) + wal_size + shm_size + pending_wal
 
     def _reclaim_space(self, conn: sqlite3.Connection) -> None:
         """Truncate WAL and compact freed pages outside a transaction so pruning recovers quota."""
@@ -452,7 +885,7 @@ class WebhookReceiverStore:
                 self.generation_id = str(gen_row["value"])
             conn.commit()
 
-    def _prune_locked(self, conn: sqlite3.Connection, now_epoch: float, operators: Iterable[str]) -> bool:
+    def _prune_locked(self, conn: sqlite3.Connection, now_epoch: float, operators: Iterable[str]) -> int:
         cutoff = now_epoch - float(self.delivery_ttl_seconds)
         deleted = 0
         deleted += conn.execute("DELETE FROM deliveries WHERE received_epoch < ?", (cutoff,)).rowcount or 0
@@ -506,7 +939,7 @@ class WebhookReceiverStore:
                     "UPDATE operator_meta SET min_available_seq = ? WHERE operator = ?",
                     (max(prev_min, new_min), op),
                 )
-        return deleted > 0
+        return deleted
 
     def enqueue_delivery(
         self,
@@ -519,6 +952,7 @@ class WebhookReceiverStore:
             raise ValueError("At least one operator is required to enqueue wakes.")
 
         now_epoch = float(self._now_fn())
+        existed_before = self._validate_existing_db_files(runtime=True)
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -530,8 +964,23 @@ class WebhookReceiverStore:
                     conn.commit()
                     return ("duplicate", [])
 
-                pruned = self._prune_locked(conn, now_epoch, op_list)
-                if pruned or self._projected_db_bytes(conn) > self.max_db_bytes:
+                prune_pages_before = int(conn.execute("PRAGMA page_count").fetchone()[0])
+                pruned_rows = self._prune_locked(conn, now_epoch, op_list)
+                if pruned_rows > 0 or self._projected_db_bytes(conn) > self.max_db_bytes:
+                    prune_pages_after = int(conn.execute("PRAGMA page_count").fetchone()[0])
+                    wal_path = Path(f"{self.db_path}-wal")
+                    # If WAL is already present/pinned and committing the prune itself would breach max_db_bytes, fail closed.
+                    if pruned_rows > 0 and wal_path.is_file() and wal_path.stat().st_size > 0:
+                        prune_frames = self._max_wal_frames_bound(
+                            prune_pages_before,
+                            prune_pages_after,
+                            btree_ops=max(1, pruned_rows) * 3 + len(op_list),
+                        )
+                        if self._projected_db_bytes(conn, pending_wal_frames=prune_frames) > self.max_db_bytes:
+                            conn.rollback()
+                            raise StorageQuotaExceededError(
+                                f"Receiver DB exceeds max_db_bytes ({self.max_db_bytes}) under pinned WAL during pruning"
+                            )
                     # Commit pruning before reclaiming so expired/capped rows are durably freed on disk.
                     conn.commit()
                     self._reclaim_space(conn)
@@ -549,6 +998,7 @@ class WebhookReceiverStore:
                     raise StorageQuotaExceededError(
                         f"Receiver DB exceeds max_db_bytes ({self.max_db_bytes}) after pruning"
                     )
+                page_count_before = int(conn.execute("PRAGMA page_count").fetchone()[0])
 
                 conn.execute(
                     """
@@ -659,55 +1109,73 @@ class WebhookReceiverStore:
                         }
                     )
 
-                self._prune_locked(conn, now_epoch, op_list)
-                # Post-insert DB quota check BEFORE commit: account for uncommitted transaction page growth.
-                if self._projected_db_bytes(conn) > self.max_db_bytes:
+                post_pruned = self._prune_locked(conn, now_epoch, op_list)
+                # Post-insert DB quota check BEFORE commit using a proven upper bound on WAL frames
+                # (bounded by total DB pages and touched B-tree depth across inserts + any cap prune).
+                page_count_after = int(conn.execute("PRAGMA page_count").fetchone()[0])
+                btree_ops = 2 + 4 * len(op_list) + post_pruned * 3
+                pending_frames = self._max_wal_frames_bound(
+                    page_count_before, page_count_after, btree_ops=btree_ops
+                )
+                if self._projected_db_bytes(conn, pending_wal_frames=pending_frames) > self.max_db_bytes:
                     conn.rollback()
                     raise StorageQuotaExceededError(
                         f"Receiver DB exceeds max_db_bytes ({self.max_db_bytes}) after enqueue"
                     )
                 conn.commit()
+                self._harden_newly_created_db_files(existed_before)
                 return ("accepted", enqueued)
             except Exception:
                 conn.rollback()
                 raise
 
     def read_next_wake(self, operator: str, *, after_seq: int = 0) -> dict[str, Any]:
-        """Non-mutating cursor read returning oldest wake with seq > after_seq plus watermarks."""
+        """Atomic non-mutating cursor read returning oldest wake with seq > after_seq plus watermarks."""
         if type(after_seq) is not int or after_seq < 0:
             raise ValueError("after_seq must be a non-negative integer")
         with closing(self._connect()) as conn:
-            meta = conn.execute(
-                "SELECT latest_seq, min_available_seq FROM operator_meta WHERE operator = ?",
-                (operator,),
-            ).fetchone()
-            latest_seq = int(meta["latest_seq"]) if meta else 0
-            min_available_seq = int(meta["min_available_seq"]) if meta else 0
-
-            cursor_gap = False
-            if after_seq > 0:
-                if after_seq > latest_seq or (min_available_seq > 0 and after_seq < min_available_seq - 1):
-                    cursor_gap = True
-
-            wake: dict[str, Any] | None = None
-            if not cursor_gap:
-                row = conn.execute(
-                    """
-                    SELECT operator, wake_id, delivery_id, repo, event, action,
-                           target_kind, target_number, item_id, head_sha, sender_login,
-                           dedup_key, received_at, revision, seq
-                    FROM wake_queue
-                    WHERE operator = ? AND seq > ?
-                    ORDER BY seq ASC
-                    LIMIT 1
-                    """,
-                    (operator, after_seq),
+            conn.execute("BEGIN")
+            try:
+                meta = conn.execute(
+                    "SELECT latest_seq, min_available_seq FROM operator_meta WHERE operator = ?",
+                    (operator,),
                 ).fetchone()
-                if row is not None:
-                    wake = dict(row)
+                latest_seq = int(meta["latest_seq"]) if meta else 0
+                min_available_seq = int(meta["min_available_seq"]) if meta else 0
+
+                cursor_gap = False
+                if after_seq == 0:
+                    # Fresh observer starting after retention pruned seq 1+ must run a bounded recovery sweep.
+                    if min_available_seq > 1:
+                        cursor_gap = True
+                else:
+                    if after_seq > latest_seq or (min_available_seq > 0 and after_seq < min_available_seq - 1):
+                        cursor_gap = True
+
+                wake: dict[str, Any] | None = None
+                if not cursor_gap:
+                    row = conn.execute(
+                        """
+                        SELECT operator, wake_id, delivery_id, repo, event, action,
+                               target_kind, target_number, item_id, head_sha, sender_login,
+                               dedup_key, received_at, revision, seq
+                        FROM wake_queue
+                        WHERE operator = ? AND seq > ?
+                        ORDER BY seq ASC
+                        LIMIT 1
+                        """,
+                        (operator, after_seq),
+                    ).fetchone()
+                    if row is not None:
+                        wake = dict(row)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
             return {
                 "status": "ok",
+                "operator": operator,
                 "receiver_generation": self.generation_id,
                 "wake": wake,
                 "min_available_seq": min_available_seq,
@@ -746,6 +1214,81 @@ def _authenticate_bearer(
     return matched
 
 
+class _DeadlineBufferedStream:
+    """Unbuffered-recv stream enforcing a genuine overall transport deadline before/after every single recv()."""
+
+    def __init__(
+        self,
+        recv_fn: Callable[[int], bytes],
+        settimeout_fn: Callable[[float | None], None],
+        deadline: float | None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._recv = recv_fn
+        self._settimeout = settimeout_fn
+        self.deadline: float | None = deadline
+        self._clock = clock
+        self._buf = bytearray()
+
+    def _recv_more(self, hint: int = 4096) -> bytes:
+        if self.deadline is not None:
+            remaining = self.deadline - self._clock()
+            if remaining <= 0:
+                raise TimeoutError("request_deadline_exceeded")
+            self._settimeout(remaining)
+        chunk = self._recv(max(1, min(hint, 8192)))
+        if self.deadline is not None and self._clock() > self.deadline:
+            raise TimeoutError("request_deadline_exceeded")
+        return chunk
+
+    def readline(self, size: int = -1) -> bytes:
+        limit = size if (size is not None and size >= 0) else None
+        while True:
+            search_end = len(self._buf) if limit is None else min(len(self._buf), limit)
+            nl = self._buf.find(b"\n", 0, search_end)
+            if nl != -1:
+                out = bytes(self._buf[: nl + 1])
+                del self._buf[: nl + 1]
+                return out
+            if limit is not None and len(self._buf) >= limit:
+                out = bytes(self._buf[:limit])
+                del self._buf[:limit]
+                return out
+            chunk = self._recv_more(4096)
+            if not chunk:
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+            self._buf.extend(chunk)
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks = [bytes(self._buf)]
+            self._buf.clear()
+            while True:
+                chunk = self._recv_more(8192)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+        while len(self._buf) < size:
+            chunk = self._recv_more(size - len(self._buf))
+            if not chunk:
+                break
+            self._buf.extend(chunk)
+        take = min(size, len(self._buf))
+        out = bytes(self._buf[:take])
+        del self._buf[:take]
+        return out
+
+    def flush(self) -> None:
+        return
+
+    def close(self) -> None:
+        self._buf.clear()
+
+
 class ReceiverHTTPServer(ThreadingHTTPServer):
     """Bounded-concurrency, credential-free loopback receiver with non-mutating cursor waits."""
 
@@ -768,6 +1311,7 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         max_requests: int | None = None,
         rejected_rate_limit: int = 20,
         rejected_window_seconds: float = 10.0,
+        on_wait_enter: Callable[[str], None] | None = None,
     ) -> None:
         if not _is_numeric_loopback(host):
             raise ValueError(
@@ -780,6 +1324,9 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         self.operator_tokens = validate_operator_tokens(operator_tokens, trusted_owners)
         if not webhook_secret:
             raise ValueError("webhook_secret must be non-empty")
+
+        addr = ipaddress.ip_address(host.strip("[]"))
+        self.address_family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
 
         self.store = store
         self.webhook_secret = webhook_secret
@@ -798,9 +1345,13 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         # Reserve at least 1 slot for POST /webhook so waiting readers cannot starve deliveries.
         self._waiter_sem = threading.BoundedSemaphore(max(1, self.max_concurrent_connections - 1))
         self._wake_cond = threading.Condition()
+        self._active_cond = threading.Condition()
+        self._active_handlers = 0
+        self.active_waiters = 0
+        self._on_wait_enter = on_wait_enter
         self._stopping = False
 
-        super().__init__((host, port), _ReceiverHandler)
+        super().__init__((str(addr), port), _ReceiverHandler)
         self.timeout = 0.25
 
     def process_request(self, request, client_address) -> None:
@@ -819,13 +1370,25 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
             finally:
                 self.shutdown_request(request)
             return
-        super().process_request(request, client_address)
+        with self._active_cond:
+            self._active_handlers += 1
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            with self._active_cond:
+                self._active_handlers -= 1
+                self._active_cond.notify_all()
+            self._conn_sem.release()
+            raise
 
     def process_request_thread(self, request, client_address) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
             self._conn_sem.release()
+            with self._active_cond:
+                self._active_handlers -= 1
+                self._active_cond.notify_all()
 
     def record_success_request(self) -> int:
         with self._req_lock:
@@ -857,14 +1420,20 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         try:
             deadline = time.monotonic() + min(wait_seconds, 30.0)
             with self._wake_cond:
-                while not self._stopping:
-                    res = self.store.read_next_wake(operator, after_seq=after_seq)
-                    if res["wake"] is not None or res["cursor_gap"]:
-                        return res
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return res
-                    self._wake_cond.wait(timeout=remaining)
+                self.active_waiters += 1
+                try:
+                    if self._on_wait_enter is not None:
+                        self._on_wait_enter(operator)
+                    while not self._stopping:
+                        res = self.store.read_next_wake(operator, after_seq=after_seq)
+                        if res["wake"] is not None or res["cursor_gap"]:
+                            return res
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return res
+                        self._wake_cond.wait(timeout=remaining)
+                finally:
+                    self.active_waiters -= 1
             return self.store.read_next_wake(operator, after_seq=after_seq)
         finally:
             self._waiter_sem.release()
@@ -890,6 +1459,14 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
             with self._wake_cond:
                 self._stopping = True
                 self._wake_cond.notify_all()
+            # Wait briefly for in-flight handler threads to flush their HTTP responses before returning.
+            drain_deadline = time.monotonic() + 5.0
+            with self._active_cond:
+                while self._active_handlers > 0:
+                    rem = drain_deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._active_cond.wait(timeout=rem)
 
 
 class _ReceiverHandler(BaseHTTPRequestHandler):
@@ -898,6 +1475,27 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         self.request.settimeout(self.server.socket_timeout)
+        # Replace buffered SocketIO rfile with a per-recv deadline stream so fragmented reads cannot exceed socket_timeout.
+        try:
+            self.rfile.close()
+        except OSError:
+            pass
+        self._deadline_rfile = _DeadlineBufferedStream(
+            self.request.recv,
+            self.request.settimeout,
+            time.monotonic() + self.server.socket_timeout,
+        )
+        self.rfile = self._deadline_rfile
+
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (TimeoutError, socket.timeout):
+            self.close_connection = True
+            try:
+                self._reject(408, {"status": "rejected", "reason": "request_timeout"})
+            except OSError:
+                pass
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -930,7 +1528,10 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
             return (413, b"")
         if length == 0:
             return (None, b"")
-        data = self.rfile.read(length)
+        try:
+            data = self.rfile.read(length)
+        except (TimeoutError, socket.timeout):
+            return (408, b"")
         if len(data) != length:
             return (400, b"")
         return (None, data)
@@ -976,11 +1577,12 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
             if not math.isfinite(wait_seconds) or wait_seconds < 0 or wait_seconds > 30.0:
                 self._reject(400, {"status": "rejected", "reason": "wait_seconds_out_of_range"})
                 return
+            self._deadline_rfile.deadline = None
             self.request.settimeout(max(self.server.socket_timeout, wait_seconds + 5.0))
 
-        self.server.record_success_request()
         result = self.server.wait_for_wake(operator, after_seq, wait_seconds)
         self._send_json(200, result)
+        self.server.record_success_request()
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
@@ -1003,8 +1605,8 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
             max_body_bytes=self.server.max_body_bytes,
         )
         if status == 202:
-            self.server.record_success_request()
             self._send_json(202, payload)
+            self.server.record_success_request()
             return
         if status != 200 or envelope is None:
             self._reject(status, payload)
@@ -1019,7 +1621,6 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
             self._send_json(507, {"status": "quota_exceeded", "reason": str(exc)})
             return
 
-        self.server.record_success_request()
         if outcome == "accepted":
             self.server.notify_wakes()
         self._send_json(
@@ -1030,6 +1631,7 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
                 "enqueued": len(enqueued),
             },
         )
+        self.server.record_success_request()
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -1057,13 +1659,19 @@ class ReceiverPullClient:
         bearer_token: str,
         *,
         timeout_seconds: float = DEFAULT_SOCKET_TIMEOUT,
+        max_response_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.base_url = validate_pull_base_url(base_url)
         token = bearer_token.strip()
         if len(token) < MIN_TOKEN_LENGTH:
             raise ValueError(f"bearer_token must be at least {MIN_TOKEN_LENGTH} characters")
+        if type(max_response_bytes) is not int or max_response_bytes < 1:
+            raise ValueError("max_response_bytes must be a positive integer")
         self.bearer_token = token
         self.timeout_seconds = timeout_seconds
+        self.max_response_bytes = max_response_bytes
+        self._clock = clock or time.monotonic
         parsed = urllib.parse.urlparse(self.base_url)
         handlers: list[Any] = [
             _NoRedirectHandler(),
@@ -1074,14 +1682,49 @@ class ReceiverPullClient:
             handlers.insert(0, urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
 
-    def poll_next(self, *, after_seq: int = 0, wait_seconds: float = 0.0) -> dict[str, Any]:
+    def _read_bounded_response(self, resp: Any, *, deadline: float) -> bytes:
+        raw_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+        read_one = getattr(resp, "read1", None) or resp.read
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            if getattr(resp, "isclosed", lambda: False)():
+                break
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise ReceiverClientError("Receiver response read exceeded total deadline")
+            if raw_sock is not None and raw_sock.fileno() != -1:
+                raw_sock.settimeout(remaining)
+            chunk = read_one(min(8192, self.max_response_bytes + 1 - total))
+            if self._clock() > deadline:
+                raise ReceiverClientError("Receiver response read exceeded total deadline")
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > self.max_response_bytes:
+                raise ReceiverClientError(
+                    f"Receiver response exceeded max_response_bytes ({self.max_response_bytes})"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def poll_next(
+        self,
+        *,
+        after_seq: int = 0,
+        wait_seconds: float = 0.0,
+        operator: str | None = None,
+    ) -> dict[str, Any]:
         if type(after_seq) is not int or after_seq < 0:
             raise ValueError("after_seq must be a non-negative integer")
         if not math.isfinite(wait_seconds) or wait_seconds < 0 or wait_seconds > 30.0:
             raise ValueError("wait_seconds must be finite and within [0, 30]")
-        qs = f"after_seq={after_seq}"
+        params: list[tuple[str, str]] = [("after_seq", str(after_seq))]
         if wait_seconds > 0:
-            qs += f"&wait_seconds={wait_seconds:g}"
+            params.append(("wait_seconds", f"{wait_seconds:g}"))
+        if operator:
+            params.append(("operator", operator.strip()))
+        qs = urllib.parse.urlencode(params)
         url = f"{self.base_url}/wakes/next?{qs}"
         headers = {
             "Authorization": f"Bearer {self.bearer_token}",
@@ -1089,9 +1732,10 @@ class ReceiverPullClient:
         }
         req = urllib.request.Request(url, headers=headers, method="GET")
         timeout = max(self.timeout_seconds, wait_seconds + 5.0) if wait_seconds > 0 else self.timeout_seconds
+        deadline = self._clock() + timeout
         try:
             with self._opener.open(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
+                raw = self._read_bounded_response(resp, deadline=deadline).decode("utf-8")
                 data = json.loads(raw) if raw else {}
                 if not isinstance(data, dict):
                     raise ReceiverClientError("Malformed receiver JSON response")
@@ -1100,5 +1744,7 @@ class ReceiverPullClient:
             if 300 <= exc.code < 400:
                 raise ReceiverClientError(f"HTTP redirects are forbidden (status {exc.code})") from exc
             raise ReceiverClientError(f"Receiver returned HTTP {exc.code}") from exc
-        except urllib.error.URLError as exc:
-            raise ReceiverClientError(f"Receiver connection failed: {exc.reason}") from exc
+        except (urllib.error.URLError, TimeoutError, UnicodeDecodeError, ValueError) as exc:
+            if isinstance(exc, ReceiverClientError):
+                raise
+            raise ReceiverClientError(f"Receiver request failed: {exc}") from exc

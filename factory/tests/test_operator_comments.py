@@ -160,6 +160,42 @@ class TestOperatorCommentsReadOnly(unittest.TestCase):
         self.assertEqual(fp1, fp2)
         self.assertNotEqual(fp1, fp3)
 
+    def test_reconcile_tracks_latest_peer_comment_id_on_same_inline_thread(self) -> None:
+        pr1 = _make_pr(
+            threads=(
+                ReviewThreadRecord(
+                    id="PRRT_kwDOThread2",
+                    is_resolved=False,
+                    is_outdated=False,
+                    path="factory/operator/observer.py",
+                    line=10,
+                    comments=(
+                        ReviewThreadComment("PRRC_A", None, "K0V4C", "First question?", "2026-12-13T10:01:00Z"),
+                    ),
+                ),
+            )
+        )
+        pr2 = _make_pr(
+            threads=(
+                ReviewThreadRecord(
+                    id="PRRT_kwDOThread2",
+                    is_resolved=False,
+                    is_outdated=False,
+                    path="factory/operator/observer.py",
+                    line=10,
+                    comments=(
+                        ReviewThreadComment("PRRC_A", None, "K0V4C", "First question?", "2026-12-13T10:01:00Z"),
+                        ReviewThreadComment("PRRC_B", None, "K0V4C", "Follow-up on same thread?", "2026-12-13T10:02:00Z"),
+                    ),
+                ),
+            )
+        )
+        rec1 = reconcile_comment_targets(pr1, expected_responder="TeodorDjelic")
+        rec2 = reconcile_comment_targets(pr2, expected_responder="TeodorDjelic")
+        self.assertEqual(rec1.targets[0].latest_peer_comment_id, "PRRC_A")
+        self.assertEqual(rec2.targets[0].latest_peer_comment_id, "PRRC_B")
+        self.assertNotEqual(rec1.targets[0].latest_peer_comment_id, rec2.targets[0].latest_peer_comment_id)
+
 
 if __name__ == "__main__":
     unittest.main()
