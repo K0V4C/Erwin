@@ -8,6 +8,8 @@
 - **Accounts add capabilities, never lockouts:** Optional cloud accounts enable multi-device sync, shared budgets, cloud push alerts, and future backend-assisted integrations without restricting or degrading offline functionality.
 - **Cloud-gated by explicit owner confirmation:** No cloud provider (Supabase or Firebase) is selected or provisioned, no cloud SDK is added to `app/pubspec.yaml`, and no live external API integration is implemented until the owner explicitly confirms setup via [`docs/cloud-setup.html`](cloud-setup.html).
 - **Honest engineering & financial accuracy:** Currency-safe arithmetic, explicit calendar boundaries, transparent conflict handling, reproducible fixtures, and zero speculative claims (no fake "conflict-free" live DB syncing, no false "globally optimal greedy settlement" claims, and no custom cryptography).
+- **Strict product & legal compliance:** Erwin must **never** implement live trading, live buying, or live selling of stocks or cryptocurrencies, and must **never** facilitate illegal activities. Investment features remain strictly informational/read-only tracking and analytics.
+- **Security & zero-knowledge baseline:** Ongoing attack-resilience controls, zero-knowledge/operator-unreadable storage target policy (not yet implemented), secure account-recovery flows, and periodic audit requirements are defined in [`docs/security.md`](security.md) (`Related: #74`).
 
 ## 2. Current Application Baseline
 
@@ -81,7 +83,7 @@ Erwin targets **Android, iOS, macOS, Linux, Windows, and Web** with full **offli
 ### 4.7 Investments (Manual Holdings & Optional Live Prices)
 - Manual tracking of stock and crypto holdings, transaction history, purchase dates, quantities, cost basis, and realized/unrealized performance.
 - **Optional live price tracking:** Only enabled after the user configures a market-data provider/key and confirms licensing and rate-limit terms. Always display last-updated timestamps and clear stale-price indicators, and never expose privileged API keys in client binaries.
-- Strictly informational tracking: **no trading execution and no investment/financial advice**.
+- Strictly informational/read-only tracking and analytics: Erwin must **never** implement live trading, live buying, or live selling of stocks or cryptocurrencies, must **never** provide investment/financial advice, and must **never** facilitate illegal activities.
 
 ### 4.8 Configurable Home Widget Whiteboard
 - Home / Dashboard acts as a user-configurable widget whiteboard where users can add, remove, reorder, and resize widgets where appropriate.
@@ -124,6 +126,8 @@ All cloud features are strictly optional, account-gated, and blocked until expli
 
 ## 5. Phased Delivery Roadmap
 
+For the current Done / In Progress / To-Do status snapshot, see the [Feature Tracking Board](../README.md#feature-tracking-board).
+
 Delivery is organized into 8 dependency-ordered phases (`#8`–`#45`) indexed in [`docs/roadmap.md`](roadmap.md):
 - **Phase 0 (Ready Now):** PR merge build validation across all 6 platforms (`#8`) and this documentation/cloud-guide package (`#9`).
 - **Phase 1 (Research):** Syncthing storage, QR standards, settlement algorithm, Balkan localization, Open Banking feasibility, and post-quantum security (`#10`–`#15`).
@@ -136,7 +140,8 @@ Delivery is organized into 8 dependency-ordered phases (`#8`–`#45`) indexed in
 
 ## 6. Explicit Non-Goals
 
-- **No trading, brokerage, or financial advice:** Investments are strictly tracking and analytics.
+- **No live trading, live stock/crypto buying & selling, brokerage, or financial advice:** Erwin must **never** implement live trading, live buying, or live selling of stocks or cryptocurrencies; investment features remain strictly informational/read-only tracking and analytics.
+- **No facilitation of illegal activities:** Erwin must **never** implement features or workflows that facilitate illegal activities.
 - **No automatic payment execution:** QR scanning pre-fills draft entries for user confirmation; it never initiates transfers.
 - **No screen scraping or unlicensed bank access:** Bank integrations require licensed, consented read-only Open Banking providers.
 - **No custom cryptography:** Security relies strictly on vetted, standardized algorithms and maintained libraries.
