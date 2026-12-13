@@ -1,0 +1,37 @@
+{
+  "repo": "K0V4C/Erwin",
+  "maintainers": [
+    "K0V4C",
+    "TeodorDjelic"
+  ],
+  "prs": {
+    "101": {
+      "owner": "K0V4C",
+      "branch": "factory/fixture-101",
+      "head_sha": "1111111111111111111111111111111111111101",
+      "evidence": {
+        "summary": "Fixture PR 101 adds offline budget summary formatting.",
+        "checks_status": "passing",
+        "changed_files": [
+          "app/lib/features/budget/summary_formatter.dart",
+          "app/test/features/budget/summary_formatter_test.dart"
+        ],
+        "verified_fact": "All 12 unit tests pass and zero network calls are introduced."
+      }
+    },
+    "102": {
+      "owner": "TeodorDjelic",
+      "branch": "factory/fixture-102",
+      "head_sha": "2222222222222222222222222222222222222202",
+      "evidence": {
+        "summary": "Fixture PR 102 hardens local export filename sanitization.",
+        "checks_status": "passing",
+        "changed_files": [
+          "app/lib/core/export/filename_sanitizer.dart",
+          "app/test/core/export/filename_sanitizer_test.dart"
+        ],
+        "verified_fact": "Path traversal and control-character regression tests pass locally."
+      }
+    }
+  }
+}
