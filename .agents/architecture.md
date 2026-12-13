@@ -12,6 +12,7 @@ lib/
   app.dart                  Root MaterialApp shell, localization scope, and routing setup
   l10n/                     ARB translation bundles (`app_en.arb`, `app_sr.arb`, `app_sr_Latn.arb`) & generated `AppLocalizations`
   core/
+    cloud/                  Provider-neutral cloud service contracts, DTOs, client boundary, offline adapters & registry
     domain/                 Pure currency, money, local date, entity ID, and period interval value objects
     l10n/                   Locale resolver, reactive LocaleController, preference store, FormatService, and locale UI widgets
     navigation/             Adaptive 5-destination mobile & desktop shell + master/detail layout
@@ -25,6 +26,7 @@ lib/
 - Keep feature code isolated under `app/lib/features/<feature>/` (data, domain, presentation).
 - Shared UI tokens and reusable primitives live under `app/lib/core/`.
 - Do not mix UI widgets with direct I/O or persistence calls; inject repositories/services so logic is unit-testable.
+- Feature code consumes optional cloud capabilities exclusively through injected `app/lib/core/cloud/` interfaces (`CloudAuthService`, `CloudSyncService`, `CloudSharedBudgetService`, `CloudPushService`, `CloudMarketProxyService`, `CloudBankingProxyService`) rather than direct cloud SDKs or network sockets.
 - **Compliance boundary (no live trading / no illegal facilitation):** Never implement live trading, live buying, or live selling of stocks or cryptocurrencies — whether directly or through external integrations (for example, brokerage, exchange, wallet-execution, or order-routing APIs) — and never implement capabilities that facilitate illegal activities. Investment modules under `app/lib/features/` remain strictly informational/read-only tracking and analytics (optional user-configured read-only market-data feeds only, per `docs/product-spec.md` Section 4.7).
 
 ## Cross-Platform Sharing, Simplicity & Test Separation

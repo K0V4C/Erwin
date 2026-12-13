@@ -23,7 +23,15 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Options:** 1) Add haiku (claude-haiku-5.5, high) as a 4th mandatory parallel review_panel slot alongside gemini, argon, and sol without touching protected factory/bin/* scripts; 2) Modify protected factory/bin/route and factory/bin/job to support an optional opt-in review_panel flag.
 - **Choice:** Option 1: Add haiku (claude-haiku-5.5, high) as the 4th mandatory review_panel slot and route steps.intake to claude-haiku-5.5 (medium), keeping gemini-4-neon for primary reasoning/security steps and leaving factory/bin/* untouched.
 
-## D-003: Persist user locale preference with shared_preferences behind LocalePreferenceStore
+## D-003: Pure-Dart Zero-Dependency Cloud Contract Layer & Honest Offline Adapters
+- **Date:** 2026-12-12T22:02:23+00:00
+- **Job:** issue-72-730e8a6f8eff4697831dbfa68fa1c613
+- **Status:** proposed
+- **Context:** Issue #72 requires provider-neutral, Azure-ready app-side cloud contracts under app/lib/core/cloud/ without provisioning Azure resources or adding cloud/HTTP SDKs before owner cloud sign-off.
+- **Options:** (A) Add package:http and optional HTTP loopback flags; (B) Pure-Dart CloudTransport abstraction with zero new pubspec dependencies, unconditional HTTPS enforcement in CloudConfig, explicit Money JSON helper in core/cloud/, and honest offline-adapter split (empty/noop reads & idempotent disconnects succeed while remote mutations return CloudErrorCode.offline).
+- **Choice:** Selected (B) to preserve zero-dependency cross-platform portability across android/ios/macos/linux/windows/web, eliminate HTTP downgrade misconfiguration risk, keep app/lib/core/domain/ untouched, and prevent offline mode from silently misreporting unsynced remote mutations as succeeded.
+
+## D-007: Persist user locale preference with shared_preferences behind LocalePreferenceStore
 - **Date:** 2026-12-12T22:17:24+00:00
 - **Job:** issue-20-7ebaa5172e174a0bb07cff94103a35e0
 - **Status:** accepted
@@ -31,7 +39,7 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Options:** 1) shared_preferences behind an abstract LocalePreferenceStore interface; 2) bespoke dart:io file + web storage implementation; 3) wait for SQLite persistence layer.
 - **Choice:** Use shared_preferences (^2.3.0) behind LocalePreferenceStore with SharedPreferencesLocalePreferenceStore as the default implementation and InMemoryLocalePreferenceStore for tests. Also add cupertino_ui (^1.1.8, already transitive via material_ui) as a direct dependency for non-deprecated GlobalCupertinoLocalizations on Flutter 3.47+.
 
-## D-004: LocaleController serialized persistence, independent resolvedSystemLocale, and Linux-scoped Serbian goldens
+## D-008: LocaleController serialized persistence, independent resolvedSystemLocale, and Linux-scoped Serbian goldens
 - **Date:** 2026-12-12T22:55:25+00:00
 - **Job:** issue-20-7ebaa5172e174a0bb07cff94103a35e0
 - **Status:** accepted

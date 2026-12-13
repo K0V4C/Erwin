@@ -43,6 +43,7 @@ factory/
 .github/
   skills/factory/SKILL.md         Orchestrator skill (/factory)
   skills/factory-visualize/       Terminal loop visualizer skill (/factory-visualize -> claude-haiku-5.5)
+  skills/pr-monitor/SKILL.md      Periodic PR & issue monitor (/pr-monitor -> 5m snapshot-gated Haiku triage, bounded fixes, 4-model council)
   skills/ponytail*/SKILL.md       Vendored Ponytail lean/YAGNI skills (/ponytail, /ponytail-review,
                                   /ponytail-audit, /ponytail-debt, /ponytail-help)
   agents/*.md                     Role-specific custom agents (feature-planner, intake, spec-writer, builder,
