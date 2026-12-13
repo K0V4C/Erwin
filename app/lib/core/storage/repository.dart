@@ -136,6 +136,13 @@ final class LocalEntityRepository<T> implements EntityRepository<T> {
         recordId: recordId,
         cause: error,
       );
+    } on Exception catch (error) {
+      throw StorageCorruptionError(
+        'Failed to deserialize persisted entity record.',
+        collection: collection,
+        recordId: recordId,
+        cause: error,
+      );
     }
   }
 }

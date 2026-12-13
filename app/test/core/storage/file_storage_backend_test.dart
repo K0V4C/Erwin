@@ -324,6 +324,76 @@ void main() {
         expect(result, isNull);
       }
 
+      // Android default path shape: /data/user/0/<pkg>/files with /data/user/0 -> /data/data allowed.
+      for (final target in <String>['/data/data', '/data/user/0']) {
+        final result = await runAliasCheck(
+          dirPath: '/data/user/0/com.erwin.app/files',
+          isDarwin: false,
+          isAndroid: true,
+          types: <String, FileSystemEntityType>{
+            '/data': FileSystemEntityType.directory,
+            '/data/user': FileSystemEntityType.directory,
+            '/data/user/0': FileSystemEntityType.link,
+            '/data/user/0/com.erwin.app': FileSystemEntityType.directory,
+          },
+          linkTargets: <String, String>{'/data/user/0': target},
+        );
+        expect(result, isNull);
+      }
+
+      // Android: /data/user/0 resolving to an unexpected target is rejected.
+      await expectLater(
+        runAliasCheck(
+          dirPath: '/data/user/0/com.erwin.app/files',
+          isDarwin: false,
+          isAndroid: true,
+          types: <String, FileSystemEntityType>{
+            '/data': FileSystemEntityType.directory,
+            '/data/user': FileSystemEntityType.directory,
+            '/data/user/0': FileSystemEntityType.link,
+          },
+          linkTargets: <String, String>{'/data/user/0': '/data/user/10'},
+        ),
+        throwsA(isA<StorageIoError>()),
+      );
+
+      // Android: user symlink under /data/user/0/<pkg>/ is rejected.
+      await expectLater(
+        runAliasCheck(
+          dirPath: '/data/user/0/com.erwin.app/evil_link',
+          isDarwin: false,
+          isAndroid: true,
+          types: <String, FileSystemEntityType>{
+            '/data': FileSystemEntityType.directory,
+            '/data/user': FileSystemEntityType.directory,
+            '/data/user/0': FileSystemEntityType.link,
+            '/data/user/0/com.erwin.app': FileSystemEntityType.directory,
+            '/data/user/0/com.erwin.app/evil_link': FileSystemEntityType.link,
+          },
+          linkTargets: <String, String>{
+            '/data/user/0': '/data/data',
+            '/data/user/0/com.erwin.app/evil_link': '/sdcard/evil',
+          },
+        ),
+        throwsA(isA<StorageIoError>()),
+      );
+
+      // Non-Android: /data/user/0 -> /data/data is rejected.
+      await expectLater(
+        runAliasCheck(
+          dirPath: '/data/user/0/com.erwin.app/files',
+          isDarwin: false,
+          isAndroid: false,
+          types: <String, FileSystemEntityType>{
+            '/data': FileSystemEntityType.directory,
+            '/data/user': FileSystemEntityType.directory,
+            '/data/user/0': FileSystemEntityType.link,
+          },
+          linkTargets: <String, String>{'/data/user/0': '/data/data'},
+        ),
+        throwsA(isA<StorageIoError>()),
+      );
+
       // Android: /data/data -> /evil and user symlink under /data/data are rejected.
       await expectLater(
         runAliasCheck(

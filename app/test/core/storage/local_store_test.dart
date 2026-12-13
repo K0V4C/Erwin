@@ -895,5 +895,126 @@ void main() {
         '${'[' * 500}"${'{' * 500}',
       );
     });
+
+    test('deep newer-schema envelope within byte cap raises UnsupportedSchemaVersionError with bytes unchanged', () async {
+      String nestedArrays(int depth) => '${'[' * depth}0${']' * depth}';
+
+      final newerBeforeDeep = Uint8List.fromList(
+        utf8.encode(
+          '{"format":"erwin.local_store","schemaVersion":2,'
+          '"updatedAtUtc":"2026-12-12T18:00:00.000Z",'
+          '"collections":{"future":${nestedArrays(5000)}}}',
+        ),
+      );
+      final newerAfterDeep = Uint8List.fromList(
+        utf8.encode(
+          '{"collections":{"future":${nestedArrays(5000)}},'
+          '"format":"erwin.local_store","schemaVersion":3,'
+          '"updatedAtUtc":"2026-12-12T18:00:00.000Z"}',
+        ),
+      );
+
+      for (final (payload, expectedVersion) in <(Uint8List, int)>[
+        (newerBeforeDeep, 2),
+        (newerAfterDeep, 3),
+      ]) {
+        final backend = InMemoryStorageBackend(initialBytes: payload);
+        final store = LocalStore(backend: backend);
+        await expectLater(
+          store.open(),
+          throwsA(
+            isA<UnsupportedSchemaVersionError>()
+                .having(
+                  (UnsupportedSchemaVersionError e) => e.storedVersion,
+                  'storedVersion',
+                  expectedVersion,
+                )
+                .having(
+                  (UnsupportedSchemaVersionError e) => e.supportedVersion,
+                  'supportedVersion',
+                  1,
+                ),
+          ),
+        );
+        expect(store.isOpen, isFalse);
+        expect(backend.rawBytesSnapshot, equals(payload));
+      }
+
+      // Malformed/unbalanced deep newer-schema envelope must still be StorageCorruptionError.
+      final malformedDeepNewer = Uint8List.fromList(
+        utf8.encode(
+          '{"format":"erwin.local_store","schemaVersion":2,'
+          '"collections":${'[' * 5000}0${'}' * 5000}}',
+        ),
+      );
+      final malformedBackend = InMemoryStorageBackend(
+        initialBytes: malformedDeepNewer,
+      );
+      final malformedStore = LocalStore(backend: malformedBackend);
+      await expectLater(
+        malformedStore.open(),
+        throwsA(isA<StorageCorruptionError>()),
+      );
+      expect(malformedStore.isOpen, isFalse);
+      expect(malformedBackend.rawBytesSnapshot, equals(malformedDeepNewer));
+    });
+
+    test('rejects invalid normalized calendar timestamps and missing explicit timezone while accepting valid leap day', () async {
+      const invalidTimestamps = <String>[
+        '2026-02-30T12:00:00.000Z',
+        '2026-02-29T12:00:00.000Z',
+        '2026-04-31T12:00:00.000Z',
+        '2026-13-01T12:00:00.000Z',
+        '2026-02-28T24:00:00.000Z',
+        '2026-02-28T12:00:00.000',
+        '2026-02-28T12:00:00.000+25:00',
+      ];
+
+      for (final ts in invalidTimestamps) {
+        final rawBytes = Uint8List.fromList(
+          utf8.encode(
+            jsonEncode(<String, Object?>{
+              'format': kStorageEnvelopeFormat,
+              'schemaVersion': 1,
+              'updatedAtUtc': ts,
+              'collections': <String, Object?>{},
+            }),
+          ),
+        );
+        final backend = InMemoryStorageBackend(initialBytes: rawBytes);
+        final store = LocalStore(backend: backend);
+        await expectLater(
+          store.open(),
+          throwsA(isA<StorageCorruptionError>()),
+          reason: 'timestamp "$ts" must be rejected as StorageCorruptionError',
+        );
+        expect(store.isOpen, isFalse);
+        expect(backend.rawBytesSnapshot, equals(rawBytes));
+      }
+
+      // Valid leap-day controls (UTC and explicit offset).
+      for (final validTs in <String>[
+        '2024-02-29T12:00:00.000Z',
+        '2024-02-29T14:00:00.000+02:00',
+      ]) {
+        final rawBytes = Uint8List.fromList(
+          utf8.encode(
+            jsonEncode(<String, Object?>{
+              'format': kStorageEnvelopeFormat,
+              'schemaVersion': 1,
+              'updatedAtUtc': validTs,
+              'collections': <String, Object?>{},
+            }),
+          ),
+        );
+        final store = LocalStore(
+          backend: InMemoryStorageBackend(initialBytes: rawBytes),
+        );
+        await store.open();
+        expect(store.isOpen, isTrue);
+        expect(store.schemaVersion, 1);
+        await store.close();
+      }
+    });
   });
 }

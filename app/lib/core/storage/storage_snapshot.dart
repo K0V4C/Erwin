@@ -13,6 +13,9 @@ const int kMaxStoragePayloadBytes = 32 * 1024 * 1024;
 
 final RegExp _collectionNamePattern = RegExp(r'^[a-z][a-z0-9_]{0,63}$');
 final RegExp _positiveIntegerTokenPattern = RegExp(r'^[1-9][0-9]*$');
+final RegExp _strictIso8601TimestampPattern = RegExp(
+  r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-](\d{2}):(\d{2}))$',
+);
 
 const Set<String> _windowsReservedDeviceNames = <String>{
   'CON',
@@ -272,6 +275,21 @@ final class StorageSnapshot {
       );
     }
 
+    final metadata = _inspectTopLevelEnvelopeMetadata(text);
+    if (metadata != null &&
+        metadata.format == kStorageEnvelopeFormat &&
+        metadata.schemaVersionToken != null &&
+        _positiveIntegerTokenPattern.hasMatch(metadata.schemaVersionToken!)) {
+      final scannedVersion = int.tryParse(metadata.schemaVersionToken!);
+      if (scannedVersion != null &&
+          scannedVersion > maxSupportedSchemaVersion) {
+        throw UnsupportedSchemaVersionError(
+          storedVersion: scannedVersion,
+          supportedVersion: maxSupportedSchemaVersion,
+        );
+      }
+    }
+
     _assertJsonNestingDepthWithinLimit(text);
 
     final Object? decoded;
@@ -296,7 +314,7 @@ final class StorageSnapshot {
       );
     }
 
-    final schemaVersionToken = _extractTopLevelSchemaVersionToken(text);
+    final schemaVersionToken = metadata?.schemaVersionToken;
     final rawVersion = decoded['schemaVersion'];
     if (schemaVersionToken == null ||
         !_positiveIntegerTokenPattern.hasMatch(schemaVersionToken) ||
@@ -320,7 +338,7 @@ final class StorageSnapshot {
         'Persisted store is missing a valid updatedAtUtc timestamp.',
       );
     }
-    final parsedUpdatedAt = DateTime.tryParse(rawUpdatedAt);
+    final parsedUpdatedAt = _parseStrictIso8601Timestamp(rawUpdatedAt);
     if (parsedUpdatedAt == null) {
       throw const StorageCorruptionError(
         'Persisted store has an unparseable updatedAtUtc timestamp.',
@@ -440,10 +458,67 @@ void _assertJsonNestingDepthWithinLimit(
   }
 }
 
-/// Extracts the raw JSON value token for the top-level `"schemaVersion"` field
-/// from syntactically valid JSON object text so dart2js/Web rejects decimal or
-/// exponent tokens (`1.0`, `1e0`) identically to native Dart.
-String? _extractTopLevelSchemaVersionToken(String text) {
+DateTime? _parseStrictIso8601Timestamp(String raw) {
+  final match = _strictIso8601TimestampPattern.firstMatch(raw);
+  if (match == null) {
+    return null;
+  }
+  final year = int.parse(match.group(1)!);
+  final month = int.parse(match.group(2)!);
+  final day = int.parse(match.group(3)!);
+  final hour = int.parse(match.group(4)!);
+  final minute = int.parse(match.group(5)!);
+  final second = int.parse(match.group(6)!);
+
+  if (month < 1 || month > 12) {
+    return null;
+  }
+  if (day < 1 || day > _daysInMonth(year, month)) {
+    return null;
+  }
+  if (hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+
+  final tz = match.group(8)!;
+  if (tz != 'Z') {
+    final offsetHour = int.parse(match.group(9)!);
+    final offsetMinute = int.parse(match.group(10)!);
+    if (offsetHour > 23 || offsetMinute > 59) {
+      return null;
+    }
+  }
+
+  return DateTime.tryParse(raw)?.toUtc();
+}
+
+int _daysInMonth(int year, int month) {
+  switch (month) {
+    case 2:
+      final isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+      return isLeap ? 29 : 28;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30;
+    default:
+      return 31;
+  }
+}
+
+final class _TopLevelEnvelopeMetadata {
+  const _TopLevelEnvelopeMetadata({this.format, this.schemaVersionToken});
+
+  final String? format;
+  final String? schemaVersionToken;
+}
+
+/// Inspects top-level `"format"` and `"schemaVersion"` metadata with a bounded,
+/// nonrecursive O(N) scan before applying the supported-schema payload nesting
+/// limit, so deep newer-schema envelopes still surface
+/// [UnsupportedSchemaVersionError] while malformed containers are rejected.
+_TopLevelEnvelopeMetadata? _inspectTopLevelEnvelopeMetadata(String text) {
   final length = text.length;
   var pos = _skipJsonWhitespace(text, 0);
   if (pos >= length || text.codeUnitAt(pos) != 0x7b) {
@@ -451,10 +526,12 @@ String? _extractTopLevelSchemaVersionToken(String text) {
   }
   pos = _skipJsonWhitespace(text, pos + 1);
   if (pos < length && text.codeUnitAt(pos) == 0x7d) {
-    return null;
+    final trailing = _skipJsonWhitespace(text, pos + 1);
+    return trailing == length ? const _TopLevelEnvelopeMetadata() : null;
   }
 
-  String? token;
+  String? format;
+  String? schemaVersionToken;
   while (pos < length) {
     if (text.codeUnitAt(pos) != 0x22) {
       return null;
@@ -463,7 +540,15 @@ String? _extractTopLevelSchemaVersionToken(String text) {
     if (keyEnd < 0) {
       return null;
     }
-    final key = jsonDecode(text.substring(pos, keyEnd));
+    final Object? key;
+    try {
+      key = jsonDecode(text.substring(pos, keyEnd));
+    } on FormatException {
+      return null;
+    }
+    if (key is! String) {
+      return null;
+    }
     pos = _skipJsonWhitespace(text, keyEnd);
     if (pos >= length || text.codeUnitAt(pos) != 0x3a) {
       return null;
@@ -474,8 +559,22 @@ String? _extractTopLevelSchemaVersionToken(String text) {
     if (pos < 0) {
       return null;
     }
-    if (key == 'schemaVersion') {
-      token = text.substring(valueStart, pos);
+    if (key == 'format') {
+      final token = text.substring(valueStart, pos);
+      if (token.length <= 128 && token.startsWith('"')) {
+        try {
+          final decodedFormat = jsonDecode(token);
+          if (decodedFormat is String) {
+            format = decodedFormat;
+          }
+        } on FormatException {
+          return null;
+        }
+      } else {
+        format = null;
+      }
+    } else if (key == 'schemaVersion') {
+      schemaVersionToken = text.substring(valueStart, pos);
     }
     pos = _skipJsonWhitespace(text, pos);
     if (pos >= length) {
@@ -483,6 +582,10 @@ String? _extractTopLevelSchemaVersionToken(String text) {
     }
     final next = text.codeUnitAt(pos);
     if (next == 0x7d) {
+      final trailing = _skipJsonWhitespace(text, pos + 1);
+      if (trailing != length) {
+        return null;
+      }
       break;
     }
     if (next != 0x2c) {
@@ -490,7 +593,10 @@ String? _extractTopLevelSchemaVersionToken(String text) {
     }
     pos = _skipJsonWhitespace(text, pos + 1);
   }
-  return token;
+  return _TopLevelEnvelopeMetadata(
+    format: format,
+    schemaVersionToken: schemaVersionToken,
+  );
 }
 
 int _skipJsonWhitespace(String text, int start) {
@@ -510,6 +616,9 @@ int _scanJsonStringEnd(String text, int start) {
   var pos = start + 1;
   while (pos < text.length) {
     final c = text.codeUnitAt(pos);
+    if (c < 0x20) {
+      return -1;
+    }
     if (c == 0x5c) {
       pos += 2;
       continue;
@@ -531,7 +640,7 @@ int _scanJsonValueEnd(String text, int start) {
     return _scanJsonStringEnd(text, start);
   }
   if (first == 0x7b || first == 0x5b) {
-    var depth = 0;
+    final stack = <int>[];
     var pos = start;
     while (pos < text.length) {
       final c = text.codeUnitAt(pos);
@@ -542,11 +651,15 @@ int _scanJsonValueEnd(String text, int start) {
         }
         continue;
       }
-      if (c == 0x7b || c == 0x5b) {
-        depth++;
+      if (c == 0x7b) {
+        stack.add(0x7d);
+      } else if (c == 0x5b) {
+        stack.add(0x5d);
       } else if (c == 0x7d || c == 0x5d) {
-        depth--;
-        if (depth == 0) {
+        if (stack.isEmpty || stack.removeLast() != c) {
+          return -1;
+        }
+        if (stack.isEmpty) {
           return pos + 1;
         }
       }
@@ -564,9 +677,9 @@ int _scanJsonValueEnd(String text, int start) {
         c == 0x2c ||
         c == 0x7d ||
         c == 0x5d) {
-      return pos;
+      return pos > start ? pos : -1;
     }
     pos++;
   }
-  return pos;
+  return pos > start ? pos : -1;
 }

@@ -70,6 +70,20 @@ final class _ReusingMapCodec implements EntityCodec<_ExpenseRecord> {
       const _ExpenseCodec().fromJson(json);
 }
 
+final class _ThrowingOrdinaryExceptionCodec
+    implements EntityCodec<_ExpenseRecord> {
+  const _ThrowingOrdinaryExceptionCodec();
+
+  @override
+  Map<String, Object?> toJson(_ExpenseRecord entity) =>
+      const _ExpenseCodec().toJson(entity);
+
+  @override
+  _ExpenseRecord fromJson(Map<String, Object?> json) {
+    throw Exception('Invalid secretField=${json['secretField']}');
+  }
+}
+
 final class _FailNextWriteBackend implements StorageBackend {
   _FailNextWriteBackend(this.inner);
 
@@ -287,6 +301,60 @@ void main() {
 
       // Corrupted record must still exist in the underlying store.
       expect(await store.get('expenses', id.value), isNotNull);
+    });
+
+    test('wraps ordinary Exception thrown by EntityCodec.fromJson as sanitized StorageCorruptionError in getById and getAll without mutating bytes', () async {
+      final backend = InMemoryStorageBackend();
+      final store = LocalStore(backend: backend);
+      await store.open();
+
+      final id = EntityId.generate();
+      const rawSecretValue = 'SECRET_SALARY_555444_EUR';
+      await store.put('expenses', id.value, <String, Object?>{
+        'id': id.value,
+        'secretField': rawSecretValue,
+      });
+      final bytesBefore = backend.rawBytesSnapshot!;
+
+      final repo = LocalEntityRepository<_ExpenseRecord>(
+        store: store,
+        collection: 'expenses',
+        codec: const _ThrowingOrdinaryExceptionCodec(),
+      );
+
+      for (final readCall in <Future<Object?> Function()>[
+        () => repo.getById(id),
+        () => repo.getAll(),
+      ]) {
+        await expectLater(
+          readCall(),
+          throwsA(
+            isA<StorageCorruptionError>()
+                .having(
+                  (StorageCorruptionError e) => e.collection,
+                  'collection',
+                  'expenses',
+                )
+                .having(
+                  (StorageCorruptionError e) => e.recordId,
+                  'recordId',
+                  id.value,
+                )
+                .having(
+                  (StorageCorruptionError e) => e.message,
+                  'message',
+                  isNot(contains(rawSecretValue)),
+                )
+                .having(
+                  (StorageCorruptionError e) => e.toString(),
+                  'toString',
+                  isNot(contains(rawSecretValue)),
+                ),
+          ),
+        );
+      }
+
+      expect(backend.rawBytesSnapshot, equals(bytesBefore));
     });
   });
 

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import '../storage_backend.dart';
 import '../storage_error.dart';
 import '../storage_snapshot.dart';
+import 'native_file_ops.dart';
 
 typedef StorageDirectoryResolver = Future<Directory> Function();
 typedef StorageFileReplacer = Future<void> Function(
@@ -25,6 +26,7 @@ final class FileStorageBackend implements StorageBackend {
     this.fileName = defaultFileName,
     this.maxPayloadBytes = kMaxStoragePayloadBytes,
     this._replaceFile,
+    this._onBeforeCommit,
     bool? isWindows,
     bool? isDarwin,
     bool? isAndroid,
@@ -35,6 +37,8 @@ final class FileStorageBackend implements StorageBackend {
        _isWindows = isWindows ?? Platform.isWindows,
        _isDarwin = isDarwin ?? (Platform.isMacOS || Platform.isIOS),
        _isAndroid = isAndroid ?? Platform.isAndroid,
+       _hasCustomResolvers =
+           entityTypeResolver != null || linkTargetResolver != null,
        _entityType = entityTypeResolver ?? FileSystemEntity.type,
        _resolveSymlinks =
            linkTargetResolver ??
@@ -77,8 +81,8 @@ final class FileStorageBackend implements StorageBackend {
     '/etc',
   };
 
-  // Standard Android /data/data alias targets.
-  static const Set<String> _androidDataAliasTargets = <String>{
+  // Standard Android OS alias pair (/data/data <-> /data/user/0).
+  static const Set<String> _androidDataAliasPair = <String>{
     '/data/user/0',
     '/data/data',
   };
@@ -88,16 +92,37 @@ final class FileStorageBackend implements StorageBackend {
   final String fileName;
   final int maxPayloadBytes;
   final StorageFileReplacer? _replaceFile;
+  final NativeBeforeCommitHook? _onBeforeCommit;
   final bool _isWindows;
   final bool _isDarwin;
   final bool _isAndroid;
+  final bool _hasCustomResolvers;
   final StorageEntityTypeResolver _entityType;
   final StorageLinkTargetResolver _resolveSymlinks;
+
+  bool get _usePosixHandleOps =>
+      !_hasCustomResolvers && !_isWindows && !Platform.isWindows;
+
+  bool get _useWindowsHandleOps =>
+      !_hasCustomResolvers && _isWindows && Platform.isWindows;
 
   @override
   Future<Uint8List?> readRaw() async {
     try {
       final dir = await _resolveDirectory();
+      _assertNoRelativeSegments(dir.path, operation: 'read');
+      final absPath = _absolutePath(dir.path);
+      _assertNoRelativeSegments(absPath, operation: 'read');
+
+      if (_usePosixHandleOps) {
+        return await PosixHandleFileOps.instance.readFile(
+          absDirPath: absPath,
+          fileName: fileName,
+          maxPayloadBytes: maxPayloadBytes,
+          resolveAllowedAlias: _resolveAllowedSystemRootAlias,
+        );
+      }
+
       await _assertNoSymlinkedPathComponents(dir.path, operation: 'read');
 
       final String canonicalDir;
@@ -119,6 +144,13 @@ final class FileStorageBackend implements StorageBackend {
       }
 
       final targetPath = _joinPath(canonicalDir, fileName);
+      if (_useWindowsHandleOps) {
+        return WindowsHandleFileOps.instance.readFile(
+          targetPath: targetPath,
+          maxPayloadBytes: maxPayloadBytes,
+        );
+      }
+
       final entityType = await _entityType(targetPath, followLinks: false);
       if (entityType == FileSystemEntityType.link) {
         throw const StorageIoError(
@@ -218,6 +250,22 @@ final class FileStorageBackend implements StorageBackend {
 
     try {
       final dir = await _resolveDirectory();
+      _assertNoRelativeSegments(dir.path, operation: 'write');
+      final absPath = _absolutePath(dir.path);
+      _assertNoRelativeSegments(absPath, operation: 'write');
+
+      if (_usePosixHandleOps) {
+        await PosixHandleFileOps.instance.writeFile(
+          absDirPath: absPath,
+          fileName: fileName,
+          bytes: bytes,
+          resolveAllowedAlias: _resolveAllowedSystemRootAlias,
+          replaceFile: _replaceFile,
+          onBeforeCommit: _onBeforeCommit,
+        );
+        return;
+      }
+
       await _assertNoSymlinkedPathComponents(dir.path, operation: 'write');
 
       String canonicalDir;
@@ -240,11 +288,25 @@ final class FileStorageBackend implements StorageBackend {
         );
       }
 
+      if (_useWindowsHandleOps) {
+        await WindowsHandleFileOps.instance.writeFile(
+          canonicalDir: canonicalDir,
+          fileName: fileName,
+          bytes: bytes,
+          replaceFile: _replaceFile,
+        );
+        return;
+      }
+
       final targetPath = _joinPath(canonicalDir, fileName);
       await _assertRegularFileOrAbsent(targetPath, operation: 'write');
 
       tempFile = await _createExclusiveTempFile(canonicalDir);
-      final raf = await tempFile.open(mode: FileMode.writeOnly);
+      await _assertContainedRegularTempFile(
+        tempFile.path,
+        canonicalDir: canonicalDir,
+      );
+      final raf = await tempFile.open(mode: FileMode.writeOnlyAppend);
       try {
         await _assertContainedRegularTempFile(
           tempFile.path,
@@ -315,17 +377,20 @@ final class FileStorageBackend implements StorageBackend {
     return Directory(dirPath).absolute.path;
   }
 
-  Future<bool> _isAllowedSystemRootAlias(String prefix) async {
+  Future<String?> _resolveAllowedSystemRootAlias(String prefix) async {
     if (_isDarwin && _darwinSystemRootAliases.contains(prefix)) {
       final resolved = await _resolveSymlinks(prefix);
-      return resolved == '/private$prefix';
+      return resolved == '/private$prefix' ? resolved : null;
     }
-    if (_isAndroid && prefix == '/data/data') {
+    if (_isAndroid && _androidDataAliasPair.contains(prefix)) {
       final resolved = await _resolveSymlinks(prefix);
-      return _androidDataAliasTargets.contains(resolved);
+      return _androidDataAliasPair.contains(resolved) ? resolved : null;
     }
-    return false;
+    return null;
   }
+
+  Future<bool> _isAllowedSystemRootAlias(String prefix) async =>
+      (await _resolveAllowedSystemRootAlias(prefix)) != null;
 
   Future<void> _assertNoSymlinkedPathComponents(
     String dirPath, {
