@@ -1,4 +1,4 @@
-"""Phone-first operator comment rendering, guardrails, and reply reconciliation."""
+"""Strictly read-only reply-marker extraction, reconciliation, and material fingerprinting."""
 
 from __future__ import annotations
 
@@ -19,52 +19,18 @@ LEGACY_MARKER_RE = re.compile(
     r"(?m)^ {0,3}Re:[ \t]+([A-Za-z0-9_+/=-]{3,128})(?=$|[\s—–:;,.)\]!])"
 )
 
-FORBIDDEN_PROSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("modern GitHub GraphQL node ID", re.compile(r"\b(?:IC|PRR|PRRT|PRRC)_[A-Za-z0-9_-]{4,}\b")),
-    ("legacy GitHub GraphQL node ID", re.compile(r"\b(?:MDE|MDI|MDQ)[A-Za-z0-9+/]{12,}={0,2}\b")),
-    ("visible Re: line prefix", re.compile(r"(?m)^\s*Re:\s*[A-Za-z0-9_+/=-]+")),
-    (
-        "inline visible Re: opaque ID",
-        re.compile(r"(?i)\bRe:\s*(?:IC|PRR|PRRT|PRRC|MDE|MDI|MDQ|\d{6,})[A-Za-z0-9_+/=-]*"),
-    ),
-    ("full 40- or 64-char SHA", re.compile(r"\b[0-9a-f]{40}(?:[0-9a-f]{24})?\b")),
-    ("internal job ID", re.compile(r"\bissue-\d+-[0-9a-f]{16,}\b")),
-    (
-        "internal UUID",
-        re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"),
-    ),
-    ("internal work_id", re.compile(r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+:comment:\d+\b")),
-)
-
-# Affirmative approval phrases that are untrue unless structured evidence proves approval.
-_AFFIRMATIVE_APPROVAL_RE = re.compile(
-    r"(?i)(?<!not\s)(?<!isn't\s)(?<!is not\s)(?<!never\s)(?<!un)\b"
-    r"(?:is\s+approved|has\s+been\s+approved|approved\s+this\s+(?:pr|pull\s+request|commit)|lgtm[,!\s]+approved)\b"
-)
-
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 _BLOCKQUOTE_OPEN_RE = re.compile(r"^ {0,3}>")
 _INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _PARA_BREAK_RE = re.compile(r"(\n[ \t]*\n)")
-
-
-@dataclass(frozen=True)
-class OperatorComment:
-    lead: str
-    maintainer: str
-    required_edits: tuple[str, ...] = ()
-    optional_suggestions: tuple[str, ...] = ()
-    next_actor: str | None = None
-    next_action: str | None = None
-    reply_target_ids: tuple[str, ...] = ()
-    is_inline_reply: bool = False
-    verified_approval_state: str | None = None  # "approved" | "prior_approved" | "not_approved" | "pending" | None
+# Non-whitespace sentinel replaces inline code spans so "`note` <!-- erwin: Re: ID -->" is never standalone.
+_CODE_SPAN_SENTINEL = "\x00"
 
 
 def _strip_paragraph_code_spans(para: str) -> str:
-    """Linear-time O(n) CommonMark code-span stripper for one paragraph (no per-tick rescan)."""
+    """Linear-time O(n) CommonMark code-span stripper replacing spans with non-whitespace sentinel."""
     runs = [(m.start(), m.end(), m.end() - m.start()) for m in _BACKTICK_RUN_RE.finditer(para)]
     if len(runs) < 2:
         return para
@@ -89,6 +55,7 @@ def _strip_paragraph_code_spans(para: str) -> str:
         ptrs[length] = p
         if p < len(indices):
             close_idx = indices[p]
+            out.append(_CODE_SPAN_SENTINEL)
             pos = runs[close_idx][1]
             idx = close_idx + 1
         else:
@@ -101,11 +68,12 @@ def _strip_paragraph_code_spans(para: str) -> str:
 
 
 def strip_non_authoritative_markdown(body: str) -> str:
-    """Normalize CRLF and strip fenced blocks (matching char/len or EOF), indented code, blockquotes, and code spans."""
+    """Normalize CRLF and strip fences, blockquotes (+ lazy continuations), indented code, and code spans."""
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
     kept_lines: list[str] = []
     fence_char: str | None = None
     fence_len = 0
+    in_blockquote = False
 
     for line in normalized.split("\n"):
         if fence_char is not None:
@@ -115,16 +83,29 @@ def strip_non_authoritative_markdown(body: str) -> str:
                 fence_len = 0
             continue
 
+        if not line.strip():
+            in_blockquote = False
+            kept_lines.append(line)
+            continue
+
+        if _BLOCKQUOTE_OPEN_RE.match(line):
+            in_blockquote = True
+            continue
+
         open_m = _FENCE_OPEN_RE.match(line)
         if open_m:
             marker, info = open_m.group(1), open_m.group(2)
-            # CommonMark: backtick fence info strings cannot contain backticks (otherwise it is an inline code span).
             if marker[0] == "~" or "`" not in info:
+                in_blockquote = False
                 fence_char = marker[0]
                 fence_len = len(marker)
                 continue
 
-        if _BLOCKQUOTE_OPEN_RE.match(line) or _INDENTED_CODE_RE.match(line):
+        if in_blockquote:
+            # Drop lazy blockquote continuation lines until a blank line or structural break.
+            continue
+
+        if _INDENTED_CODE_RE.match(line):
             continue
         kept_lines.append(line)
 
@@ -137,7 +118,7 @@ def strip_non_authoritative_markdown(body: str) -> str:
 
 
 def extract_reply_targets(raw_body: str) -> list[str]:
-    """Extract hidden <!-- erwin: Re: ... --> and legacy visible Re: <id> targets."""
+    """Extract standalone hidden <!-- erwin: Re: ... --> and legacy visible Re: <id> targets."""
     if not raw_body:
         return []
     cleaned = strip_non_authoritative_markdown(raw_body)
@@ -158,68 +139,6 @@ def extract_reply_targets(raw_body: str) -> list[str]:
             found.append(target_id)
 
     return found
-
-
-def _validate_prose(prose: str, verified_approval_state: str | None) -> None:
-    for label, pattern in FORBIDDEN_PROSE_PATTERNS:
-        match = pattern.search(prose)
-        if match:
-            raise ValueError(f"Operator comment prose contains forbidden {label}: {match.group(0)!r}")
-
-    if verified_approval_state not in {"approved", "prior_approved", None}:
-        if _AFFIRMATIVE_APPROVAL_RE.search(prose):
-            raise ValueError(
-                f"Truth-in-status violation: prose claims approval while verified_approval_state={verified_approval_state!r}"
-            )
-
-
-def render_operator_comment(spec: OperatorComment) -> str:
-    """Render a phone-first operator comment with deterministic guardrails and hidden marker."""
-    lead = spec.lead.strip()
-    if not lead:
-        raise ValueError("OperatorComment.lead must be non-empty.")
-
-    maintainer = spec.maintainer.strip().lstrip("@")
-    if not maintainer:
-        raise ValueError("OperatorComment.maintainer must be non-empty.")
-
-    if spec.is_inline_reply and spec.reply_target_ids:
-        raise ValueError("Inline replies must not append top-level hidden Re: markers.")
-
-    sections: list[str] = [lead]
-
-    if spec.required_edits:
-        bullets = "\n".join(f"- {item.strip()}" for item in spec.required_edits if item.strip())
-        if bullets:
-            sections.append(f"**Required edits:**\n{bullets}")
-
-    if spec.optional_suggestions:
-        bullets = "\n".join(f"- {item.strip()}" for item in spec.optional_suggestions if item.strip())
-        if bullets:
-            sections.append(f"**Optional suggestions:**\n{bullets}")
-
-    if spec.next_actor or spec.next_action:
-        if not (spec.next_actor and spec.next_action):
-            raise ValueError("Both next_actor and next_action are required when specifying a handoff.")
-        sections.append(f"**Next:** {spec.next_actor.strip()} {spec.next_action.strip()}")
-
-    sections.append(f"*Posted by an AI agent on behalf of @{maintainer}.*")
-    prose = "\n\n".join(sections)
-
-    _validate_prose(prose, spec.verified_approval_state)
-
-    if spec.reply_target_ids:
-        cleaned_ids: list[str] = []
-        for raw_id in spec.reply_target_ids:
-            tid = raw_id.strip()
-            if not TARGET_ID_RE.fullmatch(tid):
-                raise ValueError(f"Invalid reply target ID: {raw_id!r}")
-            cleaned_ids.append(tid)
-        unique_sorted = sorted(set(cleaned_ids))
-        marker = f"<!-- erwin: Re: {', '.join(unique_sorted)} -->"
-        return f"{prose}\n\n{marker}"
-
-    return prose
 
 
 @dataclass(frozen=True)
@@ -254,13 +173,12 @@ def reconcile_comment_targets(
     expected_responder: str,
     trusted_owners: Iterable[str] = DEFAULT_TRUSTED_OWNERS,
 ) -> CommentReconciliation:
-    """Reconcile answered vs unanswered peer comments, reviews, and inline threads."""
+    """Reconcile answered vs unanswered peer comments, reviews, and inline threads (read-only)."""
     owners = tuple(o.strip().lstrip("@") for o in trusted_owners if o.strip())
     responder = normalize_owner(expected_responder, owners)
     if responder is None:
         raise ValueError(f"expected_responder {expected_responder!r} is not a trusted owner")
 
-    # Collect valid top-level replies authored strictly by expected_responder.
     responder_top_replies: list[tuple[str, str, list[str]]] = []
     for c in pr.comments:
         if normalize_owner(c.author, owners) == responder:
@@ -275,7 +193,6 @@ def reconcile_comment_targets(
 
     reconciled: list[ReconciledTarget] = []
 
-    # 1. Top-level trusted peer comments
     for c in pr.comments:
         c_owner = normalize_owner(c.author, owners)
         if c_owner is None or c_owner == responder:
@@ -303,7 +220,6 @@ def reconcile_comment_targets(
             )
         )
 
-    # 2. Top-level trusted peer reviews with body or CHANGES_REQUESTED
     for r in pr.reviews:
         r_owner = normalize_owner(r.author, owners)
         if r_owner is None or r_owner == responder:
@@ -333,7 +249,6 @@ def reconcile_comment_targets(
             )
         )
 
-    # 3. Inline review threads (replied via root comment databaseId)
     for thread in pr.review_threads:
         if not thread.comments:
             continue
@@ -376,18 +291,15 @@ def reconcile_comment_targets(
             )
         )
 
-    answered = frozenset(t.target_id for t in reconciled if t.answered)
-    unanswered = frozenset(t.target_id for t in reconciled if not t.answered)
-    awaiting = frozenset(t.target_id for t in reconciled if t.blocker_status == "awaiting_peer_acceptance")
-    open_blockers = frozenset(t.target_id for t in reconciled if t.blocker_status == "open_blocker")
-
     return CommentReconciliation(
         expected_responder=responder,
         targets=tuple(reconciled),
-        answered_target_ids=answered,
-        unanswered_target_ids=unanswered,
-        awaiting_peer_acceptance_ids=awaiting,
-        open_blocker_ids=open_blockers,
+        answered_target_ids=frozenset(t.target_id for t in reconciled if t.answered),
+        unanswered_target_ids=frozenset(t.target_id for t in reconciled if not t.answered),
+        awaiting_peer_acceptance_ids=frozenset(
+            t.target_id for t in reconciled if t.blocker_status == "awaiting_peer_acceptance"
+        ),
+        open_blocker_ids=frozenset(t.target_id for t in reconciled if t.blocker_status == "open_blocker"),
     )
 
 

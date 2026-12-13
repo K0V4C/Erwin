@@ -1,4 +1,4 @@
-"""Configuration loader and fail-closed defaults for factory.operator."""
+"""Configuration loader and fail-closed defaults for factory.operator (Slice 1 read-only)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ if str(_BIN_DIR) not in sys.path:
 
 from factory_lib import atomic_write_json, file_lock, load_config, utc_now  # noqa: E402
 
-VALID_MODES = frozenset({"disabled", "shadow", "live"})
+VALID_MODES = frozenset({"disabled", "shadow"})
 DEFAULT_TRUSTED_OWNERS = ("K0V4C", "TeodorDjelic")
 DEFAULT_PARKING_LABELS = (
     "factory:parked",
@@ -21,8 +21,6 @@ DEFAULT_PARKING_LABELS = (
     "factory:needs-human",
     "factory:in-progress",
 )
-DEFAULT_TIMEBOX_MINUTES: dict[str, int] = {"small": 60, "medium": 150, "large": 240}
-DEFAULT_EXTENSION_MINUTES: dict[str, int] = {"small": 15, "medium": 30, "large": 60}
 MIN_RECONCILE_INTERVAL_SECONDS = 300
 
 
@@ -69,38 +67,50 @@ class OperatorConfig:
     peer: str = "TeodorDjelic"
     trusted_owners: tuple[str, str] = DEFAULT_TRUSTED_OWNERS
     reconcile_interval_seconds: int = MIN_RECONCILE_INTERVAL_SECONDS
-    own_pr_fix_limit: int = 2
-    peer_review_limit: int = 1
-    reserved_peer_review_slots: int = 1
-    new_issue_pass_limit: int = 1
-    total_worker_slots: int = 4
-    max_retries: int = 2
-    retry_base_seconds: float = 30.0
-    timebox_minutes: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_TIMEBOX_MINUTES))
-    extension_minutes: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_EXTENSION_MINUTES))
-    blocked_label: str = "status:blocked"
-    needs_human_label: str = "factory:needs-human"
-    suspicious_label: str = "suspicious"
-    parking_labels: tuple[str, ...] = DEFAULT_PARKING_LABELS
-    session_db_path: Path = field(default_factory=lambda: Path("~/.copilot/session-store.db").expanduser())
-    daily_budget_usd: float = 25.0
     max_body_bytes: int = 65536
+    max_concurrent_connections: int = 8
+    max_deliveries: int = 5000
+    max_wake_targets_per_operator: int = 256
+    delivery_ttl_seconds: int = 86400
+    max_db_bytes: int = 16_777_216
+    min_target_read_interval_seconds: int = 15
+    max_pages_per_query: int = 10
+    max_requests_per_pr: int = 30
+    max_requests_per_tick: int = 120
+    parking_labels: tuple[str, ...] = DEFAULT_PARKING_LABELS
     receiver_bind_host: str = "127.0.0.1"
     receiver_port: int = 0
     state_dir: Path = field(default_factory=lambda: Path("factory/jobs/operator/K0V4C"))
-    worktree_root: Path = field(default_factory=lambda: Path("../Erwin-pr-monitor-worktrees"))
-    raw_factory_config: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if self.mode == "live":
+            raise ValueError("Live mode is deferred to #100 follow-up; Slice 1 supports only disabled and shadow.")
         if self.mode not in VALID_MODES:
             raise ValueError(f"Invalid operator mode: {self.mode!r}")
         assert_valid_interval(self.reconcile_interval_seconds)
-        if self.reserved_peer_review_slots < 1:
-            raise ValueError("reserved_peer_review_slots must be >= 1")
-        if self.own_pr_fix_limit < 1 or self.peer_review_limit < 1:
-            raise ValueError("Concurrency limits must be >= 1")
-        if self.mode == "live" and not self.enabled:
-            raise ValueError("Live mode requires operator.enabled=true in configuration.")
+        for name in (
+            "max_body_bytes",
+            "max_concurrent_connections",
+            "max_deliveries",
+            "max_wake_targets_per_operator",
+            "delivery_ttl_seconds",
+            "max_db_bytes",
+            "max_pages_per_query",
+            "max_requests_per_pr",
+            "max_requests_per_tick",
+        ):
+            val = getattr(self, name)
+            if type(val) is not int or val < 1:
+                raise ValueError(f"{name} must be a positive integer, got {val!r}")
+        if type(self.min_target_read_interval_seconds) is not int or self.min_target_read_interval_seconds < 0:
+            raise ValueError("min_target_read_interval_seconds must be a non-negative integer")
+
+
+def _positive_int_opt(op_raw: dict[str, Any], key: str, default: int) -> int:
+    val = op_raw.get(key, default)
+    if type(val) is not int or val < 1:
+        raise ValueError(f"operator.{key} must be a positive integer, got {val!r}")
+    return val
 
 
 def load_operator_config(
@@ -111,7 +121,7 @@ def load_operator_config(
     allow_shadow: bool = False,
     state_dir_override: Path | None = None,
 ) -> OperatorConfig:
-    """Load merged factory config with strict disabled-by-default operator posture."""
+    """Load merged factory config with strict disabled-by-default read-only Slice 1 posture."""
     repo_root = Path(repo_root).resolve()
     raw = load_config(repo_root)
     op_raw = raw.get("operator", {}) if isinstance(raw.get("operator"), dict) else {}
@@ -121,53 +131,42 @@ def load_operator_config(
         raise ValueError(f"operator.enabled must be a JSON boolean, got {raw_enabled!r}")
     enabled = raw_enabled
 
-    configured_mode = str(op_raw.get("mode", "disabled")).strip().lower()
-    if configured_mode not in VALID_MODES:
-        raise ValueError(f"Invalid configured operator mode: {configured_mode!r}")
-
-    # Real side effects (live) or shadow require explicit mode selection; never auto-activate from config alone.
     if mode_override is None:
         mode = "disabled"
     else:
         mode = mode_override.strip().lower()
+        if mode == "live":
+            raise ValueError("Live mode is deferred to #100 follow-up; Slice 1 supports only disabled and shadow.")
         if mode not in VALID_MODES:
             raise ValueError(f"Invalid operator mode: {mode!r}")
 
-    if mode == "live" and enabled is not True:
-        raise ValueError("Live mode requires boolean operator.enabled=true in local configuration and explicit --mode live.")
     if mode == "shadow" and not (enabled is True or allow_shadow):
         raise ValueError("Shadow mode requires boolean operator.enabled=true or --allow-shadow.")
 
-    raw_owners = raw.get("escalation", {}).get("owners", list(DEFAULT_TRUSTED_OWNERS))
-    owners = tuple(str(o).strip().lstrip("@") for o in raw_owners if str(o).strip())
-    if len(owners) != 2:
-        owners = DEFAULT_TRUSTED_OWNERS
+    raw_owners = raw.get("escalation", {}).get("owners")
+    if not isinstance(raw_owners, list):
+        raise ValueError("escalation.owners must be a list of exactly two distinct trusted owners.")
+    owners_list = [str(o).strip().lstrip("@") for o in raw_owners if isinstance(o, str) and o.strip()]
+    if len(owners_list) != 2 or len({o.lower() for o in owners_list}) != 2:
+        raise ValueError(
+            f"escalation.owners must define exactly two distinct non-empty trusted owners, got {raw_owners!r}"
+        )
+    owners = (owners_list[0], owners_list[1])
 
     chosen_login = operator_login or op_raw.get("operator") or raw.get("contributor") or owners[0]
     me, peer = resolve_me_and_peer(str(chosen_login), owners)
 
-    interval = int(op_raw.get("reconcile_interval_seconds", MIN_RECONCILE_INTERVAL_SECONDS))
+    interval = op_raw.get("reconcile_interval_seconds", MIN_RECONCILE_INTERVAL_SECONDS)
     assert_valid_interval(interval)
 
-    labels = raw.get("labels", {})
-    blocked_label = str(labels.get("blocked", "status:blocked"))
-    needs_human_label = str(labels.get("needs_human", "factory:needs-human"))
-    suspicious_label = str(labels.get("suspicious", "suspicious"))
-
-    session_raw = raw.get("usage", {}).get("session_db_path", "~/.copilot/session-store.db")
-    session_db_path = Path(str(session_raw)).expanduser()
-    daily_budget = float(raw.get("budgets", {}).get("daily_usd", 25.0))
+    min_read_interval = op_raw.get("min_target_read_interval_seconds", 15)
+    if type(min_read_interval) is not int or min_read_interval < 0:
+        raise ValueError(f"operator.min_target_read_interval_seconds must be >= 0, got {min_read_interval!r}")
 
     state_dir = (
         Path(state_dir_override).resolve()
         if state_dir_override is not None
         else (repo_root / "factory" / "jobs" / "operator" / me).resolve()
-    )
-    worktree_root = (repo_root / op_raw.get("worktree_root", "../Erwin-pr-monitor-worktrees")).resolve()
-
-    total_slots = max(
-        int(raw.get("parallel_worktrees", {}).get("max_concurrent", raw.get("concurrency", 4))),
-        int(op_raw.get("reserved_peer_review_slots", 1)) + 1,
     )
 
     return OperatorConfig(
@@ -179,34 +178,25 @@ def load_operator_config(
         peer=peer,
         trusted_owners=(owners[0], owners[1]),
         reconcile_interval_seconds=interval,
-        own_pr_fix_limit=int(op_raw.get("own_pr_fix_limit", 2)),
-        peer_review_limit=int(op_raw.get("peer_review_limit", 1)),
-        reserved_peer_review_slots=int(op_raw.get("reserved_peer_review_slots", 1)),
-        new_issue_pass_limit=int(op_raw.get("new_issue_pass_limit", 1)),
-        total_worker_slots=total_slots,
-        max_retries=int(op_raw.get("max_retries", 2)),
-        retry_base_seconds=float(op_raw.get("retry_base_seconds", 30.0)),
-        timebox_minutes=dict(DEFAULT_TIMEBOX_MINUTES),
-        extension_minutes=dict(DEFAULT_EXTENSION_MINUTES),
-        blocked_label=blocked_label,
-        needs_human_label=needs_human_label,
-        suspicious_label=suspicious_label,
+        max_body_bytes=_positive_int_opt(op_raw, "max_body_bytes", 65536),
+        max_concurrent_connections=_positive_int_opt(op_raw, "max_concurrent_connections", 8),
+        max_deliveries=_positive_int_opt(op_raw, "max_deliveries", 5000),
+        max_wake_targets_per_operator=_positive_int_opt(op_raw, "max_wake_targets_per_operator", 256),
+        delivery_ttl_seconds=_positive_int_opt(op_raw, "delivery_ttl_seconds", 86400),
+        max_db_bytes=_positive_int_opt(op_raw, "max_db_bytes", 16_777_216),
+        min_target_read_interval_seconds=min_read_interval,
+        max_pages_per_query=_positive_int_opt(op_raw, "max_pages_per_query", 10),
+        max_requests_per_pr=_positive_int_opt(op_raw, "max_requests_per_pr", 30),
+        max_requests_per_tick=_positive_int_opt(op_raw, "max_requests_per_tick", 120),
         parking_labels=DEFAULT_PARKING_LABELS,
-        session_db_path=session_db_path,
-        daily_budget_usd=daily_budget,
-        max_body_bytes=int(op_raw.get("max_body_bytes", 65536)),
         receiver_bind_host=str(op_raw.get("receiver_bind_host", "127.0.0.1")),
         receiver_port=int(op_raw.get("receiver_port", 0)),
         state_dir=state_dir,
-        worktree_root=worktree_root,
-        raw_factory_config=raw,
     )
 
 
 __all__ = [
-    "DEFAULT_EXTENSION_MINUTES",
     "DEFAULT_PARKING_LABELS",
-    "DEFAULT_TIMEBOX_MINUTES",
     "DEFAULT_TRUSTED_OWNERS",
     "MIN_RECONCILE_INTERVAL_SECONDS",
     "OperatorConfig",

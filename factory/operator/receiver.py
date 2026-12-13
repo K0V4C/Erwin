@@ -1,4 +1,4 @@
-"""Credential-free webhook receiver, SQLite WAL wake queue, and authenticated pull client."""
+"""Credential-free bounded loopback webhook receiver (non-mutating cursor feed) and pull client."""
 
 from __future__ import annotations
 
@@ -6,20 +6,27 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
+import os
 import re
 import sqlite3
 import ssl
+import stat
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from collections import deque
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
+
+from factory.operator.config import DEFAULT_TRUSTED_OWNERS, normalize_owner
 
 ALLOWLISTED_EVENTS = frozenset(
     {
@@ -38,10 +45,15 @@ SIGNATURE_RE = re.compile(r"^sha256=[0-9a-f]{64}$")
 SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 DEFAULT_MAX_BODY_BYTES = 65536
 DEFAULT_SOCKET_TIMEOUT = 5.0
+MIN_TOKEN_LENGTH = 16
 
 
 class ReceiverClientError(RuntimeError):
     """Raised on invalid URL policy, redirect, auth failure, or transport error."""
+
+
+class StorageQuotaExceededError(RuntimeError):
+    """Raised when SQLite storage remains above max_db_bytes after pruning."""
 
 
 @dataclass(frozen=True)
@@ -59,6 +71,7 @@ class WakeEnvelope:
     dedup_key: str
     received_at: str
     revision: int = 1
+    seq: int = 0
     operator: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -67,6 +80,77 @@ class WakeEnvelope:
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _validate_private_regular_file(path: Path) -> Path:
+    p = Path(path)
+    if p.is_symlink():
+        raise ValueError(f"Secret/token file must not be a symlink: {p}")
+    try:
+        st = os.lstat(p)
+    except OSError as exc:
+        raise ValueError(f"Cannot stat secret/token file {p}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Secret/token path must be a regular file: {p}")
+    if os.name == "posix" and (st.st_mode & 0o077) != 0:
+        raise ValueError(f"Secret/token file {p} must not be group/world-accessible (chmod 600 required)")
+    return p
+
+
+def read_private_secret_file(path: Path) -> bytes:
+    """Read raw webhook secret or bearer token from a private regular file (never argv)."""
+    p = _validate_private_regular_file(path)
+    data = p.read_bytes().strip()
+    if not data:
+        raise ValueError(f"Secret/token file is empty: {p}")
+    return data
+
+
+def read_private_token_file(path: Path) -> str:
+    token = read_private_secret_file(path).decode("utf-8").strip()
+    if len(token) < MIN_TOKEN_LENGTH:
+        raise ValueError(f"Bearer token must be at least {MIN_TOKEN_LENGTH} characters")
+    return token
+
+
+def validate_operator_tokens(
+    raw_tokens: Any,
+    trusted_owners: Iterable[str] = DEFAULT_TRUSTED_OWNERS,
+) -> dict[str, str]:
+    """Validate non-empty trusted-owner subset with strictly distinct >=16-char tokens."""
+    if not isinstance(raw_tokens, dict) or not raw_tokens:
+        raise ValueError("Tokens mapping must be a non-empty JSON object")
+    owners = tuple(o.strip().lstrip("@") for o in trusted_owners if o.strip())
+    validated: dict[str, str] = {}
+    seen_tokens: set[str] = set()
+    for raw_key, raw_val in raw_tokens.items():
+        canonical = normalize_owner(raw_key if isinstance(raw_key, str) else None, owners)
+        if canonical is None:
+            raise ValueError(f"Unknown or untrusted operator key in tokens mapping: {raw_key!r}")
+        if canonical in validated:
+            raise ValueError(f"Duplicate operator key in tokens mapping: {canonical!r}")
+        if not isinstance(raw_val, str) or len(raw_val.strip()) < MIN_TOKEN_LENGTH:
+            raise ValueError(
+                f"Bearer token for {canonical!r} must be a string of at least {MIN_TOKEN_LENGTH} characters"
+            )
+        tok = raw_val.strip()
+        if tok in seen_tokens:
+            raise ValueError("Operator bearer tokens must be strictly distinct across maintainers")
+        seen_tokens.add(tok)
+        validated[canonical] = tok
+    return validated
+
+
+def load_operator_tokens_file(
+    path: Path,
+    trusted_owners: Iterable[str] = DEFAULT_TRUSTED_OWNERS,
+) -> dict[str, str]:
+    p = _validate_private_regular_file(path)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Invalid tokens JSON file {p}: {exc}") from exc
+    return validate_operator_tokens(raw, trusted_owners)
 
 
 def sign_payload(secret: bytes, raw_body: bytes) -> str:
@@ -238,11 +322,25 @@ def validate_webhook_delivery(
 
 
 class WebhookReceiverStore:
-    """SQLite WAL durable delivery + per-operator coalescing wake queue."""
+    """SQLite WAL durable delivery + per-operator monotonic non-mutating wake feed with quotas."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        max_deliveries: int = 5000,
+        max_wake_targets_per_operator: int = 256,
+        delivery_ttl_seconds: int = 86400,
+        max_db_bytes: int = 16_777_216,
+        now_fn: Callable[[], float] | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_deliveries = max_deliveries
+        self.max_wake_targets_per_operator = max_wake_targets_per_operator
+        self.delivery_ttl_seconds = delivery_ttl_seconds
+        self.max_db_bytes = max_db_bytes
+        self._now_fn = now_fn or time.time
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -252,8 +350,43 @@ class WebhookReceiverStore:
         conn.execute("PRAGMA synchronous=FULL")
         return conn
 
+    def _db_total_bytes(self) -> int:
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(self.db_path) + suffix)
+            if p.is_file():
+                total += p.stat().st_size
+        return total
+
+    def _projected_db_bytes(self, conn: sqlite3.Connection) -> int:
+        """Account for uncommitted transaction page growth plus on-disk DB/WAL/SHM bytes."""
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        logical_main = page_count * page_size
+        main_size = self.db_path.stat().st_size if self.db_path.is_file() else 0
+        wal_path = Path(f"{self.db_path}-wal")
+        shm_path = Path(f"{self.db_path}-shm")
+        wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
+        shm_size = shm_path.stat().st_size if shm_path.is_file() else 0
+        return max(main_size, logical_main) + wal_size + shm_size
+
+    def _reclaim_space(self, conn: sqlite3.Connection) -> None:
+        """Truncate WAL and compact freed pages outside a transaction so pruning recovers quota."""
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if self._projected_db_bytes(conn) > self.max_db_bytes:
+            try:
+                conn.execute("VACUUM")
+            except sqlite3.OperationalError:
+                pass
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
     def _init_db(self) -> None:
-        with closing(self._connect()) as conn:
+        with closing(sqlite3.connect(str(self.db_path), timeout=10.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            if int(conn.execute("PRAGMA page_count").fetchone()[0]) == 0:
+                conn.execute("PRAGMA auto_vacuum=FULL")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS deliveries (
@@ -262,7 +395,17 @@ class WebhookReceiverStore:
                     event TEXT NOT NULL,
                     action TEXT NOT NULL,
                     dedup_key TEXT NOT NULL,
-                    received_at TEXT NOT NULL
+                    received_at TEXT NOT NULL,
+                    received_epoch REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS operator_meta (
+                    operator TEXT PRIMARY KEY,
+                    latest_seq INTEGER NOT NULL DEFAULT 0,
+                    min_available_seq INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -282,26 +425,100 @@ class WebhookReceiverStore:
                     head_sha TEXT,
                     sender_login TEXT,
                     received_at TEXT NOT NULL,
+                    received_epoch REAL NOT NULL,
                     revision INTEGER NOT NULL,
-                    acked_revision INTEGER NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL CHECK (status IN ('pending', 'acked')),
+                    seq INTEGER NOT NULL,
                     PRIMARY KEY (operator, dedup_key),
                     UNIQUE (operator, wake_id)
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS store_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            gen_row = conn.execute("SELECT value FROM store_meta WHERE key = 'receiver_generation'").fetchone()
+            if gen_row is None:
+                self.generation_id = uuid.uuid4().hex
+                conn.execute(
+                    "INSERT INTO store_meta (key, value) VALUES ('receiver_generation', ?)",
+                    (self.generation_id,),
+                )
+            else:
+                self.generation_id = str(gen_row["value"])
             conn.commit()
+
+    def _prune_locked(self, conn: sqlite3.Connection, now_epoch: float, operators: Iterable[str]) -> bool:
+        cutoff = now_epoch - float(self.delivery_ttl_seconds)
+        deleted = 0
+        deleted += conn.execute("DELETE FROM deliveries WHERE received_epoch < ?", (cutoff,)).rowcount or 0
+        deleted += (
+            conn.execute(
+                """
+                DELETE FROM deliveries
+                WHERE delivery_id NOT IN (
+                    SELECT delivery_id FROM deliveries
+                    ORDER BY received_epoch DESC, rowid DESC
+                    LIMIT ?
+                )
+                """,
+                (self.max_deliveries,),
+            ).rowcount
+            or 0
+        )
+
+        for op in operators:
+            cur_ttl = conn.execute(
+                "DELETE FROM wake_queue WHERE operator = ? AND received_epoch < ?",
+                (op, cutoff),
+            )
+            cur_cap = conn.execute(
+                """
+                DELETE FROM wake_queue
+                WHERE operator = ? AND dedup_key NOT IN (
+                    SELECT dedup_key FROM wake_queue
+                    WHERE operator = ?
+                    ORDER BY seq DESC
+                    LIMIT ?
+                )
+                """,
+                (op, op, self.max_wake_targets_per_operator),
+            )
+            op_deleted = (cur_ttl.rowcount or 0) + (cur_cap.rowcount or 0)
+            deleted += op_deleted
+            if op_deleted > 0:
+                meta = conn.execute(
+                    "SELECT latest_seq, min_available_seq FROM operator_meta WHERE operator = ?",
+                    (op,),
+                ).fetchone()
+                latest_seq = int(meta["latest_seq"]) if meta else 0
+                prev_min = int(meta["min_available_seq"]) if meta else 0
+                min_row = conn.execute(
+                    "SELECT MIN(seq) AS m FROM wake_queue WHERE operator = ?",
+                    (op,),
+                ).fetchone()
+                new_min = int(min_row["m"]) if (min_row and min_row["m"] is not None) else (latest_seq + 1)
+                conn.execute(
+                    "UPDATE operator_meta SET min_available_seq = ? WHERE operator = ?",
+                    (max(prev_min, new_min), op),
+                )
+        return deleted > 0
 
     def enqueue_delivery(
         self,
         envelope: WakeEnvelope,
         operators: Iterable[str],
     ) -> tuple[str, list[dict[str, Any]]]:
-        """Persist delivery + wake rows inside BEGIN IMMEDIATE before HTTP 200."""
+        """Persist delivery + monotonic wake rows inside BEGIN IMMEDIATE before HTTP 200."""
         op_list = [o.strip() for o in operators if o.strip()]
         if not op_list:
             raise ValueError("At least one operator is required to enqueue wakes.")
 
+        now_epoch = float(self._now_fn())
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -313,10 +530,31 @@ class WebhookReceiverStore:
                     conn.commit()
                     return ("duplicate", [])
 
+                pruned = self._prune_locked(conn, now_epoch, op_list)
+                if pruned or self._projected_db_bytes(conn) > self.max_db_bytes:
+                    # Commit pruning before reclaiming so expired/capped rows are durably freed on disk.
+                    conn.commit()
+                    self._reclaim_space(conn)
+                    conn.execute("BEGIN IMMEDIATE")
+                    existing = conn.execute(
+                        "SELECT delivery_id FROM deliveries WHERE delivery_id = ?",
+                        (envelope.delivery_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        conn.commit()
+                        return ("duplicate", [])
+
+                if self._projected_db_bytes(conn) > self.max_db_bytes:
+                    conn.rollback()
+                    raise StorageQuotaExceededError(
+                        f"Receiver DB exceeds max_db_bytes ({self.max_db_bytes}) after pruning"
+                    )
+
                 conn.execute(
                     """
-                    INSERT INTO deliveries (delivery_id, repo, event, action, dedup_key, received_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO deliveries (
+                        delivery_id, repo, event, action, dedup_key, received_at, received_epoch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         envelope.delivery_id,
@@ -325,14 +563,33 @@ class WebhookReceiverStore:
                         envelope.action,
                         envelope.dedup_key,
                         envelope.received_at,
+                        now_epoch,
                     ),
                 )
 
                 enqueued: list[dict[str, Any]] = []
                 for op in op_list:
-                    op_wake_id = hashlib.sha256(
-                        f"{op}:{envelope.dedup_key}".encode("utf-8")
-                    ).hexdigest()[:24]
+                    meta = conn.execute(
+                        "SELECT latest_seq, min_available_seq FROM operator_meta WHERE operator = ?",
+                        (op,),
+                    ).fetchone()
+                    next_seq = (int(meta["latest_seq"]) + 1) if meta else 1
+                    min_avail = int(meta["min_available_seq"]) if (meta and int(meta["min_available_seq"]) > 0) else 1
+                    conn.execute(
+                        """
+                        INSERT INTO operator_meta (operator, latest_seq, min_available_seq)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(operator) DO UPDATE SET
+                            latest_seq = excluded.latest_seq,
+                            min_available_seq = CASE
+                                WHEN operator_meta.min_available_seq = 0 THEN 1
+                                ELSE operator_meta.min_available_seq
+                            END
+                        """,
+                        (op, next_seq, min_avail),
+                    )
+
+                    op_wake_id = hashlib.sha256(f"{op}:{envelope.dedup_key}".encode("utf-8")).hexdigest()[:24]
                     row = conn.execute(
                         "SELECT revision FROM wake_queue WHERE operator = ? AND dedup_key = ?",
                         (op, envelope.dedup_key),
@@ -344,8 +601,8 @@ class WebhookReceiverStore:
                             INSERT INTO wake_queue (
                                 operator, dedup_key, wake_id, delivery_id, repo, event, action,
                                 target_kind, target_number, item_id, head_sha, sender_login,
-                                received_at, revision, acked_revision, status
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'pending')
+                                received_at, received_epoch, revision, seq
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                             """,
                             (
                                 op,
@@ -361,17 +618,18 @@ class WebhookReceiverStore:
                                 envelope.head_sha,
                                 envelope.sender_login,
                                 envelope.received_at,
+                                now_epoch,
+                                next_seq,
                             ),
                         )
                     else:
-                        # Bump dirty revision whether pending (coalesce) or previously acked (re-wake).
                         revision = int(row["revision"]) + 1
                         conn.execute(
                             """
                             UPDATE wake_queue
                             SET delivery_id = ?, event = ?, action = ?, target_kind = ?,
                                 target_number = ?, item_id = ?, head_sha = ?, sender_login = ?,
-                                received_at = ?, revision = ?, status = 'pending'
+                                received_at = ?, received_epoch = ?, revision = ?, seq = ?
                             WHERE operator = ? AND dedup_key = ?
                             """,
                             (
@@ -384,7 +642,9 @@ class WebhookReceiverStore:
                                 envelope.head_sha,
                                 envelope.sender_login,
                                 envelope.received_at,
+                                now_epoch,
                                 revision,
+                                next_seq,
                                 op,
                                 envelope.dedup_key,
                             ),
@@ -395,7 +655,16 @@ class WebhookReceiverStore:
                             "wake_id": op_wake_id,
                             "dedup_key": envelope.dedup_key,
                             "revision": revision,
+                            "seq": next_seq,
                         }
+                    )
+
+                self._prune_locked(conn, now_epoch, op_list)
+                # Post-insert DB quota check BEFORE commit: account for uncommitted transaction page growth.
+                if self._projected_db_bytes(conn) > self.max_db_bytes:
+                    conn.rollback()
+                    raise StorageQuotaExceededError(
+                        f"Receiver DB exceeds max_db_bytes ({self.max_db_bytes}) after enqueue"
                     )
                 conn.commit()
                 return ("accepted", enqueued)
@@ -403,87 +672,54 @@ class WebhookReceiverStore:
                 conn.rollback()
                 raise
 
-    def next_wake(self, operator: str) -> dict[str, Any] | None:
+    def read_next_wake(self, operator: str, *, after_seq: int = 0) -> dict[str, Any]:
+        """Non-mutating cursor read returning oldest wake with seq > after_seq plus watermarks."""
+        if type(after_seq) is not int or after_seq < 0:
+            raise ValueError("after_seq must be a non-negative integer")
         with closing(self._connect()) as conn:
-            row = conn.execute(
-                """
-                SELECT operator, wake_id, delivery_id, repo, event, action,
-                       target_kind, target_number, item_id, head_sha, sender_login,
-                       dedup_key, received_at, revision
-                FROM wake_queue
-                WHERE operator = ? AND status = 'pending'
-                ORDER BY received_at ASC, wake_id ASC
-                LIMIT 1
-                """,
+            meta = conn.execute(
+                "SELECT latest_seq, min_available_seq FROM operator_meta WHERE operator = ?",
                 (operator,),
             ).fetchone()
-            return dict(row) if row is not None else None
+            latest_seq = int(meta["latest_seq"]) if meta else 0
+            min_available_seq = int(meta["min_available_seq"]) if meta else 0
 
-    def ack_wake(
-        self,
-        operator: str,
-        wake_id: str,
-        *,
-        revision: int,
-    ) -> tuple[int, dict[str, Any]]:
-        """Ack a wake strictly scoped to operator; requires exact revision so newer events are never swallowed."""
-        if type(revision) is not int or revision < 1:
-            return (400, {"status": "rejected", "reason": "exact_revision_required"})
-        with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            cursor_gap = False
+            if after_seq > 0:
+                if after_seq > latest_seq or (min_available_seq > 0 and after_seq < min_available_seq - 1):
+                    cursor_gap = True
+
+            wake: dict[str, Any] | None = None
+            if not cursor_gap:
                 row = conn.execute(
-                    "SELECT operator, revision, acked_revision, status FROM wake_queue WHERE wake_id = ?",
-                    (wake_id,),
-                ).fetchone()
-                if row is None:
-                    conn.commit()
-                    return (404, {"status": "not_found", "wake_id": wake_id})
-                if row["operator"] != operator:
-                    conn.commit()
-                    return (403, {"status": "forbidden", "wake_id": wake_id})
-
-                current_rev = int(row["revision"])
-                if revision != current_rev:
-                    if revision < current_rev:
-                        conn.execute(
-                            "UPDATE wake_queue SET acked_revision = MAX(acked_revision, ?) WHERE operator = ? AND wake_id = ?",
-                            (revision, operator, wake_id),
-                        )
-                        conn.commit()
-                        return (
-                            200,
-                            {
-                                "status": "stale_revision_preserved",
-                                "wake_id": wake_id,
-                                "acked_revision": revision,
-                                "current_revision": current_rev,
-                            },
-                        )
-                    conn.commit()
-                    return (
-                        409,
-                        {
-                            "status": "revision_mismatch",
-                            "wake_id": wake_id,
-                            "provided_revision": revision,
-                            "current_revision": current_rev,
-                        },
-                    )
-
-                conn.execute(
                     """
-                    UPDATE wake_queue
-                    SET acked_revision = ?, status = 'acked'
-                    WHERE operator = ? AND wake_id = ?
+                    SELECT operator, wake_id, delivery_id, repo, event, action,
+                           target_kind, target_number, item_id, head_sha, sender_login,
+                           dedup_key, received_at, revision, seq
+                    FROM wake_queue
+                    WHERE operator = ? AND seq > ?
+                    ORDER BY seq ASC
+                    LIMIT 1
                     """,
-                    (current_rev, operator, wake_id),
-                )
-                conn.commit()
-                return (200, {"status": "acked", "wake_id": wake_id, "revision": current_rev})
-            except Exception:
-                conn.rollback()
-                raise
+                    (operator, after_seq),
+                ).fetchone()
+                if row is not None:
+                    wake = dict(row)
+
+            return {
+                "status": "ok",
+                "receiver_generation": self.generation_id,
+                "wake": wake,
+                "min_available_seq": min_available_seq,
+                "latest_seq": latest_seq,
+                "cursor_gap": cursor_gap,
+            }
+
+    def snapshot_feed(self) -> list[dict[str, Any]]:
+        """Read-only snapshot of logical wake_queue rows (for immutability proofs)."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM wake_queue ORDER BY operator ASC, seq ASC").fetchall()
+            return [dict(r) for r in rows]
 
 
 def _is_numeric_loopback(host: str) -> bool:
@@ -511,7 +747,7 @@ def _authenticate_bearer(
 
 
 class ReceiverHTTPServer(ThreadingHTTPServer):
-    """Credential-free concurrent webhook receiver and bounded-wait authenticated wake pull server."""
+    """Bounded-concurrency, credential-free loopback receiver with non-mutating cursor waits."""
 
     allow_reuse_address = True
     daemon_threads = True
@@ -525,58 +761,113 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         webhook_secret: bytes,
         expected_repo: str,
         operator_tokens: dict[str, str],
+        trusted_owners: Iterable[str] = DEFAULT_TRUSTED_OWNERS,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        max_concurrent_connections: int = 8,
         socket_timeout: float = DEFAULT_SOCKET_TIMEOUT,
         max_requests: int | None = None,
-        enabled: bool = False,
-        allow_non_loopback: bool = False,
+        rejected_rate_limit: int = 20,
+        rejected_window_seconds: float = 10.0,
     ) -> None:
-        if not _is_numeric_loopback(host) and not (enabled and allow_non_loopback):
+        if not _is_numeric_loopback(host):
             raise ValueError(
-                f"Refusing non-loopback bind host {host!r} without explicit enabled=True and allow_non_loopback=True."
+                f"Slice 1 receiver is strictly loopback-only (127.0.0.1 / ::1); refusing bind host {host!r}."
             )
-        if not operator_tokens:
-            raise ValueError("operator_tokens must map at least one maintainer to a bearer token.")
+        if type(port) is not int or port < 0 or port > 65535:
+            raise ValueError(f"port must be an integer in 0..65535, got {port!r}")
+        if max_requests is not None and (type(max_requests) is not int or max_requests < 1):
+            raise ValueError(f"max_requests must be a positive integer, got {max_requests!r}")
+        self.operator_tokens = validate_operator_tokens(operator_tokens, trusted_owners)
+        if not webhook_secret:
+            raise ValueError("webhook_secret must be non-empty")
 
         self.store = store
         self.webhook_secret = webhook_secret
         self.expected_repo = expected_repo
-        self.operator_tokens = dict(operator_tokens)
         self.max_body_bytes = max_body_bytes
+        self.max_concurrent_connections = max(2, int(max_concurrent_connections))
         self.socket_timeout = socket_timeout
         self.max_requests = max_requests
         self.handled_requests = 0
+        self.rejected_requests = 0
+        self._rejected_rate_limit = max(1, int(rejected_rate_limit))
+        self._rejected_window_seconds = float(rejected_window_seconds)
+        self._rejected_timestamps: deque[float] = deque()
         self._req_lock = threading.Lock()
+        self._conn_sem = threading.BoundedSemaphore(self.max_concurrent_connections)
+        # Reserve at least 1 slot for POST /webhook so waiting readers cannot starve deliveries.
+        self._waiter_sem = threading.BoundedSemaphore(max(1, self.max_concurrent_connections - 1))
         self._wake_cond = threading.Condition()
         self._stopping = False
 
         super().__init__((host, port), _ReceiverHandler)
-        self.timeout = 0.5
+        self.timeout = 0.25
 
-    def record_request(self) -> int:
+    def process_request(self, request, client_address) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                body = b'{"reason":"too_many_connections","status":"busy"}'
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+                request.sendall(resp)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+    def record_success_request(self) -> int:
         with self._req_lock:
             self.handled_requests += 1
             return self.handled_requests
+
+    def record_rejected_request(self) -> bool:
+        """Track rejected traffic separately (never counts toward max_requests); returns True if rate-limited."""
+        now = time.monotonic()
+        with self._req_lock:
+            self.rejected_requests += 1
+            while self._rejected_timestamps and (now - self._rejected_timestamps[0]) > self._rejected_window_seconds:
+                self._rejected_timestamps.popleft()
+            if len(self._rejected_timestamps) >= self._rejected_rate_limit:
+                return True
+            self._rejected_timestamps.append(now)
+            return False
 
     def notify_wakes(self) -> None:
         with self._wake_cond:
             self._wake_cond.notify_all()
 
-    def wait_for_wake(self, operator: str, wait_seconds: float) -> dict[str, Any] | None:
-        wake = self.store.next_wake(operator)
-        if wake is not None or wait_seconds <= 0:
-            return wake
-        deadline = time.monotonic() + min(wait_seconds, 30.0)
-        with self._wake_cond:
-            while not self._stopping:
-                wake = self.store.next_wake(operator)
-                if wake is not None:
-                    return wake
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                self._wake_cond.wait(timeout=remaining)
-        return self.store.next_wake(operator)
+    def wait_for_wake(self, operator: str, after_seq: int, wait_seconds: float) -> dict[str, Any]:
+        res = self.store.read_next_wake(operator, after_seq=after_seq)
+        if res["wake"] is not None or res["cursor_gap"] or wait_seconds <= 0:
+            return res
+        if not self._waiter_sem.acquire(blocking=False):
+            return res
+        try:
+            deadline = time.monotonic() + min(wait_seconds, 30.0)
+            with self._wake_cond:
+                while not self._stopping:
+                    res = self.store.read_next_wake(operator, after_seq=after_seq)
+                    if res["wake"] is not None or res["cursor_gap"]:
+                        return res
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return res
+                    self._wake_cond.wait(timeout=remaining)
+            return self.store.read_next_wake(operator, after_seq=after_seq)
+        finally:
+            self._waiter_sem.release()
 
     def shutdown(self) -> None:
         with self._wake_cond:
@@ -619,6 +910,12 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def _reject(self, status: int, payload: dict[str, Any]) -> None:
+        if self.server.record_rejected_request():
+            self._send_json(429, {"status": "rejected", "reason": "rejected_traffic_rate_limited"})
+            return
+        self._send_json(status, payload)
+
     def _read_exact_body(self) -> tuple[int | None, bytes]:
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
@@ -639,97 +936,100 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
         return (None, data)
 
     def do_GET(self) -> None:  # noqa: N802
-        self.server.record_request()
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path != "/wakes/next":
-            self._send_json(404, {"status": "not_found"})
+            self._reject(404, {"status": "not_found"})
             return
         operator = _authenticate_bearer(
             self.headers.get("Authorization"),
             self.server.operator_tokens,
         )
         if operator is None:
-            self._send_json(401, {"status": "unauthorized"})
+            self._reject(401, {"status": "unauthorized"})
             return
+
         qs = urllib.parse.parse_qs(parsed.query)
+        if "operator" in qs and qs["operator"]:
+            req_op = qs["operator"][0].strip()
+            if req_op.lower() != operator.lower():
+                self._reject(403, {"status": "forbidden", "reason": "cross_owner_access_denied"})
+                return
+
+        after_seq = 0
+        if "after_seq" in qs and qs["after_seq"]:
+            try:
+                after_seq = int(qs["after_seq"][0])
+            except ValueError:
+                self._reject(400, {"status": "rejected", "reason": "invalid_after_seq"})
+                return
+            if after_seq < 0:
+                self._reject(400, {"status": "rejected", "reason": "invalid_after_seq"})
+                return
+
         wait_seconds = 0.0
         if "wait_seconds" in qs and qs["wait_seconds"]:
             try:
                 wait_seconds = float(qs["wait_seconds"][0])
             except ValueError:
-                self._send_json(400, {"status": "rejected", "reason": "invalid_wait_seconds"})
+                self._reject(400, {"status": "rejected", "reason": "invalid_wait_seconds"})
                 return
-            if wait_seconds < 0 or wait_seconds > 30.0:
-                self._send_json(400, {"status": "rejected", "reason": "wait_seconds_out_of_range"})
+            if not math.isfinite(wait_seconds) or wait_seconds < 0 or wait_seconds > 30.0:
+                self._reject(400, {"status": "rejected", "reason": "wait_seconds_out_of_range"})
                 return
             self.request.settimeout(max(self.server.socket_timeout, wait_seconds + 5.0))
-        wake = self.server.wait_for_wake(operator, wait_seconds)
-        self._send_json(200, {"status": "ok", "wake": wake})
+
+        self.server.record_success_request()
+        result = self.server.wait_for_wake(operator, after_seq, wait_seconds)
+        self._send_json(200, result)
 
     def do_POST(self) -> None:  # noqa: N802
-        self.server.record_request()
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/webhook":
+            # Slice 1 intentionally has NO mutating /wakes/.../ack endpoint.
+            self._reject(404, {"status": "not_found"})
+            return
 
-        if parsed.path == "/webhook":
-            err_status, raw_body = self._read_exact_body()
-            if err_status is not None:
-                self._send_json(err_status, {"status": "rejected", "reason": f"http_{err_status}"})
-                return
-            hdrs = {k: v for k, v in self.headers.items()}
-            status, payload, envelope = validate_webhook_delivery(
-                hdrs,
-                raw_body,
-                secret=self.server.webhook_secret,
-                expected_repo=self.server.expected_repo,
-                max_body_bytes=self.server.max_body_bytes,
-            )
-            if status != 200 or envelope is None:
-                self._send_json(status, payload)
-                return
+        err_status, raw_body = self._read_exact_body()
+        if err_status is not None:
+            self._reject(err_status, {"status": "rejected", "reason": f"http_{err_status}"})
+            return
+
+        hdrs = {k: v for k, v in self.headers.items()}
+        status, payload, envelope = validate_webhook_delivery(
+            hdrs,
+            raw_body,
+            secret=self.server.webhook_secret,
+            expected_repo=self.server.expected_repo,
+            max_body_bytes=self.server.max_body_bytes,
+        )
+        if status == 202:
+            self.server.record_success_request()
+            self._send_json(202, payload)
+            return
+        if status != 200 or envelope is None:
+            self._reject(status, payload)
+            return
+
+        try:
             outcome, enqueued = self.server.store.enqueue_delivery(
                 envelope,
                 self.server.operator_tokens.keys(),
             )
-            if outcome == "accepted":
-                self.server.notify_wakes()
-            self._send_json(
-                200,
-                {
-                    "status": outcome,
-                    "delivery_id": envelope.delivery_id,
-                    "enqueued": len(enqueued),
-                },
-            )
+        except StorageQuotaExceededError as exc:
+            self._send_json(507, {"status": "quota_exceeded", "reason": str(exc)})
             return
 
-        ack_match = re.fullmatch(r"/wakes/([A-Za-z0-9_-]{4,64})/ack", parsed.path)
-        if ack_match:
-            operator = _authenticate_bearer(
-                self.headers.get("Authorization"),
-                self.server.operator_tokens,
-            )
-            if operator is None:
-                self._send_json(401, {"status": "unauthorized"})
-                return
-            err_status, raw_body = self._read_exact_body()
-            if err_status is not None or not raw_body:
-                self._send_json(400, {"status": "rejected", "reason": "exact_revision_required"})
-                return
-            try:
-                body_obj = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                self._send_json(400, {"status": "rejected", "reason": "invalid_json"})
-                return
-            rev = body_obj.get("revision") if isinstance(body_obj, dict) else None
-            if type(rev) is not int or rev < 1:
-                self._send_json(400, {"status": "rejected", "reason": "exact_revision_required"})
-                return
-            wake_id = ack_match.group(1)
-            status, result = self.server.store.ack_wake(operator, wake_id, revision=rev)
-            self._send_json(status, result)
-            return
-
-        self._send_json(404, {"status": "not_found"})
+        self.server.record_success_request()
+        if outcome == "accepted":
+            self.server.notify_wakes()
+        self._send_json(
+            200,
+            {
+                "status": outcome,
+                "delivery_id": envelope.delivery_id,
+                "enqueued": len(enqueued),
+            },
+        )
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -749,7 +1049,7 @@ def validate_pull_base_url(base_url: str) -> str:
 
 
 class ReceiverPullClient:
-    """Owner-side authenticated pull client enforcing TLS/loopback and no-redirect."""
+    """Strictly read-only owner-side pull client (numeric loopback http or TLS https, no redirects, no ack)."""
 
     def __init__(
         self,
@@ -759,58 +1059,46 @@ class ReceiverPullClient:
         timeout_seconds: float = DEFAULT_SOCKET_TIMEOUT,
     ) -> None:
         self.base_url = validate_pull_base_url(base_url)
-        if not bearer_token.strip():
-            raise ValueError("bearer_token must be non-empty")
-        self.bearer_token = bearer_token.strip()
+        token = bearer_token.strip()
+        if len(token) < MIN_TOKEN_LENGTH:
+            raise ValueError(f"bearer_token must be at least {MIN_TOKEN_LENGTH} characters")
+        self.bearer_token = token
         self.timeout_seconds = timeout_seconds
-        self._ssl_context = ssl.create_default_context()
-        self._opener = urllib.request.build_opener(
+        parsed = urllib.parse.urlparse(self.base_url)
+        handlers: list[Any] = [
             _NoRedirectHandler(),
-            urllib.request.HTTPSHandler(context=self._ssl_context),
-        )
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        ]
+        if parsed.hostname and _is_numeric_loopback(parsed.hostname):
+            # Disable environment proxies on loopback so local traffic never leaks to a proxy.
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
 
-    def _request_json(
-        self,
-        method: str,
-        path: str,
-        body: dict[str, Any] | None = None,
-        *,
-        timeout_override: float | None = None,
-    ) -> dict[str, Any]:
-        url = f"{self.base_url}{path}"
-        data = json.dumps(body).encode("utf-8") if body is not None else None
+    def poll_next(self, *, after_seq: int = 0, wait_seconds: float = 0.0) -> dict[str, Any]:
+        if type(after_seq) is not int or after_seq < 0:
+            raise ValueError("after_seq must be a non-negative integer")
+        if not math.isfinite(wait_seconds) or wait_seconds < 0 or wait_seconds > 30.0:
+            raise ValueError("wait_seconds must be finite and within [0, 30]")
+        qs = f"after_seq={after_seq}"
+        if wait_seconds > 0:
+            qs += f"&wait_seconds={wait_seconds:g}"
+        url = f"{self.base_url}/wakes/next?{qs}"
         headers = {
             "Authorization": f"Bearer {self.bearer_token}",
             "Accept": "application/json",
         }
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-            headers["Content-Length"] = str(len(data))
-        elif method == "POST":
-            headers["Content-Length"] = "0"
-
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        timeout = max(self.timeout_seconds, wait_seconds + 5.0) if wait_seconds > 0 else self.timeout_seconds
         try:
-            with self._opener.open(req, timeout=timeout_override or self.timeout_seconds) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
+                data = json.loads(raw) if raw else {}
+                if not isinstance(data, dict):
+                    raise ReceiverClientError("Malformed receiver JSON response")
+                return data
         except urllib.error.HTTPError as exc:
             if 300 <= exc.code < 400:
                 raise ReceiverClientError(f"HTTP redirects are forbidden (status {exc.code})") from exc
             raise ReceiverClientError(f"Receiver returned HTTP {exc.code}") from exc
         except urllib.error.URLError as exc:
             raise ReceiverClientError(f"Receiver connection failed: {exc.reason}") from exc
-
-    def poll_next(self, *, wait_seconds: float = 0.0) -> dict[str, Any] | None:
-        if wait_seconds < 0 or wait_seconds > 30.0:
-            raise ValueError("wait_seconds must be within [0, 30]")
-        path = f"/wakes/next?wait_seconds={wait_seconds:g}" if wait_seconds > 0 else "/wakes/next"
-        timeout = max(self.timeout_seconds, wait_seconds + 5.0) if wait_seconds > 0 else self.timeout_seconds
-        res = self._request_json("GET", path, timeout_override=timeout)
-        wake = res.get("wake")
-        return wake if isinstance(wake, dict) else None
-
-    def ack(self, wake_id: str, *, revision: int) -> dict[str, Any]:
-        if type(revision) is not int or revision < 1:
-            raise ValueError("ack requires exact positive integer revision")
-        return self._request_json("POST", f"/wakes/{wake_id}/ack", {"revision": revision})

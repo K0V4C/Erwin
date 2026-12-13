@@ -1,29 +1,32 @@
-"""CLI entrypoints for factory.operator (disabled by default)."""
+"""Minimal default-off read-only CLI for factory.operator (Slice 1)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from factory.operator.comments import (
-    OperatorComment,
-    extract_reply_targets,
-    render_operator_comment,
-)
 from factory.operator.config import DEFAULT_TRUSTED_OWNERS, atomic_write_json, load_operator_config
-from factory.operator.coordinator import OperatorCoordinator
-from factory.operator.gates import TrustedPinnedGateProvider
-from factory.operator.github_client import CanonicalReadError, SubprocessGitHubClient
+from factory.operator.github_client import CanonicalReadError, SubprocessGitHubReadClient
+from factory.operator.observer import ObserverStore, ShadowObserver
 from factory.operator.receiver import (
+    ReceiverClientError,
     ReceiverHTTPServer,
     ReceiverPullClient,
     WebhookReceiverStore,
+    load_operator_tokens_file,
+    read_private_secret_file,
+    read_private_token_file,
 )
-from factory.operator.state import GitRefSharedStateStore, LocalOperatorJournal
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        print(json.dumps({"status": "error", "reason": message, "writes": 0}, sort_keys=True))
+        raise SystemExit(2)
 
 
 def _add_common_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
@@ -32,9 +35,8 @@ def _add_common_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool
     parser.add_argument("--operator", default=d, help="Maintainer login (K0V4C or TeodorDjelic).")
     parser.add_argument(
         "--mode",
-        choices=("disabled", "shadow", "live"),
         default=d,
-        help="Explicit runtime mode (default: disabled).",
+        help="Explicit runtime mode: disabled (default) or shadow (--mode live is deferred).",
     )
     parser.add_argument(
         "--allow-shadow",
@@ -42,17 +44,16 @@ def _add_common_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool
         default=d if suppress_defaults else False,
         help="Allow read-only shadow mode when operator.enabled is false.",
     )
-    parser.add_argument("--state-dir", default=d, help="Override local operator state directory.")
+    parser.add_argument("--state-dir", default=d, help="Override local observer state directory.")
     parser.add_argument("--gh-bin", default=d if suppress_defaults else "gh", help="Path to gh executable.")
+    parser.add_argument("--git-bin", default=d if suppress_defaults else "git", help="Path to git executable.")
     parser.add_argument("--remote", default=d if suppress_defaults else "origin", help="Git remote name.")
-    parser.add_argument("--session-db", default=d, help="Override Copilot session-store SQLite DB path.")
-    parser.add_argument("--gate-evidence-dir", default=d, help="Directory of trusted pinned gate evidence JSON files.")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _JsonArgumentParser(
         prog="python3 -m factory.operator",
-        description="Disabled-by-default two-maintainer operator CLI for Erwin (#100).",
+        description="Disabled-by-default signed loopback receiver + read-only shadow observer (Slice 1).",
     )
     _add_common_args(parser, suppress_defaults=False)
 
@@ -61,54 +62,44 @@ def build_parser() -> argparse.ArgumentParser:
     status_p = sub.add_parser("status", help="Print effective operator posture and exit.")
     _add_common_args(status_p, suppress_defaults=True)
 
-    tick_p = sub.add_parser("tick", help="Run one finite reconciliation or targeted wake cycle.")
-    _add_common_args(tick_p, suppress_defaults=True)
-    tick_p.add_argument("--once", action="store_true", default=True, help="Run a single finite cycle and exit.")
-    tick_p.add_argument("--receiver-url", default=None, help="Authenticated loopback/HTTPS receiver base URL.")
-    tick_p.add_argument(
+    obs_p = sub.add_parser("observe", help="Run one finite read-only shadow observation cycle.")
+    _add_common_args(obs_p, suppress_defaults=True)
+    obs_p.add_argument("--once", action="store_true", default=True, help="Run one finite cycle and exit.")
+    obs_p.add_argument("--sweep", action="store_true", default=False, help="Run one finite recovery sweep if due.")
+    obs_p.add_argument("--receiver-url", default=None, help="Authenticated loopback/HTTPS receiver base URL.")
+    obs_p.add_argument(
         "--receiver-token-file",
         default=None,
-        help="Path to private file containing the per-maintainer receiver bearer token (never pass tokens via argv).",
+        help="Path to private regular file containing the per-maintainer bearer token.",
     )
-    tick_p.add_argument(
+    obs_p.add_argument(
         "--wait-seconds",
         type=float,
         default=0.0,
-        help="Bounded wait seconds (0..30) for a matching wake event before returning.",
+        help="Bounded wait seconds (0..30) for a matching wake event.",
     )
-    tick_p.add_argument("--wake-json", default=None, help="Direct wake envelope JSON for offline targeted runs.")
 
-    comp_p = sub.add_parser("complete-handoff", help="Complete a durable leased session worker handoff.")
-    _add_common_args(comp_p, suppress_defaults=True)
-    comp_p.add_argument("--handoff-id", required=True, help="Leased handoff ID returned by tick.")
-    comp_p.add_argument("--result-json", default=None, help="Formal result JSON string.")
-    comp_p.add_argument("--result-file", default=None, help="Path to formal result JSON file.")
-
-    stop_p = sub.add_parser("stop", help="Write atomic cooperative stop sentinel.")
+    stop_p = sub.add_parser("stop", help="Write atomic cooperative stop sentinel (opt-in shadow only).")
     _add_common_args(stop_p, suppress_defaults=True)
     stop_p.add_argument("--reason", default="operator_stop", help="Stop reason.")
 
-    srv_p = sub.add_parser("serve-receiver", help="Run bounded loopback webhook receiver (disabled by default).")
+    srv_p = sub.add_parser("serve-receiver", help="Run bounded loopback webhook receiver (opt-in shadow only).")
     _add_common_args(srv_p, suppress_defaults=True)
-    srv_p.add_argument("--host", default="127.0.0.1", help="Bind host (loopback only by default).")
-    srv_p.add_argument("--port", type=int, default=0, help="Bind port (0 = ephemeral loopback port).")
-    srv_p.add_argument("--max-requests", type=int, default=16, help="Bounded max HTTP requests before exit.")
-    srv_p.add_argument("--duration-seconds", type=float, default=30.0, help="Bounded server lifetime in seconds.")
+    srv_p.add_argument("--host", default="127.0.0.1", help="Loopback bind host (127.0.0.1 or ::1 only).")
+    srv_p.add_argument("--port", type=int, default=0, help="Bind port (0..65535; 0 = ephemeral loopback port).")
+    srv_p.add_argument("--max-requests", type=int, default=16, help="Bounded positive max successful HTTP requests.")
+    srv_p.add_argument("--duration-seconds", type=float, default=30.0, help="Bounded finite positive server lifetime in seconds.")
     srv_p.add_argument("--db-path", default=None, help="SQLite WAL path for receiver queue.")
-    srv_p.add_argument("--secret-file", default=None, help="Path to webhook HMAC secret file.")
-    srv_p.add_argument("--tokens-file", default=None, help="Path to JSON mapping operator -> bearer token.")
+    srv_p.add_argument("--secret-file", default=None, help="Private file containing webhook HMAC secret.")
+    srv_p.add_argument("--tokens-file", default=None, help="Private JSON file mapping operator -> bearer token.")
     srv_p.add_argument("--ready-file", default=None, help="Atomic JSON file written once bound (host, port).")
-    srv_p.add_argument("--allow-non-loopback", action="store_true", help="Explicitly permit non-loopback bind.")
-
-    rc_p = sub.add_parser("render-comment", help="Render and validate an operator comment from JSON.")
-    _add_common_args(rc_p, suppress_defaults=True)
-    rc_p.add_argument("--json", dest="raw_json", default=None, help="Inline JSON payload instead of stdin.")
-
-    rec_p = sub.add_parser("reconcile-comments", help="Extract hidden/legacy reply targets from raw comment text.")
-    _add_common_args(rec_p, suppress_defaults=True)
-    rec_p.add_argument("--text", default=None, help="Raw comment markdown text.")
 
     return parser
+
+
+def _emit_error(reason: str) -> int:
+    print(json.dumps({"status": "error", "reason": reason, "writes": 0}, sort_keys=True))
+    return 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -116,49 +107,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     cmd = args.command or "status"
 
-    if cmd == "render-comment":
-        raw = args.raw_json if args.raw_json is not None else sys.stdin.read()
-        data = json.loads(raw)
-        spec = OperatorComment(
-            lead=data["lead"],
-            maintainer=data["maintainer"],
-            required_edits=tuple(data.get("required_edits") or ()),
-            optional_suggestions=tuple(data.get("optional_suggestions") or ()),
-            next_actor=data.get("next_actor"),
-            next_action=data.get("next_action"),
-            reply_target_ids=tuple(data.get("reply_target_ids") or ()),
-            is_inline_reply=bool(data.get("is_inline_reply", False)),
-            verified_approval_state=data.get("verified_approval_state"),
+    try:
+        state_dir = Path(args.state_dir) if args.state_dir else None
+        cfg = load_operator_config(
+            Path(args.repo),
+            operator_login=args.operator,
+            mode_override=args.mode,
+            allow_shadow=bool(args.allow_shadow),
+            state_dir_override=state_dir,
         )
-        print(render_operator_comment(spec))
-        return 0
+    except (ValueError, OSError) as exc:
+        return _emit_error(str(exc))
 
-    if cmd == "reconcile-comments":
-        text = args.text if args.text is not None else sys.stdin.read()
-        print(json.dumps({"targets": extract_reply_targets(text)}, sort_keys=True))
-        return 0
-
-    state_dir = Path(args.state_dir) if args.state_dir else None
-    cfg = load_operator_config(
-        Path(args.repo),
-        operator_login=args.operator,
-        mode_override=args.mode,
-        allow_shadow=bool(args.allow_shadow),
-        state_dir_override=state_dir,
-    )
-    if args.session_db:
-        cfg = replace(cfg, session_db_path=Path(args.session_db).expanduser().resolve())
-
-    if cmd == "stop":
-        journal = LocalOperatorJournal(cfg.state_dir)
-        sentinel = journal.write_stop_sentinel(reason=args.reason)
-        print(json.dumps({"status": "stop_requested", "sentinel": str(sentinel)}, sort_keys=True))
-        return 0
-
-    if cmd in {"status", "tick", "serve-receiver"} and cfg.mode == "disabled":
+    # Default-off invariant across ALL subcommands (zero network, zero sockets, zero disk writes).
+    if cfg.mode == "disabled":
         print(
             json.dumps(
-                {"mode": "disabled", "enabled": False, "writes": 0, "dispatches": 0, "actions": []},
+                {"enabled": False, "mode": "disabled", "observations": [], "writes": 0},
                 sort_keys=True,
             )
         )
@@ -168,44 +133,64 @@ def main(argv: list[str] | None = None) -> int:
         print(
             json.dumps(
                 {
-                    "mode": cfg.mode,
                     "enabled": cfg.enabled,
+                    "mode": cfg.mode,
                     "operator": cfg.operator,
                     "peer": cfg.peer,
                     "repo": cfg.repo,
                     "reconcile_interval_seconds": cfg.reconcile_interval_seconds,
                     "trusted_owners": list(DEFAULT_TRUSTED_OWNERS),
+                    "writes": 0,
                 },
                 sort_keys=True,
             )
         )
         return 0
 
+    if cmd == "stop":
+        try:
+            store = ObserverStore(cfg.state_dir)
+            sentinel = store.write_stop_sentinel(reason=args.reason)
+            print(json.dumps({"status": "stop_requested", "sentinel": str(sentinel), "writes": 0}, sort_keys=True))
+            return 0
+        except OSError as exc:
+            return _emit_error(str(exc))
+
     if cmd == "serve-receiver":
         if not args.secret_file or not args.tokens_file:
-            print(
-                json.dumps(
-                    {"status": "error", "reason": "serve-receiver requires --secret-file and --tokens-file"},
-                    sort_keys=True,
-                )
+            return _emit_error("serve-receiver requires --secret-file and --tokens-file")
+        if type(args.port) is not int or args.port < 0 or args.port > 65535:
+            return _emit_error(f"--port must be an integer in 0..65535, got {args.port!r}")
+        if type(args.max_requests) is not int or args.max_requests < 1:
+            return _emit_error(f"--max-requests must be a positive integer, got {args.max_requests!r}")
+        if not math.isfinite(args.duration_seconds) or args.duration_seconds <= 0:
+            return _emit_error(f"--duration-seconds must be finite and > 0, got {args.duration_seconds!r}")
+        try:
+            secret = read_private_secret_file(Path(args.secret_file))
+            tokens = load_operator_tokens_file(Path(args.tokens_file), cfg.trusted_owners)
+            db_path = Path(args.db_path) if args.db_path else (cfg.state_dir / "receiver.sqlite3")
+            store = WebhookReceiverStore(
+                db_path,
+                max_deliveries=cfg.max_deliveries,
+                max_wake_targets_per_operator=cfg.max_wake_targets_per_operator,
+                delivery_ttl_seconds=cfg.delivery_ttl_seconds,
+                max_db_bytes=cfg.max_db_bytes,
             )
-            return 2
-        secret = Path(args.secret_file).read_bytes().strip()
-        tokens = json.loads(Path(args.tokens_file).read_text(encoding="utf-8"))
-        db_path = Path(args.db_path) if args.db_path else (cfg.state_dir / "receiver.sqlite3")
-        store = WebhookReceiverStore(db_path)
-        server = ReceiverHTTPServer(
-            host=args.host,
-            port=args.port,
-            store=store,
-            webhook_secret=secret,
-            expected_repo=cfg.repo,
-            operator_tokens=tokens,
-            max_body_bytes=cfg.max_body_bytes,
-            max_requests=args.max_requests,
-            enabled=cfg.enabled,
-            allow_non_loopback=bool(args.allow_non_loopback),
-        )
+            server = ReceiverHTTPServer(
+                host=args.host,
+                port=args.port,
+                store=store,
+                webhook_secret=secret,
+                expected_repo=cfg.repo,
+                operator_tokens=tokens,
+                trusted_owners=cfg.trusted_owners,
+                max_body_bytes=cfg.max_body_bytes,
+                max_concurrent_connections=cfg.max_concurrent_connections,
+                max_requests=args.max_requests,
+            )
+        except (ValueError, OSError) as exc:
+            return _emit_error(str(exc))
+
         try:
             bound_host, bound_port = server.server_address[0], server.server_address[1]
             if args.ready_file:
@@ -213,7 +198,13 @@ def main(argv: list[str] | None = None) -> int:
             handled = server.serve_bounded(duration_seconds=args.duration_seconds)
             print(
                 json.dumps(
-                    {"status": "completed", "host": bound_host, "port": bound_port, "handled_requests": handled},
+                    {
+                        "status": "completed",
+                        "host": bound_host,
+                        "port": bound_port,
+                        "handled_requests": handled,
+                        "rejected_requests": server.rejected_requests,
+                    },
                     sort_keys=True,
                 )
             )
@@ -221,95 +212,39 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             server.server_close()
 
-    if cmd == "tick":
-        gh_client = SubprocessGitHubClient(cfg.repo, gh_executable=args.gh_bin)
-        shared_store = GitRefSharedStateStore(cfg.repo_root, remote=args.remote)
-        gate_provider = (
-            TrustedPinnedGateProvider(Path(args.gate_evidence_dir), expected_repo=cfg.repo)
-            if args.gate_evidence_dir
-            else None
-        )
-        coord = OperatorCoordinator(
-            cfg,
-            github_client=gh_client,
-            shared_state=shared_store,
-            gate_results_provider=gate_provider,
-            remote=args.remote,
-        )
-
-        pull_client: ReceiverPullClient | None = None
-        wake: dict[str, Any] | None = None
-        if args.wake_json:
-            wake = json.loads(args.wake_json)
-        elif args.receiver_url:
-            if not args.receiver_token_file:
-                print(
-                    json.dumps(
-                        {"status": "error", "reason": "--receiver-token-file required with --receiver-url"}
-                    )
-                )
-                return 2
-            token_text = Path(args.receiver_token_file).read_text(encoding="utf-8").strip()
-            pull_client = ReceiverPullClient(args.receiver_url, token_text)
-            wake = pull_client.poll_next(wait_seconds=args.wait_seconds)
-            if wake is None:
-                print(
-                    json.dumps(
-                        {
-                            "mode": cfg.mode,
-                            "enabled": cfg.enabled,
-                            "operator": cfg.operator,
-                            "wake_polled": False,
-                            "writes": 0,
-                            "dispatches": 0,
-                            "actions": [],
-                        },
-                        sort_keys=True,
-                    )
-                )
-                return 0
-
+    if cmd == "observe":
+        if not math.isfinite(args.wait_seconds) or args.wait_seconds < 0 or args.wait_seconds > 30.0:
+            return _emit_error(f"--wait-seconds must be finite and within [0, 30], got {args.wait_seconds!r}")
         try:
-            result = coord.tick(once=True, wake=wake)
-        except CanonicalReadError as exc:
-            print(json.dumps({"status": "error", "reason": str(exc), "writes": 0}, sort_keys=True))
-            return 1
+            pull_client: ReceiverPullClient | None = None
+            if args.receiver_url:
+                if not args.receiver_token_file:
+                    return _emit_error("--receiver-token-file is required with --receiver-url")
+                token = read_private_token_file(Path(args.receiver_token_file))
+                pull_client = ReceiverPullClient(args.receiver_url, token)
 
-        if pull_client is not None and wake is not None:
-            ack_res = pull_client.ack(wake["wake_id"], revision=int(wake["revision"]))
-            result["wake_ack"] = ack_res
-        print(json.dumps(result, sort_keys=True))
-        return 0
-
-    if cmd == "complete-handoff":
-        if args.result_file:
-            raw_res = Path(args.result_file).read_text(encoding="utf-8")
-        elif args.result_json:
-            raw_res = args.result_json
-        else:
-            raw_res = sys.stdin.read()
-        result_payload = json.loads(raw_res)
-        gh_client = SubprocessGitHubClient(cfg.repo, gh_executable=args.gh_bin)
-        shared_store = GitRefSharedStateStore(cfg.repo_root, remote=args.remote)
-        gate_provider = (
-            TrustedPinnedGateProvider(Path(args.gate_evidence_dir), expected_repo=cfg.repo)
-            if args.gate_evidence_dir
-            else None
-        )
-        coord = OperatorCoordinator(
-            cfg,
-            github_client=gh_client,
-            shared_state=shared_store,
-            gate_results_provider=gate_provider,
-            remote=args.remote,
-        )
-        try:
-            out = coord.complete_handoff(args.handoff_id, result_payload)
-        except CanonicalReadError as exc:
-            print(json.dumps({"status": "error", "reason": str(exc), "writes": 0}, sort_keys=True))
-            return 1
-        print(json.dumps(out, sort_keys=True))
-        return 0
+            gh = SubprocessGitHubReadClient(
+                cfg.repo,
+                gh_executable=args.gh_bin,
+                max_pages_per_query=cfg.max_pages_per_query,
+                max_requests_per_pr=cfg.max_requests_per_pr,
+                max_requests_per_tick=cfg.max_requests_per_tick,
+            )
+            observer = ShadowObserver(
+                cfg,
+                github_client=gh,
+                remote=args.remote,
+                git_executable=args.git_bin,
+            )
+            result = observer.observe(
+                pull_client=pull_client,
+                wait_seconds=args.wait_seconds,
+                force_sweep=bool(args.sweep),
+            )
+            print(json.dumps(result, sort_keys=True))
+            return 0
+        except (ValueError, OSError, CanonicalReadError, ReceiverClientError) as exc:
+            return _emit_error(str(exc))
 
     return 0
 
