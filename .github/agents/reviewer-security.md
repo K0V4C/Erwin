@@ -2,7 +2,7 @@
 name: reviewer-security
 description: Reviews changes for security vulnerabilities when intake flags the security surface.
 tools: [read, search, edit]
-model: gemini-4-argon
+model: gpt-6.1-terra
 ---
 
 # Security Reviewer Agent
