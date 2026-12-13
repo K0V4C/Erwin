@@ -498,7 +498,7 @@ def make_handler(repo: Path, db_override: str | None) -> type[BaseHTTPRequestHan
                 if not raw_len or not ASCII_UINT_RE.fullmatch(raw_len):
                     self.send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
                     return
-                if int(raw_len) > 0:
+                if raw_len.strip("0"):
                     self.send_json(
                         {"error": "Request body not accepted"},
                         status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,

@@ -1230,7 +1230,19 @@ class TestJobReconcile(unittest.TestCase):
                         f"Wire POST /api/reconcile ({label}) must not start reconcile",
                     )
 
-                # 6) Non-empty body rejected with 413
+                # 6) Non-empty body (including >4300-digit Content-Length) rejected with 413 and zero reconcile starts
+                overlimit_status = _send_wire_request(
+                    port,
+                    "POST",
+                    "/api/reconcile",
+                    [*base_valid_hdrs, ("Content-Length", "9" * 5000)],
+                )
+                self.assertEqual(overlimit_status, 413, "Wire POST with 5000-digit Content-Length must return 413")
+                self.assertIsNone(
+                    dash_mod._get_repo_state(repo)["last_started_at"],
+                    "Wire POST with 5000-digit Content-Length must not start reconcile",
+                )
+
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request(
                     "POST",
@@ -2302,6 +2314,47 @@ time.sleep(10.0)
                 f"hanging python3 probe PID {probe_pid} is still alive after fallback",
             )
 
+            # (b2) Delayed-PID hanging python3 probe must share a single 1s deadline (not two separate 1s waits)
+            fast_job_marker.unlink(missing_ok=True)
+            delayed_pid_file = root / "delayed_probe.pid"
+            delayed_probe_py = probe_bin / "delayed_probe.py"
+            delayed_probe_py.write_text(
+                f"""import os, time
+from pathlib import Path
+time.sleep(0.55)
+Path({str(delayed_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(10.0)
+""",
+                encoding="utf-8",
+            )
+            _write_cross_platform_shim(probe_bin, "python3", delayed_probe_py)
+            t_delayed = time.monotonic()
+            res_delayed = subprocess.run(
+                [bash_bin, str(hook_dst)],
+                cwd=str(repo),
+                text=True,
+                capture_output=True,
+                env={**env_git, "PATH": str(probe_bin)},
+                check=False,
+            )
+            elapsed_delayed = time.monotonic() - t_delayed
+            self.assertEqual(res_delayed.returncode, 0, res_delayed.stderr)
+            self.assertTrue(
+                fast_job_marker.is_file(),
+                "post-merge did not fall back to working python after delayed-PID hanging python3 probe",
+            )
+            self.assertLess(
+                elapsed_delayed,
+                1.65,
+                f"delayed-PID probe used dual timeout instead of a single 1s deadline ({elapsed_delayed:.2f}s)",
+            )
+            self.assertTrue(delayed_pid_file.is_file(), "delayed-PID python3 probe stub did not write PID")
+            delayed_pid = int(delayed_pid_file.read_text(encoding="utf-8").strip())
+            self.assertTrue(
+                _wait_pid_dead(delayed_pid, timeout=0.5),
+                f"delayed-PID probe PID {delayed_pid} is still alive after fallback",
+            )
+
             # (c) POSIX: direct job child exits promptly on SIGTERM while a same-process-group grandchild
             # ignores SIGTERM; post-merge must still SIGKILL the process group within its 0.5s grace budget.
             if os.name == "posix":
@@ -2476,8 +2529,9 @@ time.sleep(10.0)
             server.server_close()
 
     def test_reconcile_chunked_trickling_rest_deadline_preserves_offline_fallback(self) -> None:
-        """Chunked-transfer trickling REST responses must never block the deadline thread on resp.close()/BufferedReader."""
+        """Chunked-transfer trickling REST responses must actively cancel blocked reads and preserve offline fallback."""
         stop_trickle = threading.Event()
+        client_disconnected = threading.Event()
         chunked_hits = {"count": 0}
 
         class ChunkedTricklingHandler(BaseHTTPRequestHandler):
@@ -2493,15 +2547,15 @@ time.sleep(10.0)
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
                 try:
-                    # Continuously trickle small valid chunked frames every 25ms past the caller's deadline
-                    # so socket read timeouts never unblock the reader and active-read cancellation is exercised.
-                    trickle_end = time.monotonic() + 5.0
+                    # Trickle an unfinished chunk-size header (no CRLF) across the caller's deadline
+                    # so HTTPResponse.read1() stays blocked across expiry and requires active socket shutdown.
+                    trickle_end = time.monotonic() + 4.0
                     while not stop_trickle.is_set() and time.monotonic() < trickle_end:
-                        self.wfile.write(b"1\r\n \r\n")
+                        self.wfile.write(b"0")
                         self.wfile.flush()
-                        stop_trickle.wait(timeout=0.025)
+                        stop_trickle.wait(timeout=0.05)
                 except OSError:
-                    pass
+                    client_disconnected.set()
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), ChunkedTricklingHandler)
         port = server.server_address[1]
@@ -2510,7 +2564,9 @@ time.sleep(10.0)
 
         job_mod = _load_script_module("job")
         try:
-            # 1) Direct _github_rest_get returns strictly within the REST deadline even when worker is blocked mid-chunk
+            # 1) Direct _github_rest_get returns strictly within the REST deadline while blocked inside read1()
+            #    and actively disconnects the client before the 4s fixture finishes trickling.
+            client_disconnected.clear()
             t_direct = time.monotonic()
             with self.assertRaises(TimeoutError):
                 job_mod._github_rest_get(
@@ -2520,6 +2576,10 @@ time.sleep(10.0)
                 )
             direct_elapsed = time.monotonic() - t_direct
             self.assertLess(direct_elapsed, 0.85, f"Chunked trickling REST blocked deadline thread ({direct_elapsed:.2f}s)")
+            self.assertTrue(
+                client_disconnected.wait(timeout=1.0),
+                "Server fixture did not observe active client disconnect before trickle completion",
+            )
 
             # 2) End-to-end cmd_reconcile: chunked trickling REST times out on net_deadline and offline Git fallback succeeds
             with tempfile.TemporaryDirectory() as tmp:
@@ -2753,37 +2813,56 @@ time.sleep(10.0)
         import factory_lib
 
         # (a) Direct child writes output, spawns a surviving grandchild explicitly inheriting and actively writing
-        # to stdout/stderr, and exits 0 immediately; independent snapshot reads must not hang or clobber output.
+        # to stdout/stderr, waits for grandchild readiness, and exits 0; independent snapshot reads must not hang or clobber output.
         with tempfile.TemporaryDirectory() as tmp:
             gc_pid_file = Path(tmp) / "gc.pid"
+            gc_ready_file = Path(tmp) / "gc.ready"
             gc_noise = (
-                "import sys, time; "
-                "end = time.monotonic() + 10.0; "
-                "while time.monotonic() < end: "
-                "sys.stdout.write('gc-noise\\n'); sys.stdout.flush(); "
-                "sys.stderr.write('gc-err\\n'); sys.stderr.flush(); "
-                "time.sleep(0.02)"
+                "import os, sys, time\n"
+                "from pathlib import Path\n"
+                f"Path({str(gc_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                "sys.stdout.write('gc-noise\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.stderr.write('gc-err\\n')\n"
+                "sys.stderr.flush()\n"
+                f"Path({str(gc_ready_file)!r}).write_text('ready', encoding='utf-8')\n"
+                "end = time.monotonic() + 10.0\n"
+                "while time.monotonic() < end:\n"
+                "    sys.stdout.write('gc-noise\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    sys.stderr.write('gc-err\\n')\n"
+                "    sys.stderr.flush()\n"
+                "    time.sleep(0.01)\n"
             )
             exit_code = (
-                "import subprocess, sys; "
-                "print('parent-done', flush=True); "
-                f"p = subprocess.Popen([sys.executable, '-c', {gc_noise!r}], stdout=None, stderr=None); "
-                f"open({str(gc_pid_file)!r}, 'w').write(str(p.pid))"
+                "import subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "print('parent-done', flush=True)\n"
+                f"subprocess.Popen([sys.executable, '-c', {gc_noise!r}], stdout=None, stderr=None)\n"
+                "deadline = time.monotonic() + 2.0\n"
+                f"ready = Path({str(gc_ready_file)!r})\n"
+                "while not ready.is_file() and time.monotonic() < deadline:\n"
+                "    time.sleep(0.01)\n"
             )
             t_exit = time.monotonic()
-            res = factory_lib.run_bounded_subprocess([sys.executable, "-c", exit_code], timeout=1.5)
+            res = factory_lib.run_bounded_subprocess([sys.executable, "-c", exit_code], timeout=3.0)
             elapsed_exit = time.monotonic() - t_exit
             try:
                 self.assertEqual(res.returncode, 0)
+                self.assertTrue(gc_ready_file.is_file(), "grandchild writer did not reach active write loop")
                 self.assertTrue(
-                    res.stdout.startswith("parent-done"),
+                    res.stdout.startswith("parent-done\n"),
                     f"Expected parent output intact at start of capture snapshot, got: {res.stdout[:80]!r}",
                 )
+                self.assertIn("gc-noise\n", res.stdout)
+                self.assertIn("gc-err\n", res.stderr)
                 self.assertLess(
                     elapsed_exit,
-                    1.0,
-                    f"run_bounded_subprocess stalled after exited parent left surviving descendant ({elapsed_exit:.2f}s)",
+                    2.0,
+                    f"run_bounded_subprocess stalled after exited parent left surviving active writer ({elapsed_exit:.2f}s)",
                 )
+                gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+                self.assertTrue(_is_pid_alive(gc_pid), "grandchild writer should still be active when snapshot completes")
             finally:
                 if gc_pid_file.is_file():
                     gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
@@ -3206,6 +3285,283 @@ sys.exit(res.returncode)
             out3 = json.loads(res3.stdout)
             self.assertEqual(out3["checked"], 0)
             self.assertFalse(spy_log.exists())
+
+    def test_reconcile_gh_whitespace_only_error_output_does_not_crash(self) -> None:
+        """Whitespace-only stderr/stdout from failing gh pr list or gh pr view must fall back cleanly without IndexError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _ = _setup_repo_with_origin(root)
+            _write_job(
+                repo,
+                {
+                    "id": "ws-gh-err",
+                    "title": "Whitespace gh error fallback",
+                    "issue": None,
+                    "stage": "needs-human",
+                    "round": 1,
+                    "branch": "factory/ws-gh-err",
+                    "worktree": str(root / "wt" / "ws-gh-err"),
+                    "pr_url": "https://github.com/K0V4C/Erwin/pull/811",
+                    "pr_number": 811,
+                    "created_at": "2026-04-16T10:00:00+00:00",
+                    "updated_at": "2026-04-16T10:10:00+00:00",
+                    "stage_spans": [{"stage": "build", "round": 1, "started_at": "2026-04-16T10:00:00+00:00", "ended_at": None}],
+                    "history": [],
+                },
+            )
+
+            # Case 1: gh pr list exits non-zero with whitespace-only stderr and whitespace-only stdout
+            list_bin = root / "gh-ws-list"
+            list_bin.mkdir(parents=True, exist_ok=True)
+            list_gh = list_bin / "fake_gh.py"
+            list_gh.write_text(
+                "import sys\nsys.stderr.write('   \\n\\t  \\n')\nsys.stdout.write('  \\n')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+            _write_cross_platform_shim(list_bin, "gh", list_gh)
+            res_list = run_script(
+                "job",
+                "--repo",
+                str(repo),
+                "reconcile",
+                "--no-release-claims",
+                env={"PATH": f"{list_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+            )
+            self.assertEqual(res_list.returncode, 0, res_list.stderr)
+            out_list = json.loads(res_list.stdout)
+            self.assertTrue(out_list["offline_fallback"])
+            self.assertIn("gh pr list failed", out_list["errors"])
+
+            # Case 2: gh pr list returns [] and targeted gh pr view exits non-zero with whitespace-only stderr/stdout
+            view_bin = root / "gh-ws-view"
+            view_bin.mkdir(parents=True, exist_ok=True)
+            view_gh = view_bin / "fake_gh.py"
+            view_gh.write_text(
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['pr', 'list']:\n"
+                "    sys.stdout.write('[]')\n"
+                "    sys.exit(0)\n"
+                "sys.stderr.write(' \\t\\n ')\n"
+                "sys.stdout.write('\\n')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            _write_cross_platform_shim(view_bin, "gh", view_gh)
+            res_view = run_script(
+                "job",
+                "--repo",
+                str(repo),
+                "reconcile",
+                "--no-release-claims",
+                env={"PATH": f"{view_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
+            )
+            self.assertEqual(res_view.returncode, 0, res_view.stderr)
+            out_view = json.loads(res_view.stdout)
+            self.assertFalse(out_view["offline_fallback"])
+            self.assertIn("gh pr view #811 failed: non-zero exit", out_view["errors"])
+
+    def test_run_bounded_subprocess_windows_fencing_taskkill_budget_and_binary_snapshot(self) -> None:
+        """Verify suspended-create Job Object ordering, bounded taskkill fallback, early-spawn termination, and binary snapshot safety."""
+        from unittest import mock
+
+        import factory_lib
+
+        # (a) Suspended-create -> assign Job Object -> resume order (simulated on all platforms)
+        events: list[str] = []
+
+        class _FakeProc:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                flags = int(kwargs.get("creationflags", 0))
+                self.pid = 4242
+                self.returncode = 0
+                self._handle = 9999
+                events.append(f"popen:suspended={bool(flags & factory_lib._WIN32_CREATE_SUSPENDED)}")
+
+            def wait(self, timeout: float | None = None) -> int:
+                events.append("wait")
+                return 0
+
+            def poll(self) -> int:
+                return 0
+
+            def kill(self) -> None:
+                events.append("kill")
+
+        with (
+            mock.patch.object(factory_lib.os, "name", "nt"),
+            mock.patch.object(factory_lib, "_win32_create_job", return_value=777),
+            mock.patch.object(factory_lib.subprocess, "Popen", side_effect=_FakeProc),
+            mock.patch.object(
+                factory_lib,
+                "_win32_assign_job",
+                side_effect=lambda j, p: events.append("assign") or True,
+            ),
+            mock.patch.object(
+                factory_lib,
+                "_win32_resume_process_threads",
+                side_effect=lambda pid: events.append(f"resume:{pid}") or True,
+            ),
+            mock.patch.object(factory_lib, "_win32_close_handle"),
+            mock.patch.object(factory_lib, "_read_capture_snapshot", return_value=""),
+        ):
+            res = factory_lib.run_bounded_subprocess(["dummy"], timeout=1.0)
+            self.assertEqual(res.returncode, 0)
+        self.assertEqual(events, ["popen:suspended=True", "assign", "resume:4242", "wait"])
+
+        # (b) Windows taskkill fallback must strictly obey remaining deadline (never floored at 0.5s)
+        recorded_timeouts: list[float] = []
+
+        class _HangingFakeProc:
+            pid = 5151
+
+            def __init__(self) -> None:
+                self.killed = False
+
+            def poll(self) -> int | None:
+                return None if not self.killed else 1
+
+            def kill(self) -> None:
+                self.killed = True
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 1
+
+        fake_p = _HangingFakeProc()
+        with (
+            mock.patch.object(factory_lib.os, "name", "nt"),
+            mock.patch.object(factory_lib, "_win32_terminate_job", return_value=False),
+            mock.patch.object(
+                factory_lib.subprocess,
+                "run",
+                side_effect=lambda cmd, **kw: recorded_timeouts.append(float(kw["timeout"])),
+            ),
+        ):
+            factory_lib._terminate_subprocess(fake_p, deadline=time.monotonic() + 0.08, win_job=None)
+        self.assertEqual(len(recorded_timeouts), 1)
+        self.assertLessEqual(recorded_timeouts[0], 0.09, f"taskkill timeout exceeded remaining budget: {recorded_timeouts}")
+        self.assertTrue(fake_p.killed)
+
+        # Expired deadline skips taskkill entirely and still kills direct proc
+        fake_p2 = _HangingFakeProc()
+        recorded_timeouts.clear()
+        with (
+            mock.patch.object(factory_lib.os, "name", "nt"),
+            mock.patch.object(factory_lib, "_win32_terminate_job", return_value=False),
+            mock.patch.object(
+                factory_lib.subprocess,
+                "run",
+                side_effect=lambda cmd, **kw: recorded_timeouts.append(float(kw["timeout"])),
+            ),
+        ):
+            factory_lib._terminate_subprocess(fake_p2, deadline=time.monotonic() - 0.01, win_job=None)
+        self.assertEqual(recorded_timeouts, [])
+        self.assertTrue(fake_p2.killed)
+
+        # (c) Capture snapshot must never fall back to seeking shared writer offset when Win32 reopen fails
+        class _NoSeekFile:
+            def __init__(self, real_fh: Any) -> None:
+                self._fh = real_fh
+                self.seek_called = False
+
+            def fileno(self) -> int:
+                return self._fh.fileno()
+
+            def seek(self, *args: object, **kwargs: object) -> int:
+                self.seek_called = True
+                return 0
+
+            def read(self, *args: object, **kwargs: object) -> bytes:
+                return b""
+
+        with tempfile.TemporaryFile(mode="w+b") as tf:
+            tf.write(b"abc\x1adef\r\n")
+            tf.flush()
+            wrapper = _NoSeekFile(tf)
+            orig_pread = getattr(os, "pread", None)
+            with (
+                mock.patch.object(factory_lib, "_win32_read_independent_snapshot", return_value=None),
+                mock.patch.object(factory_lib, "os", wraps=os) as mock_os,
+            ):
+                if orig_pread is not None:
+                    delattr(mock_os, "pread")
+                with self.assertRaises(OSError):
+                    factory_lib._read_capture_snapshot(wrapper)
+            self.assertFalse(wrapper.seek_called, "capture snapshot must not fall back to seeking shared file offset")
+
+        # (d) Real behavioral early-spawn grandchild termination on timeout (native POSIX + native Windows Job Object)
+        with tempfile.TemporaryDirectory() as tmp:
+            early_pid_file = Path(tmp) / "early_gc.pid"
+            early_code = (
+                "import subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10.0)'])\n"
+                f"Path({str(early_pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+                "time.sleep(10.0)\n"
+            )
+            t0 = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                factory_lib.run_bounded_subprocess([sys.executable, "-c", early_code], timeout=0.4)
+            elapsed = time.monotonic() - t0
+            try:
+                self.assertLess(elapsed, 0.9, f"early-spawn timeout exceeded budget ({elapsed:.2f}s)")
+                self.assertTrue(early_pid_file.is_file(), "early-spawn child did not record grandchild PID")
+                early_pid = int(early_pid_file.read_text(encoding="utf-8").strip())
+                self.assertTrue(
+                    _wait_pid_dead(early_pid, timeout=0.5),
+                    f"early-spawn grandchild PID {early_pid} survived timeout cleanup",
+                )
+            finally:
+                if early_pid_file.is_file():
+                    early_pid = int(early_pid_file.read_text(encoding="utf-8").strip())
+                    if _is_pid_alive(early_pid):
+                        if os.name == "nt":
+                            subprocess.run(
+                                ["taskkill", "/PID", str(early_pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                check=False,
+                            )
+                        else:
+                            try:
+                                os.kill(early_pid, 9)
+                            except OSError:
+                                pass
+
+        # (e) Native Windows real taskkill fallback test (when Job Object assignment is unavailable)
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                fb_pid_file = Path(tmp) / "fb_gc.pid"
+                fb_code = (
+                    "import subprocess, sys, time\n"
+                    "from pathlib import Path\n"
+                    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10.0)'])\n"
+                    f"Path({str(fb_pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+                    "time.sleep(10.0)\n"
+                )
+                with mock.patch.object(factory_lib, "_win32_assign_job", return_value=False):
+                    t_fb = time.monotonic()
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        factory_lib.run_bounded_subprocess([sys.executable, "-c", fb_code], timeout=0.8)
+                    elapsed_fb = time.monotonic() - t_fb
+                try:
+                    self.assertLess(elapsed_fb, 1.3, f"Windows taskkill fallback overshot shared budget ({elapsed_fb:.2f}s)")
+                    self.assertTrue(fb_pid_file.is_file())
+                    fb_pid = int(fb_pid_file.read_text(encoding="utf-8").strip())
+                    self.assertTrue(
+                        _wait_pid_dead(fb_pid, timeout=0.5),
+                        f"Windows taskkill fallback left grandchild PID {fb_pid} alive",
+                    )
+                finally:
+                    if fb_pid_file.is_file():
+                        fb_pid = int(fb_pid_file.read_text(encoding="utf-8").strip())
+                        if _is_pid_alive(fb_pid):
+                            subprocess.run(
+                                ["taskkill", "/PID", str(fb_pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                check=False,
+                            )
 
 
 if __name__ == "__main__":

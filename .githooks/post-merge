@@ -10,8 +10,32 @@ fi
 if [[ -x "${REPO_ROOT}/factory/bin/job" ]]; then
   _probe_python() {
     local cand_path="$1"
-    local pid="" status=""
-    if (( ${BASH_VERSINFO[0]:-0} >= 4 )); then
+    local tmp_base="${TMPDIR:-/tmp}"
+    tmp_base="${tmp_base%/}"
+    local mktemp_bin="" rm_bin="" pidfile="" pid="" status=""
+    mktemp_bin="$(PATH="${PATH}:/usr/bin:/bin" command -v mktemp 2>/dev/null || true)"
+    rm_bin="$(PATH="${PATH}:/usr/bin:/bin" command -v rm 2>/dev/null || true)"
+    if [[ -n "${mktemp_bin}" ]]; then
+      pidfile="$("${mktemp_bin}" "${tmp_base}/erwin-pyprobe.XXXXXX" 2>/dev/null || true)"
+    fi
+    if [[ -n "${pidfile}" ]]; then
+      exec 3< <(
+        "${cand_path}" -c '' >/dev/null 2>&1 &
+        local cpid=$!
+        printf '%s\n' "${cpid}" >"${pidfile}"
+        if wait "${cpid}" 2>/dev/null; then
+          printf 'OK\n'
+        else
+          printf 'ERR\n'
+        fi
+      )
+      read -r -t 1 status <&3 || true
+      exec 3<&-
+      if [[ -f "${pidfile}" ]]; then
+        read -r pid <"${pidfile}" || true
+        "${rm_bin:-rm}" -f "${pidfile}" 2>/dev/null || true
+      fi
+    elif (( ${BASH_VERSINFO[0]:-0} >= 4 )); then
       exec 3< <(
         "${cand_path}" -c '' >/dev/null 2>&1 &
         local cpid=$!
@@ -23,7 +47,9 @@ if [[ -x "${REPO_ROOT}/factory/bin/job" ]]; then
         fi
       )
       IFS=' ' read -r -t 1 pid status <&3 || true
+      exec 3<&-
     else
+      local start_s="${SECONDS}"
       exec 3< <(
         "${cand_path}" -c '' >/dev/null 2>&1 &
         local cpid=$!
@@ -35,10 +61,13 @@ if [[ -x "${REPO_ROOT}/factory/bin/job" ]]; then
         fi
       )
       if read -r -t 1 pid <&3 && [[ -n "${pid}" ]]; then
-        read -r -t 1 status <&3 || true
+        local elapsed_s=$(( SECONDS - start_s ))
+        if (( elapsed_s < 1 )); then
+          read -r -t $(( 1 - elapsed_s )) status <&3 || true
+        fi
       fi
+      exec 3<&-
     fi
-    exec 3<&-
     if [[ "${status}" == "OK" ]]; then
       return 0
     fi

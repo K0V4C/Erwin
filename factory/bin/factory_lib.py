@@ -31,6 +31,7 @@ def utc_now() -> str:
 
 
 MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+_WIN32_CREATE_SUSPENDED = 0x00000004
 
 
 def _win32_create_job() -> int | None:
@@ -86,6 +87,65 @@ def _win32_close_handle(handle: int | None) -> None:
     kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
+def _win32_resume_process_threads(pid: int) -> bool:
+    if os.name != "nt":
+        return True
+    import ctypes
+
+    th32cs_snapthread = 0x00000004
+    thread_suspend_resume = 0x0002
+    invalid_handle = ctypes.c_void_p(-1).value
+    resume_failed = 0xFFFFFFFF
+
+    class _ThreadEntry32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ThreadID", ctypes.c_uint32),
+            ("th32OwnerProcessID", ctypes.c_uint32),
+            ("tpBasePri", ctypes.c_long),
+            ("tpDeltaPri", ctypes.c_long),
+            ("dwFlags", ctypes.c_uint32),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.Thread32First.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ThreadEntry32)]
+    kernel32.Thread32First.restype = ctypes.c_int
+    kernel32.Thread32Next.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ThreadEntry32)]
+    kernel32.Thread32Next.restype = ctypes.c_int
+    kernel32.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.OpenThread.restype = ctypes.c_void_p
+    kernel32.ResumeThread.argtypes = [ctypes.c_void_p]
+    kernel32.ResumeThread.restype = ctypes.c_uint32
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    snap = kernel32.CreateToolhelp32Snapshot(th32cs_snapthread, 0)
+    if not snap or snap == invalid_handle:
+        return False
+    resumed = 0
+    try:
+        entry = _ThreadEntry32()
+        entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+        ok = bool(kernel32.Thread32First(ctypes.c_void_p(snap), ctypes.byref(entry)))
+        while ok:
+            if entry.th32OwnerProcessID == pid:
+                hthread = kernel32.OpenThread(thread_suspend_resume, 0, entry.th32ThreadID)
+                if hthread:
+                    try:
+                        if kernel32.ResumeThread(ctypes.c_void_p(hthread)) != resume_failed:
+                            resumed += 1
+                    finally:
+                        kernel32.CloseHandle(ctypes.c_void_p(hthread))
+            entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+            ok = bool(kernel32.Thread32Next(ctypes.c_void_p(snap), ctypes.byref(entry)))
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(snap))
+    return resumed > 0
+
+
 def _win32_read_independent_snapshot(fd: int, snapshot_size: int) -> bytes | None:
     if os.name != "nt":
         return None
@@ -107,7 +167,7 @@ def _win32_read_independent_snapshot(fd: int, snapshot_size: int) -> bytes | Non
     if not reopened or reopened == invalid_handle:
         return None
     try:
-        read_fd = msvcrt.open_osfhandle(reopened, os.O_RDONLY)
+        read_fd = msvcrt.open_osfhandle(reopened, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     except OSError:
         kernel32.CloseHandle(ctypes.c_void_p(reopened))
         return None
@@ -144,8 +204,7 @@ def _read_capture_snapshot(capture_file: Any) -> str:
     else:
         raw = _win32_read_independent_snapshot(fd, snapshot_size)
         if raw is None:
-            capture_file.seek(0)
-            raw = capture_file.read(snapshot_size)
+            raise OSError("Failed to read independent capture snapshot")
     return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
@@ -168,16 +227,17 @@ def _terminate_subprocess(
         terminated_tree = _win32_terminate_job(win_job)
         if not terminated_tree:
             kill_rem = max(0.0, deadline - time.monotonic())
-            try:
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=max(0.5, min(1.5, kill_rem)),
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            if kill_rem > 0.02:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=min(1.5, kill_rem),
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
         if proc.poll() is None:
             try:
                 proc.kill()
@@ -204,15 +264,12 @@ def run_bounded_subprocess(
     """Run a subprocess with a wall-clock timeout that never stalls on descendant-held handles."""
     wait_timeout = max(0.05, float(timeout))
     deadline = time.monotonic() + wait_timeout
-    kill_reserve = min(0.15, wait_timeout * 0.15) if wait_timeout > 0.1 else 0.0
     kwargs: dict[str, Any] = {
         "env": env,
         "cwd": str(cwd) if cwd is not None else None,
     }
     if os.name == "posix":
         kwargs["start_new_session"] = True
-    elif os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
     # Redirect stdout/stderr to unlinked temp files rather than pipes so an exited child
     # with a surviving output-holding descendant can never block waiting for pipe EOF.
@@ -221,9 +278,29 @@ def run_bounded_subprocess(
         tempfile.TemporaryFile(mode="w+b") as stderr_file,
     ):
         win_job = _win32_create_job() if os.name == "nt" else None
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            if win_job is not None:
+                creationflags |= _WIN32_CREATE_SUSPENDED
+            kwargs["creationflags"] = creationflags
         try:
             proc = subprocess.Popen(cmd, stdout=stdout_file, stderr=stderr_file, **kwargs)
             job_assigned = _win32_assign_job(win_job, proc)
+            if os.name == "nt" and win_job is not None:
+                if not _win32_resume_process_threads(proc.pid):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise OSError(f"Failed to resume suspended subprocess PID {proc.pid}")
+            if os.name == "nt" and not job_assigned:
+                kill_reserve = min(0.5, wait_timeout * 0.35) if wait_timeout > 0.1 else 0.0
+            else:
+                kill_reserve = min(0.15, wait_timeout * 0.15) if wait_timeout > 0.1 else 0.0
             wait_budget = max(0.01, (deadline - kill_reserve) - time.monotonic())
             try:
                 proc.wait(timeout=wait_budget)

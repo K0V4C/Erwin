@@ -935,8 +935,8 @@ def _fetch_github_prs(
             errors.append(f"gh pr list failed: {exc}")
             return {}, {}, True, None, []
         if res.returncode != 0:
-            msg = (res.stderr or res.stdout or "gh pr list failed").strip().splitlines()[0]
-            errors.append(msg)
+            err_text = (res.stderr or "").strip() or (res.stdout or "").strip() or "gh pr list failed"
+            errors.append(err_text.splitlines()[0])
             return {}, {}, True, None, []
         try:
             items = json.loads(res.stdout or "[]")
@@ -971,8 +971,8 @@ def _fetch_github_prs(
                 errors.append(f"gh pr view #{num} failed: {exc}")
                 continue
             if vres.returncode != 0:
-                vmsg = (vres.stderr or vres.stdout or "non-zero exit").strip().splitlines()[0]
-                errors.append(f"gh pr view #{num} failed: {vmsg}")
+                err_text = (vres.stderr or "").strip() or (vres.stdout or "").strip() or "non-zero exit"
+                errors.append(f"gh pr view #{num} failed: {err_text.splitlines()[0]}")
                 continue
             if vres.stdout.strip():
                 try:
