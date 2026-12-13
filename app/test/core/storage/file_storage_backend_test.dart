@@ -94,85 +94,43 @@ void main() {
       () async {
         final dir = await createTempDir();
 
-        // POSIX: EPERM (1), EACCES (13), EROFS (30) -> StoragePermissionError.
-        for (final osCode in <int>[1, 13, 30]) {
-          final backend = FileStorageBackend(
-            directory: dir,
-            isWindows: false,
-            replaceFile: (File tempFile, String targetPath) async {
-              throw FileSystemException(
-                'Permission denied',
-                targetPath,
-                OSError('Denied', osCode),
-              );
-            },
-          );
-          await expectLater(
-            backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
-            throwsA(isA<StoragePermissionError>()),
-            reason: 'POSIX code $osCode should map to StoragePermissionError',
-          );
-        }
-
-        // POSIX: EIO (5), ENODEV (19) -> StorageIoError (not permission).
-        for (final osCode in <int>[5, 19]) {
-          final backend = FileStorageBackend(
-            directory: dir,
-            isWindows: false,
-            replaceFile: (File tempFile, String targetPath) async {
-              throw FileSystemException(
-                'I/O error',
-                targetPath,
-                OSError('I/O', osCode),
-              );
-            },
-          );
-          await expectLater(
-            backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
-            throwsA(isA<StorageIoError>()),
-            reason: 'POSIX code $osCode should map to StorageIoError',
-          );
-        }
-
-        // Windows: ERROR_ACCESS_DENIED (5), ERROR_WRITE_PROTECT (19) -> StoragePermissionError.
-        for (final osCode in <int>[5, 19]) {
-          final backend = FileStorageBackend(
-            directory: dir,
-            isWindows: true,
-            replaceFile: (File tempFile, String targetPath) async {
-              throw FileSystemException(
-                'Access denied',
-                targetPath,
-                OSError('Denied', osCode),
-              );
-            },
-          );
-          await expectLater(
-            backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
-            throwsA(isA<StoragePermissionError>()),
-            reason: 'Windows code $osCode should map to StoragePermissionError',
-          );
-        }
-
-        // Windows: ERROR_INVALID_FUNCTION (1), ERROR_INVALID_DATA (13),
-        // ERROR_READ_FAULT (30) -> StorageIoError (not permission).
-        for (final osCode in <int>[1, 13, 30]) {
-          final backend = FileStorageBackend(
-            directory: dir,
-            isWindows: true,
-            replaceFile: (File tempFile, String targetPath) async {
-              throw FileSystemException(
-                'Read fault',
-                targetPath,
-                OSError('Fault', osCode),
-              );
-            },
-          );
-          await expectLater(
-            backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
-            throwsA(isA<StorageIoError>()),
-            reason: 'Windows code $osCode should map to StorageIoError',
-          );
+        for (final windows in [false, true]) {
+          for (final code in [1, 5, 13, 19, 30]) {
+            final error = FileSystemException(
+              'Write failed',
+              dir.path,
+              OSError('OS error', code),
+            );
+            final permission = windows
+                ? [5, 19].contains(code)
+                : [1, 13, 30].contains(code);
+            // Exercise replacement on the real host, without opening native files using foreign path semantics.
+            final backend = FileStorageBackend(
+              isWindows: windows,
+              directoryResolver: () async {
+                if (windows != Platform.isWindows) throw error;
+                return dir;
+              },
+              replaceFile: (_, _) async => throw error,
+            );
+            await expectLater(
+              backend.writeRaw(Uint8List.fromList(<int>[123, 125])),
+              throwsA(
+                permission
+                    ? isA<StoragePermissionError>().having(
+                        (e) => e.cause,
+                        'cause',
+                        same(error),
+                      )
+                    : isA<StorageIoError>().having(
+                        (e) => e.cause,
+                        'cause',
+                        same(error),
+                      ),
+              ),
+              reason: 'isWindows=$windows, OS code $code',
+            );
+          }
         }
       },
     );
