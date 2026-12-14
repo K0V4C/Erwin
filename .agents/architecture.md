@@ -8,11 +8,13 @@ Erwin is a Flutter application under `app/` built with an AI-first Software Fact
 
 ```
 lib/
-  main.dart                 Entrypoint (calls runApp(const ErwinApp()))
-  app.dart                  Root MaterialApp shell and routing setup
+  main.dart                 Entrypoint (initializes FormatService and calls runApp(const ErwinApp()))
+  app.dart                  Root MaterialApp shell, localization scope, and routing setup
+  l10n/                     ARB translation bundles (`app_en.arb`, `app_sr.arb`, `app_sr_Latn.arb`) & generated `AppLocalizations`
   core/
     cloud/                  Provider-neutral cloud service contracts, DTOs, client boundary, offline adapters & registry
-    domain/                 Pure immutable domain primitives (EntityId, CurrencyCode, Money, LocalDate, PeriodInterval)
+    domain/                 Pure currency, money, local date, entity ID, and period interval value objects
+    l10n/                   Locale resolver, reactive LocaleController, preference store, FormatService, and locale UI widgets
     navigation/             Adaptive 5-destination mobile & desktop shell + master/detail layout
     theme/app_theme.dart    Centralized light/dark ThemeData and design tokens
     widgets/                Reusable Material 3 UI primitives (cards, headers, state views)
