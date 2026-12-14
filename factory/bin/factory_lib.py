@@ -14,6 +14,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -28,11 +30,312 @@ def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
-def resolve_repo(repo_arg: str | None) -> Path:
+MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+_WIN32_CREATE_SUSPENDED = 0x00000004
+
+
+def _win32_create_job() -> int | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    handle = kernel32.CreateJobObjectW(None, None)
+    return int(handle) if handle else None
+
+
+def _win32_assign_job(job_handle: int | None, proc: subprocess.Popen[Any]) -> bool:
+    if not job_handle or os.name != "nt":
+        return False
+    import ctypes
+
+    proc_handle = getattr(proc, "_handle", None)
+    if not proc_handle:
+        return False
+    kernel32 = ctypes.windll.kernel32
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    return bool(
+        kernel32.AssignProcessToJobObject(
+            ctypes.c_void_p(job_handle),
+            ctypes.c_void_p(int(proc_handle)),
+        )
+    )
+
+
+def _win32_terminate_job(job_handle: int | None) -> bool:
+    if not job_handle or os.name != "nt":
+        return False
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel32.TerminateJobObject.restype = ctypes.c_int
+    return bool(kernel32.TerminateJobObject(ctypes.c_void_p(job_handle), 1))
+
+
+def _win32_close_handle(handle: int | None) -> None:
+    if not handle or os.name != "nt":
+        return
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def _win32_resume_process_threads(pid: int) -> bool:
+    if os.name != "nt":
+        return True
+    import ctypes
+
+    th32cs_snapthread = 0x00000004
+    thread_suspend_resume = 0x0002
+    invalid_handle = ctypes.c_void_p(-1).value
+    resume_failed = 0xFFFFFFFF
+
+    class _ThreadEntry32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ThreadID", ctypes.c_uint32),
+            ("th32OwnerProcessID", ctypes.c_uint32),
+            ("tpBasePri", ctypes.c_long),
+            ("tpDeltaPri", ctypes.c_long),
+            ("dwFlags", ctypes.c_uint32),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.Thread32First.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ThreadEntry32)]
+    kernel32.Thread32First.restype = ctypes.c_int
+    kernel32.Thread32Next.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ThreadEntry32)]
+    kernel32.Thread32Next.restype = ctypes.c_int
+    kernel32.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.OpenThread.restype = ctypes.c_void_p
+    kernel32.ResumeThread.argtypes = [ctypes.c_void_p]
+    kernel32.ResumeThread.restype = ctypes.c_uint32
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    snap = kernel32.CreateToolhelp32Snapshot(th32cs_snapthread, 0)
+    if not snap or snap == invalid_handle:
+        return False
+    resumed = 0
+    try:
+        entry = _ThreadEntry32()
+        entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+        ok = bool(kernel32.Thread32First(ctypes.c_void_p(snap), ctypes.byref(entry)))
+        while ok:
+            if entry.th32OwnerProcessID == pid:
+                hthread = kernel32.OpenThread(thread_suspend_resume, 0, entry.th32ThreadID)
+                if hthread:
+                    try:
+                        if kernel32.ResumeThread(ctypes.c_void_p(hthread)) != resume_failed:
+                            resumed += 1
+                    finally:
+                        kernel32.CloseHandle(ctypes.c_void_p(hthread))
+            entry.dwSize = ctypes.sizeof(_ThreadEntry32)
+            ok = bool(kernel32.Thread32Next(ctypes.c_void_p(snap), ctypes.byref(entry)))
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(snap))
+    return resumed > 0
+
+
+def _win32_read_independent_snapshot(fd: int, snapshot_size: int) -> bytes | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+    import msvcrt
+
+    generic_read = 0x80000000
+    file_share_all = 0x00000001 | 0x00000002 | 0x00000004
+    invalid_handle = ctypes.c_void_p(-1).value
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.ReOpenFile.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.ReOpenFile.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    orig_handle = msvcrt.get_osfhandle(fd)
+    reopened = kernel32.ReOpenFile(ctypes.c_void_p(orig_handle), generic_read, file_share_all, 0)
+    if not reopened or reopened == invalid_handle:
+        return None
+    try:
+        read_fd = msvcrt.open_osfhandle(reopened, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError:
+        kernel32.CloseHandle(ctypes.c_void_p(reopened))
+        return None
+    try:
+        chunks: list[bytes] = []
+        remaining = snapshot_size
+        while remaining > 0:
+            chunk = os.read(read_fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(read_fd)
+
+
+def _read_capture_snapshot(capture_file: Any) -> str:
+    """Read a bounded snapshot via an independent offset/handle so surviving descendants cannot race seeks."""
+    fd = capture_file.fileno()
+    snapshot_size = min(MAX_CAPTURE_BYTES, max(0, os.fstat(fd).st_size))
+    if snapshot_size == 0:
+        return ""
+    if hasattr(os, "pread"):
+        chunks: list[bytes] = []
+        offset = 0
+        while offset < snapshot_size:
+            chunk = os.pread(fd, min(65536, snapshot_size - offset), offset)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            offset += len(chunk)
+        raw = b"".join(chunks)
+    else:
+        raw = _win32_read_independent_snapshot(fd, snapshot_size)
+        if raw is None:
+            raise OSError("Failed to read independent capture snapshot")
+    return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def _terminate_subprocess(
+    proc: subprocess.Popen[Any],
+    *,
+    deadline: float,
+    win_job: int | None = None,
+) -> None:
+    """Terminate a timed-out subprocess tree within the remaining shared monotonic deadline."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        terminated_tree = _win32_terminate_job(win_job)
+        if not terminated_tree:
+            kill_rem = max(0.0, deadline - time.monotonic())
+            if kill_rem > 0.02:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=min(1.5, kill_rem),
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    reap_rem = max(0.0, deadline - time.monotonic())
+    if reap_rem > 0:
+        try:
+            proc.wait(timeout=min(0.15, reap_rem))
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        proc.poll()
+
+
+def run_bounded_subprocess(
+    cmd: list[str],
+    *,
+    timeout: float,
+    env: dict[str, str] | None = None,
+    cwd: str | Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a subprocess with a wall-clock timeout that never stalls on descendant-held handles."""
+    wait_timeout = max(0.05, float(timeout))
+    deadline = time.monotonic() + wait_timeout
+    kwargs: dict[str, Any] = {
+        "env": env,
+        "cwd": str(cwd) if cwd is not None else None,
+    }
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+
+    # Redirect stdout/stderr to unlinked temp files rather than pipes so an exited child
+    # with a surviving output-holding descendant can never block waiting for pipe EOF.
+    with (
+        tempfile.TemporaryFile(mode="w+b") as stdout_file,
+        tempfile.TemporaryFile(mode="w+b") as stderr_file,
+    ):
+        win_job = _win32_create_job() if os.name == "nt" else None
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            if win_job is not None:
+                creationflags |= _WIN32_CREATE_SUSPENDED
+            kwargs["creationflags"] = creationflags
+        try:
+            proc = subprocess.Popen(cmd, stdout=stdout_file, stderr=stderr_file, **kwargs)
+            job_assigned = _win32_assign_job(win_job, proc)
+            if os.name == "nt" and win_job is not None:
+                if not _win32_resume_process_threads(proc.pid):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise OSError(f"Failed to resume suspended subprocess PID {proc.pid}")
+            if os.name == "nt" and not job_assigned:
+                kill_reserve = min(0.5, wait_timeout * 0.35) if wait_timeout > 0.1 else 0.0
+            else:
+                kill_reserve = min(0.15, wait_timeout * 0.15) if wait_timeout > 0.1 else 0.0
+            wait_budget = max(0.01, (deadline - kill_reserve) - time.monotonic())
+            try:
+                proc.wait(timeout=wait_budget)
+            except subprocess.TimeoutExpired as exc:
+                _terminate_subprocess(
+                    proc,
+                    deadline=deadline,
+                    win_job=(win_job if job_assigned else None),
+                )
+                raise subprocess.TimeoutExpired(cmd, wait_timeout) from exc
+        finally:
+            _win32_close_handle(win_job)
+
+        stdout = _read_capture_snapshot(stdout_file)
+        stderr = _read_capture_snapshot(stderr_file)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def resolve_repo(repo_arg: str | None, *, timeout: float | None = None) -> Path:
     if repo_arg:
         return Path(repo_arg).resolve()
+    git_bin = shutil.which("git") or "git"
+    if timeout is not None:
+        try:
+            res = run_bounded_subprocess(
+                [git_bin, "rev-parse", "--show-toplevel"],
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit("Timed out resolving repository root") from exc
+        if res.returncode != 0:
+            raise subprocess.CalledProcessError(res.returncode, res.args, res.stdout, res.stderr)
+        return Path(res.stdout.strip()).resolve()
     res = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
+        [git_bin, "rev-parse", "--show-toplevel"],
         text=True,
         capture_output=True,
         check=True,
@@ -146,16 +449,61 @@ def file_lock(path: Path, *, timeout: float = 60):
                     raise
                 if time.monotonic() >= deadline:
                     raise SystemExit(f"Timed out waiting for factory lock {path.name}") from exc
-                time.sleep(0.05)
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         yield
 
 
-def capacity_lock(repo: Path, *, timeout: float = 60):
-    result = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        text=True, capture_output=True, check=True,
-    )
-    return file_lock(Path(result.stdout.strip()) / "erwin-worktree.lock", timeout=timeout)
+def capacity_lock(
+    repo: Path,
+    *,
+    timeout: float = 60,
+    git_timeout: float | None = None,
+    deadline_mono: float | None = None,
+):
+    git_bin = shutil.which("git") or "git"
+    started = time.monotonic()
+    effective_deadline: float | None = deadline_mono
+    if timeout > 0:
+        timeout_deadline = started + timeout
+        effective_deadline = (
+            min(effective_deadline, timeout_deadline)
+            if effective_deadline is not None
+            else timeout_deadline
+        )
+
+    if effective_deadline is not None:
+        rem_before_git = effective_deadline - time.monotonic()
+        if rem_before_git <= 0.02:
+            raise SystemExit(f"Timed out waiting for factory lock {repo.name}")
+        rev_timeout = (
+            min(rem_before_git, git_timeout)
+            if git_timeout is not None
+            else min(rem_before_git, 10.0)
+        )
+    else:
+        rev_timeout = git_timeout if git_timeout is not None else 2.0
+
+    try:
+        result = run_bounded_subprocess(
+            [git_bin, "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            timeout=rev_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(f"Timed out waiting for factory lock {repo.name}") from exc
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+
+    if timeout <= 0:
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            raise SystemExit(f"Timed out waiting for factory lock {repo.name}")
+        lock_timeout = 0.0
+    else:
+        assert effective_deadline is not None
+        lock_timeout = effective_deadline - time.monotonic()
+        if lock_timeout <= 0:
+            raise SystemExit(f"Timed out waiting for factory lock {repo.name}")
+
+    return file_lock(Path(result.stdout.strip()) / "erwin-worktree.lock", timeout=lock_timeout)
 
 
 def worktree_limit(cfg: dict) -> int:
@@ -166,7 +514,8 @@ def worktree_limit(cfg: dict) -> int:
 
 
 def registered_worktrees(repo: Path) -> list[dict]:
-    args = ["git", "-C", str(repo), "worktree", "list", "--porcelain"]
+    git_bin = shutil.which("git") or "git"
+    args = [git_bin, "-C", str(repo), "worktree", "list", "--porcelain"]
     result = subprocess.run([*args, "-z"], capture_output=True)
     separator = "\0"
     if result.returncode == 129:  # Older Git (e.g. Ubuntu 22.04) lacks worktree list -z.
@@ -179,11 +528,20 @@ def registered_worktrees(repo: Path) -> list[dict]:
     ]
 
 
-INACTIVE_STAGES = {"merged", "rejected", "needs-human", "needs-info", "spec-approval"}
+TERMINAL_STAGES: frozenset[str] = frozenset(
+    {"merged", "rejected", "cancelled", "abandoned", "closed", "archived"}
+)
+PAUSED_STAGES: frozenset[str] = frozenset({"needs-human", "needs-info", "spec-approval"})
+NON_EXECUTION_STAGES: frozenset[str] = TERMINAL_STAGES | PAUSED_STAGES
+INACTIVE_STAGES: frozenset[str] = NON_EXECUTION_STAGES
 INACTIVE_CLAIM_PHASES = {
     "quarantined", "released", "cleanup", "blocked-cleanup", "blocked-disposition",
     "dispatch-uncertain", "verify-unknown",
 }
+
+
+def normalize_stage(stage: Any) -> str:
+    return str(stage or "").strip().lower()
 
 
 def local_claim_phase(checkout: Path, job_id: str) -> str | None:
@@ -205,14 +563,15 @@ def capacity_snapshot(repo: Path, cfg: dict) -> dict:
     for checkout in sorted(paths):
         for jf in sorted((checkout / "factory" / "jobs").glob("*/job.json")):
             data = json.loads(jf.read_text(encoding="utf-8"))
-            inactive = data["stage"] in INACTIVE_STAGES or (
+            stage = normalize_stage(data.get("stage"))
+            inactive = stage in INACTIVE_STAGES or (
                 data.get("issue") is not None
                 and local_claim_phase(checkout, data["id"]) in INACTIVE_CLAIM_PHASES
             )
             path = Path(data["worktree"]).resolve()
             issue = data.get("issue") is not None
             retiring = issue and data.get("teardown") != "done" and (
-                data["stage"] in {"merged", "rejected", "needs-info"} or data.get("teardown") == "pending"
+                stage in {"merged", "rejected", "needs-info"} or data.get("teardown") == "pending"
             )
             if path.parent == root:
                 # Until teardown is acknowledged, retrying remove must never target a replacement.

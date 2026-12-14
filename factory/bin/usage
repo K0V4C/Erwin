@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -20,7 +21,17 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from factory_lib import atomic_write_text, load_config, resolve_repo, utc_now, validate_job_id
+from factory_lib import (
+    INACTIVE_STAGES,
+    NON_EXECUTION_STAGES,
+    TERMINAL_STAGES,
+    atomic_write_text,
+    load_config,
+    normalize_stage,
+    resolve_repo,
+    utc_now,
+    validate_job_id,
+)
 
 
 def parse_iso(ts: str | None) -> dt.datetime | None:
@@ -150,7 +161,7 @@ def query_local_events(cfg: dict[str, Any], db_path: Path) -> list[dict[str, Any
         item = dict(r)
         item["estimated_usd"] = compute_event_usd(cfg, item)
         filtered.append(item)
-    return filtered
+    return _dedupe_events(filtered)
 
 
 def empty_bucket() -> dict[str, Any]:
@@ -168,92 +179,403 @@ def empty_bucket() -> dict[str, Any]:
     }
 
 
-def add_to_bucket(bucket: dict[str, Any], ev: dict[str, Any]) -> None:
-    inp = int(ev.get("input_tokens") or 0)
-    out = int(ev.get("output_tokens") or 0)
-    cr = int(ev.get("cache_read_tokens") or 0)
-    cw = int(ev.get("cache_write_tokens") or 0)
-    rt = int(ev.get("reasoning_tokens") or 0)
-    bucket["api_calls"] += int(ev.get("api_calls") or 1)
-    bucket["input_tokens"] += inp
-    bucket["output_tokens"] += out
-    bucket["cache_read_tokens"] += cr
-    bucket["cache_write_tokens"] += cw
-    bucket["reasoning_tokens"] += rt
-    bucket["total_tokens"] += inp + out
-    bucket["premium_requests"] = round(
-        bucket["premium_requests"] + float(ev.get("request_multiplier") or ev.get("premium_requests") or 0.0),
-        4,
-    )
-    bucket["duration_ms"] += int(ev.get("duration_ms") or 0)
-    bucket["estimated_usd"] = round(bucket["estimated_usd"] + float(ev.get("estimated_usd") or 0.0), 6)
+def add_to_bucket(bucket: dict[str, Any], ev: dict[str, Any], weight: float = 1.0) -> None:
+    if weight <= 0:
+        return
+    inp = float(ev.get("input_tokens") or 0) * weight
+    out = float(ev.get("output_tokens") or 0) * weight
+    cr = float(ev.get("cache_read_tokens") or 0) * weight
+    cw = float(ev.get("cache_write_tokens") or 0) * weight
+    rt = float(ev.get("reasoning_tokens") or 0) * weight
+    calls = float(ev.get("api_calls") or 1) * weight
+    dur = float(ev.get("duration_ms") or 0) * weight
+    if weight == 1.0:
+        bucket["api_calls"] += int(calls)
+        bucket["input_tokens"] += int(inp)
+        bucket["output_tokens"] += int(out)
+        bucket["cache_read_tokens"] += int(cr)
+        bucket["cache_write_tokens"] += int(cw)
+        bucket["reasoning_tokens"] += int(rt)
+        bucket["total_tokens"] += int(inp) + int(out)
+        bucket["duration_ms"] += int(dur)
+    else:
+        bucket["api_calls"] += calls
+        bucket["input_tokens"] += inp
+        bucket["output_tokens"] += out
+        bucket["cache_read_tokens"] += cr
+        bucket["cache_write_tokens"] += cw
+        bucket["reasoning_tokens"] += rt
+        bucket["total_tokens"] += inp + out
+        bucket["duration_ms"] += dur
+    bucket["premium_requests"] += float(ev.get("request_multiplier") or ev.get("premium_requests") or 0.0) * weight
+    bucket["estimated_usd"] += float(ev.get("estimated_usd") or 0.0) * weight
 
 
 def finalize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
+    bucket["input_tokens"] = int(round(bucket["input_tokens"]))
+    bucket["output_tokens"] = int(round(bucket["output_tokens"]))
+    bucket["cache_read_tokens"] = min(int(round(bucket["cache_read_tokens"])), bucket["input_tokens"])
+    bucket["cache_write_tokens"] = int(round(bucket["cache_write_tokens"]))
+    bucket["reasoning_tokens"] = int(round(bucket["reasoning_tokens"]))
+    bucket["total_tokens"] = bucket["input_tokens"] + bucket["output_tokens"]
+    bucket["duration_ms"] = int(round(bucket["duration_ms"]))
+    calls = float(bucket["api_calls"])
+    bucket["api_calls"] = int(round(calls)) if abs(calls - round(calls)) < 1e-9 else round(calls, 2)
     denom = bucket["input_tokens"]
     bucket["cache_hit_ratio"] = round((bucket["cache_read_tokens"] / denom), 4) if denom > 0 else 0.0
-    bucket["estimated_usd"] = round(bucket["estimated_usd"], 4)
-    bucket["premium_requests"] = round(bucket["premium_requests"], 2)
+    bucket["estimated_usd"] = round(float(bucket["estimated_usd"]), 4)
+    bucket["premium_requests"] = round(float(bucket["premium_requests"]), 2)
     return bucket
 
 
-def attribute_jobs(repo: Path, events: list[dict[str, Any]]) -> dict[str, Any]:
-    jobs_root = repo / "factory" / "jobs"
-    job_reports: dict[str, Any] = {}
-    if not jobs_root.is_dir():
-        return job_reports
+def _event_key(ev: dict[str, Any]) -> tuple[Any, ...]:
+    ev_id = ev.get("id")
+    if ev_id is not None and str(ev_id).strip():
+        return ("id", str(ev_id).strip())
+    return (
+        "tuple",
+        ev.get("session_id"),
+        ev.get("turn_index"),
+        ev.get("created_at"),
+        ev.get("model"),
+        ev.get("agent_id"),
+        ev.get("input_tokens"),
+        ev.get("output_tokens"),
+    )
 
-    parsed_events = [(parse_iso(ev.get("created_at")), ev) for ev in events]
 
-    for entry in sorted(jobs_root.iterdir()):
-        jf = entry / "job.json"
-        if not jf.is_file():
+def _dedupe_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[Any, ...]] = set()
+    unique: list[dict[str, Any]] = []
+    for ev in events:
+        key = _event_key(ev)
+        if key in seen:
             continue
-        job = json.loads(jf.read_text(encoding="utf-8"))
-        job_id = job["id"]
-        spans = job.get("stage_spans", [])
-        job_total = empty_bucket()
-        by_stage: dict[str, dict[str, Any]] = {}
-        by_round: dict[str, dict[str, Any]] = {}
+        seen.add(key)
+        unique.append(ev)
+    return unique
 
-        if spans:
-            now_dt = dt.datetime.now(dt.timezone.utc)
-            for span in spans:
-                start = parse_iso(span.get("started_at"))
-                end = parse_iso(span.get("ended_at")) or now_dt
-                if not start:
-                    continue
-                stage = span.get("stage", "unknown")
-                round_key = f"round-{span.get('round', 1)}"
-                span_agent = span.get("agent_id")
-                for ev_dt, ev in parsed_events:
-                    if not ev_dt:
-                        continue
-                    if not (start <= ev_dt <= end):
-                        continue
-                    if span_agent and ev.get("agent_id") and ev.get("agent_id") != span_agent:
-                        continue
-                    add_to_bucket(job_total, ev)
-                    add_to_bucket(by_stage.setdefault(stage, empty_bucket()), ev)
-                    add_to_bucket(by_round.setdefault(round_key, empty_bucket()), ev)
+
+def _inactive_cutoff(job: dict[str, Any], stage_norm: str) -> dt.datetime | None:
+    for entry in reversed(job.get("history") or []):
+        if normalize_stage(entry.get("stage")) == stage_norm:
+            ts = parse_iso(entry.get("at"))
+            if ts is not None:
+                return ts
+    return parse_iso(job.get("updated_at"))
+
+
+def _resolve_job_worktree(job: dict[str, Any], repo_resolved: Path) -> Path | None:
+    raw = str(job.get("worktree") or "").strip()
+    if not raw:
+        return None
+    try:
+        wt = Path(raw).expanduser().resolve()
+    except OSError:
+        return None
+    return None if wt == repo_resolved else wt
+
+
+def _build_job_windows(
+    job: dict[str, Any],
+    now_dt: dt.datetime,
+    repo_resolved: Path,
+) -> list[dict[str, Any]]:
+    job_id = job["id"]
+    stage_norm = normalize_stage(job.get("stage"))
+    is_inactive = stage_norm in NON_EXECUTION_STAGES
+    cutoff_dt = _inactive_cutoff(job, stage_norm) if is_inactive else None
+    worktree = _resolve_job_worktree(job, repo_resolved)
+    spans = job.get("stage_spans") or []
+
+    if not spans:
+        created = parse_iso(job.get("created_at"))
+        if created is None:
+            return []
+        if is_inactive:
+            end = cutoff_dt or parse_iso(job.get("updated_at"))
+            if end is None or end < created:
+                return []
+            is_live_open = False
         else:
-            created = parse_iso(job.get("created_at"))
-            updated = parse_iso(job.get("updated_at")) or dt.datetime.now(dt.timezone.utc)
-            if created:
-                for ev_dt, ev in parsed_events:
-                    if ev_dt and created <= ev_dt <= updated:
-                        add_to_bucket(job_total, ev)
-                        add_to_bucket(by_stage.setdefault(job.get("stage", "unknown"), empty_bucket()), ev)
+            end = max(created, now_dt)
+            is_live_open = True
+        return [
+            {
+                "job_id": job_id,
+                "stage": job.get("stage") or "unknown",
+                "round_key": f"round-{job.get('round', 1)}",
+                "agent": None,
+                "agent_id": None,
+                "start": created,
+                "end": end,
+                "is_live_open": is_live_open,
+                "end_inclusive": True,
+                "worktree": worktree,
+            }
+        ]
 
-        job_reports[job_id] = {
-            "job_id": job_id,
+    parsed_starts = [parse_iso(s.get("started_at")) for s in spans]
+    windows: list[dict[str, Any]] = []
+    for idx, span in enumerate(spans):
+        span_agent_id = str(span.get("agent_id") or "").strip() or None
+        span_stage = span.get("stage") or "unknown"
+        span_is_passive = normalize_stage(span_stage) in NON_EXECUTION_STAGES
+        if span_is_passive and not span_agent_id:
+            continue
+        start = parsed_starts[idx]
+        if start is None:
+            continue
+
+        end = parse_iso(span.get("ended_at"))
+        is_live_open = False
+        if end is None:
+            next_start = next(
+                (ts for ts in parsed_starts[idx + 1 :] if ts is not None and ts >= start),
+                None,
+            )
+            if next_start is not None:
+                end = next_start
+            elif is_inactive or span_is_passive:
+                end = cutoff_dt if (is_inactive and cutoff_dt is not None and cutoff_dt >= start) else start
+            else:
+                end = max(start, now_dt)
+                is_live_open = True
+
+        end = max(start, end)
+        windows.append(
+            {
+                "job_id": job_id,
+                "stage": span_stage,
+                "round_key": f"round-{span.get('round', 1)}",
+                "agent": str(span.get("agent") or "").strip() or None,
+                "agent_id": span_agent_id,
+                "start": start,
+                "end": end,
+                "is_live_open": is_live_open,
+                "end_inclusive": False,
+                "worktree": worktree,
+            }
+        )
+
+    starts = {w["start"] for w in windows}
+    for win in windows:
+        win["end_inclusive"] = win["is_live_open"] or (win["start"] == win["end"]) or (win["end"] not in starts)
+    return windows
+
+
+def _window_covers(win: dict[str, Any], ev_dt: dt.datetime) -> bool:
+    if ev_dt < win["start"]:
+        return False
+    return ev_dt <= win["end"] if win["end_inclusive"] else ev_dt < win["end"]
+
+
+def _cwd_in_worktree(ev_cwd: Path | None, worktree: Path | None) -> bool:
+    if ev_cwd is None or worktree is None:
+        return False
+    return ev_cwd.is_relative_to(worktree)
+
+
+def _distribute_usd_units(raw_by_key: dict[str, float], total_raw: float) -> dict[str, float]:
+    """Quantize USD partition at $0.0001 via deterministic largest-remainder rounding."""
+    if not raw_by_key:
+        return {}
+    scale = 10_000
+    target_units = int(round(round(total_raw, 4) * scale))
+    floors: dict[str, int] = {}
+    remainders: dict[str, float] = {}
+    for key in sorted(raw_by_key):
+        exact = float(raw_by_key[key]) * scale
+        floor_u = max(0, int(math.floor(exact + 1e-12)))
+        floors[key] = floor_u
+        remainders[key] = exact - floor_u
+
+    diff = target_units - sum(floors.values())
+    if diff > 0:
+        order = sorted(raw_by_key.keys(), key=lambda k: (-remainders[k], k))
+        for key in order[:diff]:
+            floors[key] += 1
+    elif diff < 0:
+        order = sorted(
+            [k for k in raw_by_key if floors[k] > 0],
+            key=lambda k: (remainders[k], k),
+        )
+        for key in order[:-diff]:
+            floors[key] -= 1
+
+    return {key: round(floors[key] / scale, 4) for key in raw_by_key}
+
+
+def _select_candidates(
+    covering: list[dict[str, Any]],
+    ev_agent_id: str | None,
+    ev_cwd: Path | None,
+) -> list[dict[str, Any]]:
+    if ev_agent_id:
+        tier1 = [w for w in covering if w["agent_id"] and w["agent_id"] == ev_agent_id]
+        if tier1:
+            return tier1
+
+    # Explicit-agent windows never accept events without an exact matching agent_id.
+    generic = [w for w in covering if not w["agent_id"]]
+    if not generic:
+        return []
+
+    if ev_cwd is not None:
+        tier2 = [w for w in generic if _cwd_in_worktree(ev_cwd, w["worktree"])]
+        if tier2:
+            return tier2
+
+    if ev_agent_id:
+        tier3 = [w for w in generic if w["agent"] and w["agent"] == ev_agent_id]
+        if tier3:
+            return tier3
+
+    return generic
+
+
+def _pick_winning_window(windows: list[dict[str, Any]], ev_agent_id: str | None) -> dict[str, Any]:
+    return min(
+        windows,
+        key=lambda w: (
+            0 if (ev_agent_id and w["agent_id"] == ev_agent_id) else 1,
+            (w["end"] - w["start"]).total_seconds(),
+            -w["start"].timestamp(),
+        ),
+    )
+
+
+def attribute_events(
+    repo: Path,
+    events: list[dict[str, Any]],
+    *,
+    now: dt.datetime | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    now_dt = now or dt.datetime.now(dt.timezone.utc)
+    repo_resolved = repo.resolve()
+    jobs_root = repo / "factory" / "jobs"
+
+    jobs_meta: dict[str, dict[str, Any]] = {}
+    all_windows: list[dict[str, Any]] = []
+    if jobs_root.is_dir():
+        for entry in sorted(jobs_root.iterdir()):
+            jf = entry / "job.json"
+            if not jf.is_file():
+                continue
+            job = json.loads(jf.read_text(encoding="utf-8"))
+            job_id = job["id"]
+            jobs_meta[job_id] = job
+            all_windows.extend(_build_job_windows(job, now_dt, repo_resolved))
+
+    job_totals: dict[str, dict[str, Any]] = {jid: empty_bucket() for jid in jobs_meta}
+    job_by_stage: dict[str, dict[str, dict[str, Any]]] = {jid: {} for jid in jobs_meta}
+    job_by_round: dict[str, dict[str, dict[str, Any]]] = {jid: {} for jid in jobs_meta}
+    job_direct_usd: dict[str, float] = {jid: 0.0 for jid in jobs_meta}
+    job_shared_usd: dict[str, float] = {jid: 0.0 for jid in jobs_meta}
+    job_shared_events: dict[str, int] = {jid: 0 for jid in jobs_meta}
+    unattributed = empty_bucket()
+
+    deduped = _dedupe_events(events)
+    local_total_raw = 0.0
+    cwd_cache: dict[str, Path | None] = {}
+
+    for ev in deduped:
+        ev_usd = float(ev.get("estimated_usd") or 0.0)
+        local_total_raw += ev_usd
+        ev_dt = parse_iso(ev.get("created_at"))
+        if ev_dt is None:
+            add_to_bucket(unattributed, ev, 1.0)
+            continue
+
+        covering = [w for w in all_windows if _window_covers(w, ev_dt)]
+        if not covering:
+            add_to_bucket(unattributed, ev, 1.0)
+            continue
+
+        ev_agent_id = str(ev.get("agent_id") or "").strip() or None
+        raw_cwd = str(ev.get("cwd") or "").strip()
+        if raw_cwd not in cwd_cache:
+            try:
+                cwd_cache[raw_cwd] = Path(raw_cwd).expanduser().resolve() if raw_cwd else None
+            except OSError:
+                cwd_cache[raw_cwd] = None
+        ev_cwd = cwd_cache[raw_cwd]
+
+        candidates = _select_candidates(covering, ev_agent_id, ev_cwd)
+        if not candidates:
+            add_to_bucket(unattributed, ev, 1.0)
+            continue
+
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for win in candidates:
+            grouped[win["job_id"]].append(win)
+
+        k = len(grouped)
+        weight = 1.0 / k
+        share_usd = ev_usd * weight
+        for jid, wins in grouped.items():
+            winner = _pick_winning_window(wins, ev_agent_id)
+            add_to_bucket(job_totals[jid], ev, weight)
+            add_to_bucket(job_by_stage[jid].setdefault(winner["stage"], empty_bucket()), ev, weight)
+            add_to_bucket(job_by_round[jid].setdefault(winner["round_key"], empty_bucket()), ev, weight)
+            if k == 1:
+                job_direct_usd[jid] += share_usd
+            else:
+                job_shared_usd[jid] += share_usd
+                job_shared_events[jid] += 1
+
+    raw_partition: dict[str, float] = {
+        jid: float(job_totals[jid]["estimated_usd"]) for jid in jobs_meta
+    }
+    raw_partition["__unattributed__"] = float(unattributed["estimated_usd"])
+    quantized_partition = _distribute_usd_units(raw_partition, local_total_raw)
+
+    job_reports: dict[str, Any] = {}
+    for jid, job in jobs_meta.items():
+        stage_norm = normalize_stage(job.get("stage"))
+        finalized_totals = finalize_bucket(job_totals[jid])
+        q_total = quantized_partition[jid]
+        finalized_totals["estimated_usd"] = q_total
+        q_split = _distribute_usd_units(
+            {"direct": job_direct_usd[jid], "shared": job_shared_usd[jid]},
+            q_total,
+        )
+        job_reports[jid] = {
+            "job_id": jid,
             "title": job.get("title", ""),
             "issue": job.get("issue"),
             "stage": job.get("stage"),
-            "totals": finalize_bucket(job_total),
-            "by_stage": {k: finalize_bucket(v) for k, v in by_stage.items()},
-            "by_round": {k: finalize_bucket(v) for k, v in by_round.items()},
+            "active": bool(stage_norm and stage_norm not in INACTIVE_STAGES),
+            "terminal": stage_norm in TERMINAL_STAGES,
+            "totals": finalized_totals,
+            "by_stage": {k: finalize_bucket(v) for k, v in job_by_stage[jid].items()},
+            "by_round": {k: finalize_bucket(v) for k, v in job_by_round[jid].items()},
+            "attribution": {
+                "direct_usd": q_split["direct"],
+                "shared_usd": q_split["shared"],
+                "shared_events": job_shared_events[jid],
+            },
         }
+
+    finalize_bucket(unattributed)
+    unattributed["estimated_usd"] = quantized_partition["__unattributed__"]
+    attribution_summary = {
+        "attributed_usd": round(sum(r["totals"]["estimated_usd"] for r in job_reports.values()), 4),
+        "direct_usd": round(sum(r["attribution"]["direct_usd"] for r in job_reports.values()), 4),
+        "shared_usd": round(sum(r["attribution"]["shared_usd"] for r in job_reports.values()), 4),
+        "unattributed_usd": unattributed["estimated_usd"],
+        "local_total_usd": round(local_total_raw, 4),
+    }
+    return job_reports, unattributed, attribution_summary
+
+
+def attribute_jobs(
+    repo: Path,
+    events: list[dict[str, Any]],
+    *,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    job_reports, _, _ = attribute_events(repo, events, now=now)
     return job_reports
 
 
@@ -267,38 +589,49 @@ def evaluate_budgets(
     warn_ratio = float(budgets.get("warn_ratio", 0.8))
     alerts: list[dict[str, Any]] = []
 
-    def check_cap(scope: str, current: float, cap: float | None, label: str) -> None:
+    def check_cap(
+        scope: str,
+        current: float,
+        cap: float | None,
+        label: str,
+        *,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
         if not cap or cap <= 0:
             return
         ratio = current / cap
         if ratio >= 1.0:
-            alerts.append(
-                {
-                    "level": "EXCEEDED",
-                    "scope": scope,
-                    "label": label,
-                    "current_usd": round(current, 4),
-                    "limit_usd": cap,
-                    "ratio": round(ratio, 3),
-                }
-            )
+            level = "EXCEEDED"
         elif ratio >= warn_ratio:
-            alerts.append(
-                {
-                    "level": "WARN",
-                    "scope": scope,
-                    "label": label,
-                    "current_usd": round(current, 4),
-                    "limit_usd": cap,
-                    "ratio": round(ratio, 3),
-                }
-            )
+            level = "WARN"
+        else:
+            return
+        entry: dict[str, Any] = {
+            "level": level,
+            "scope": scope,
+            "label": label,
+            "current_usd": round(current, 4),
+            "limit_usd": cap,
+            "ratio": round(ratio, 3),
+        }
+        if extra:
+            entry.update(extra)
+        alerts.append(entry)
 
     check_cap("project", total_usd, budgets.get("project_usd"), "Project total spend")
     check_cap("daily", today_usd, budgets.get("daily_usd"), "Today's spend")
     per_job_cap = budgets.get("per_job_usd")
-    for jid, jrep in job_reports.items():
-        check_cap(f"job:{jid}", jrep["totals"]["estimated_usd"], per_job_cap, f"Job {jid}")
+    for jid, jrep in sorted(job_reports.items()):
+        stage = normalize_stage(jrep.get("stage"))
+        if not stage or stage in INACTIVE_STAGES:
+            continue
+        check_cap(
+            f"job:{jid}",
+            jrep["totals"]["estimated_usd"],
+            per_job_cap,
+            f"Job {jid}",
+            extra={"job_id": jid, "stage": stage},
+        )
     return alerts
 
 
@@ -308,13 +641,15 @@ def aggregate_records(
     repo: Path,
     local_events_for_jobs: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    deduped_local = _dedupe_events(local_events_for_jobs)
+    effective_records = deduped_local if records is local_events_for_jobs else records
     totals = empty_bucket()
     by_model: dict[str, dict[str, Any]] = {}
     by_contributor: dict[str, dict[str, Any]] = {}
     by_day: dict[str, dict[str, Any]] = {}
     by_agent: dict[str, dict[str, Any]] = {}
 
-    for rec in records:
+    for rec in effective_records:
         add_to_bucket(totals, rec)
         model = rec.get("model") or "unknown"
         add_to_bucket(by_model.setdefault(model, empty_bucket()), rec)
@@ -334,7 +669,7 @@ def aggregate_records(
         if d != "unknown"
     ]
     agents_out = {k: finalize_bucket(v) for k, v in sorted(by_agent.items())}
-    job_reports = attribute_jobs(repo, local_events_for_jobs)
+    job_reports, unattributed, attribution_summary = attribute_events(repo, deduped_local)
 
     today_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     today_usd = next((d["estimated_usd"] for d in days_out if d["date"] == today_str), 0.0)
@@ -342,7 +677,10 @@ def aggregate_records(
 
     return {
         "generated_at": utc_now(),
+        "cost_basis": "estimated_api_equivalent_usd",
         "totals": totals,
+        "unattributed": unattributed,
+        "job_attribution_summary": attribution_summary,
         "by_model": models_out,
         "by_contributor": contribs_out,
         "by_day": days_out,
@@ -353,13 +691,18 @@ def aggregate_records(
     }
 
 
-def build_export_rows(events: list[dict[str, Any]], contributor: str) -> list[dict[str, Any]]:
+def build_export_rows(
+    events: list[dict[str, Any]],
+    contributor: str,
+    *,
+    finalize: bool = True,
+) -> list[dict[str, Any]]:
     """Aggregate raw local events into privacy-safe per-(session, date, model, effort) records.
 
     No prompts, responses, file paths, or secrets are ever exported.
     """
     grouped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    for ev in events:
+    for ev in _dedupe_events(events):
         sid = str(ev.get("session_id") or "unknown")
         day = str(ev.get("created_at") or "")[:10] or "unknown"
         model = str(ev.get("model") or "unknown")
@@ -375,6 +718,8 @@ def build_export_rows(events: list[dict[str, Any]], contributor: str) -> list[di
                 **empty_bucket(),
             }
         add_to_bucket(grouped[key], ev)
+    if not finalize:
+        return [v for _, v in sorted(grouped.items())]
     return [finalize_bucket(v) for _, v in sorted(grouped.items())]
 
 
@@ -395,20 +740,31 @@ def load_ledger_records(repo: Path, cfg: dict[str, Any]) -> list[dict[str, Any]]
     return records
 
 
-def format_markdown_summary(title: str, totals: dict[str, Any], breakdown: dict[str, dict[str, Any]], breakdown_label: str) -> str:
+def format_markdown_summary(
+    title: str,
+    totals: dict[str, Any],
+    breakdown: dict[str, dict[str, Any]],
+    breakdown_label: str,
+    *,
+    unattributed: dict[str, Any] | None = None,
+) -> str:
     lines = [
         f"### {title}",
         "",
         "| Metric | Value |",
         "| --- | --- |",
-        f"| Estimated Spend (USD) | ${totals['estimated_usd']:.4f} |",
+        f"| Est. API-Equiv. Spend (USD) | ${totals['estimated_usd']:.4f} |",
         f"| Total Tokens | {totals['total_tokens']:,} (in: {totals['input_tokens']:,}, out: {totals['output_tokens']:,}) |",
         f"| Cache Read / Hit Rate | {totals['cache_read_tokens']:,} ({totals['cache_hit_ratio'] * 100:.1f}%) |",
-        f"| Premium Requests | {totals['premium_requests']:.2f} |",
+        f"| Premium Requests (Copilot) | {totals['premium_requests']:.2f} |",
         f"| API Calls | {totals['api_calls']} |",
     ]
+    if unattributed and unattributed.get("estimated_usd", 0) > 0:
+        lines.append(
+            f"| Unattributed / Orchestrator (USD) | ${unattributed['estimated_usd']:.4f} ({unattributed['total_tokens']:,} tokens) |"
+        )
     if breakdown:
-        lines.extend(["", f"| {breakdown_label} | Calls | Tokens | Est. USD |", "| --- | ---: | ---: | ---: |"])
+        lines.extend(["", f"| {breakdown_label} | Calls | Tokens | Est. API-Equiv. USD |", "| --- | ---: | ---: | ---: |"])
         for name, b in breakdown.items():
             lines.append(
                 f"| `{name}` | {b['api_calls']} | {b['total_tokens']:,} | ${b['estimated_usd']:.4f} |"
@@ -424,7 +780,15 @@ def cmd_summary(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> No
         ev["contributor"] = contributor
     report = aggregate_records(events, cfg, repo, events)
     if args.format == "markdown":
-        print(format_markdown_summary("Erwin Token & Spend Summary", report["totals"], report["by_model"], "Model"))
+        print(
+            format_markdown_summary(
+                "Erwin Token & Spend Summary",
+                report["totals"],
+                report["by_model"],
+                "Model",
+                unattributed=report.get("unattributed"),
+            )
+        )
     else:
         print(json.dumps(report, indent=2))
 
@@ -478,7 +842,7 @@ def cmd_combined(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> N
     db_path = resolve_db_path(cfg, args.db)
     contributor = resolve_contributor(repo, cfg, args.handle)
     local_events = query_local_events(cfg, db_path)
-    local_rows = build_export_rows(local_events, contributor)
+    local_rows = build_export_rows(local_events, contributor, finalize=False)
     local_sessions = {r["session_id"] for r in local_rows}
 
     ledger_rows = load_ledger_records(repo, cfg)
@@ -498,6 +862,7 @@ def cmd_combined(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> N
                 report["totals"],
                 report["by_contributor"],
                 "Contributor",
+                unattributed=report.get("unattributed"),
             )
         )
     else:

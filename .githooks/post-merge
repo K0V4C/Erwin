@@ -6,3 +6,164 @@ if [[ -x "${REPO_ROOT}/factory/bin/prompt-guard" ]]; then
   echo "[post-merge] Running prompt-injection validation on pulled changes..."
   "${REPO_ROOT}/factory/bin/prompt-guard" --git-pull
 fi
+
+if [[ -x "${REPO_ROOT}/factory/bin/job" ]]; then
+  _probe_python() {
+    local cand_path="$1"
+    local tmp_base="${TMPDIR:-/tmp}"
+    tmp_base="${tmp_base%/}"
+    local mktemp_bin="" rm_bin="" pidfile="" pid="" status=""
+    mktemp_bin="$(PATH="${PATH}:/usr/bin:/bin" command -v mktemp 2>/dev/null || true)"
+    rm_bin="$(PATH="${PATH}:/usr/bin:/bin" command -v rm 2>/dev/null || true)"
+    if [[ -n "${mktemp_bin}" ]]; then
+      pidfile="$("${mktemp_bin}" "${tmp_base}/erwin-pyprobe.XXXXXX" 2>/dev/null || true)"
+    fi
+    if [[ -n "${pidfile}" ]]; then
+      exec 3< <(
+        "${cand_path}" -c '' >/dev/null 2>&1 &
+        local cpid=$!
+        printf '%s\n' "${cpid}" >"${pidfile}"
+        if wait "${cpid}" 2>/dev/null; then
+          printf 'OK\n'
+        else
+          printf 'ERR\n'
+        fi
+      )
+      read -r -t 1 status <&3 || true
+      exec 3<&-
+      if [[ -f "${pidfile}" ]]; then
+        read -r pid <"${pidfile}" || true
+        "${rm_bin:-rm}" -f "${pidfile}" 2>/dev/null || true
+      fi
+    elif (( ${BASH_VERSINFO[0]:-0} >= 4 )); then
+      exec 3< <(
+        "${cand_path}" -c '' >/dev/null 2>&1 &
+        local cpid=$!
+        printf '%s ' "${cpid}"
+        if wait "${cpid}" 2>/dev/null; then
+          printf 'OK\n'
+        else
+          printf 'ERR\n'
+        fi
+      )
+      IFS=' ' read -r -t 1 pid status <&3 || true
+      exec 3<&-
+    else
+      local start_s="${SECONDS}"
+      exec 3< <(
+        "${cand_path}" -c '' >/dev/null 2>&1 &
+        local cpid=$!
+        printf '%s\n' "${cpid}"
+        if wait "${cpid}" 2>/dev/null; then
+          printf 'OK\n'
+        else
+          printf 'ERR\n'
+        fi
+      )
+      if read -r -t 1 pid <&3 && [[ -n "${pid}" ]]; then
+        local elapsed_s=$(( SECONDS - start_s ))
+        if (( elapsed_s < 1 )); then
+          read -r -t $(( 1 - elapsed_s )) status <&3 || true
+        fi
+      fi
+      exec 3<&-
+    fi
+    if [[ "${status}" == "OK" ]]; then
+      return 0
+    fi
+    if [[ -z "${status}" && -n "${pid}" ]]; then
+      kill -TERM "${pid}" 2>/dev/null || true
+      kill -KILL "${pid}" 2>/dev/null || true
+    fi
+    return 1
+  }
+
+  PYTHON_BIN=""
+  for cand in python3 python; do
+    if cand_path="$(command -v "${cand}" 2>/dev/null)" && _probe_python "${cand_path}"; then
+      PYTHON_BIN="${cand_path}"
+      break
+    fi
+  done
+  if [[ -n "${PYTHON_BIN}" ]]; then
+    "${PYTHON_BIN}" -c '
+import os, signal, subprocess, sys, time
+cmd = [
+    sys.executable, sys.argv[1], "--repo", sys.argv[2], "reconcile",
+    "--offline", "--no-release-claims", "--automatic", "--non-blocking",
+    "--prefer-local-base", "--deadline-seconds", "2",
+]
+kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+if os.name == "posix":
+    kwargs["start_new_session"] = True
+elif os.name == "nt":
+    kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+proc = subprocess.Popen(cmd, **kwargs)
+try:
+    proc.wait(timeout=3.0)
+except subprocess.TimeoutExpired:
+    grace_end = time.monotonic() + 0.5
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        sigterm_end = min(grace_end, time.monotonic() + 0.3)
+        try:
+            proc.wait(timeout=max(0.0, sigterm_end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+        while time.monotonic() < sigterm_end:
+            try:
+                os.killpg(proc.pid, 0)
+            except OSError:
+                break
+            time.sleep(0.02)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        if proc.poll() is None:
+            rem = max(0.0, grace_end - time.monotonic())
+            if rem > 0:
+                try:
+                    proc.wait(timeout=rem)
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                proc.poll()
+    else:
+        kill_rem = max(0.0, grace_end - time.monotonic())
+        if kill_rem > 0.05:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=min(0.4, kill_rem),
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            rem = max(0.0, grace_end - time.monotonic())
+            if rem > 0:
+                try:
+                    proc.wait(timeout=rem)
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                proc.poll()
+' "${REPO_ROOT}/factory/bin/job" "${REPO_ROOT}" >/dev/null 2>&1 || true
+  fi
+fi

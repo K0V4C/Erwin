@@ -9,9 +9,21 @@ on-demand / periodic resumable checkpoints.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import http.client
 import json
+import os
+import random
+import re
+import shutil
+import socket
+import stat
 import subprocess
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -20,20 +32,27 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from factory_lib import (
+    NON_EXECUTION_STAGES,
+    TERMINAL_STAGES,
     atomic_write_json,
     atomic_write_text,
     capacity_lock,
     capacity_snapshot,
+    file_lock,
     load_config,
+    normalize_stage,
     require_capacity,
     resolve_repo,
     resolve_step_config,
+    run_bounded_subprocess,
     utc_now,
     validate_job_id,
 )
 from issue_claim import (
-    LIMIT, AdmissionOutcome, acquire_issue, admission_lock, bridge, cleanup, effect_lock, endpoint, inspect_claim,
-    job_record, manual_release, read_record, record, release_job_claim, verify_job_claim,
+    LIMIT, OID, AdmissionOutcome, acquire_issue, admission_lock, bridge, claim_ref, cleanup,
+    complete_cleanup, effect_lock, endpoint, identity, inspect_claim, job_record, journal,
+    manual_release, observe, pin_name, read_record, record, release_job_claim, retryable,
+    verify_job_claim,
 )
 
 TRANSITIONS: dict[str, set[str]] = {
@@ -109,10 +128,32 @@ def default_review_panel(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _parse_iso(ts: str | None) -> dt.datetime | None:
+    if not ts:
+        return None
+    s = str(ts).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed
+    except ValueError:
+        return None
+
+
 def close_open_span(data: dict[str, Any], now: str) -> None:
-    spans = data.setdefault("stage_spans", [])
-    if spans and spans[-1].get("ended_at") is None:
-        spans[-1]["ended_at"] = now
+    now_dt = _parse_iso(now)
+    for span in data.setdefault("stage_spans", []):
+        if span.get("ended_at") is not None:
+            continue
+        start_str = span.get("started_at")
+        start_dt = _parse_iso(start_str)
+        if start_dt is not None and now_dt is not None and now_dt < start_dt:
+            span["ended_at"] = start_str
+        else:
+            span["ended_at"] = now
 
 
 def open_span(data: dict[str, Any], cfg: dict[str, Any], stage: str, now: str) -> None:
@@ -196,7 +237,8 @@ def initialize(repo: Path, cfg: dict[str, Any], args: argparse.Namespace, job_id
         if requeue:
             data["requeue_intent"] = True
         record(repo, job_record(repo, cfg, data), job_write_intent=True)
-    open_span(data, cfg, initial_stage, now)
+    if normalize_stage(initial_stage) not in NON_EXECUTION_STAGES:
+        open_span(data, cfg, initial_stage, now)
     save_job(repo, job_id, data)
     if not requeue:
         print(json.dumps(data, indent=2))
@@ -239,6 +281,7 @@ def finish_cleanup(repo, cfg, data, *, worker_stopped=False):
         raise SystemExit("Parked; stop old worker/children and disable resume, then cleanup --worker-stopped.")
     if worker_stopped:
         data["worker_stopped"] = True
+    close_open_span(data, utc_now())
     data["teardown"] = "pending"
     save_job(repo, data["id"], data)
     with effect_lock(repo, data["id"]):
@@ -372,7 +415,7 @@ def transition(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> Non
     now = utc_now()
     close_open_span(data, now)
     data["stage"] = target
-    if target not in {"merged", "rejected"}:
+    if normalize_stage(target) not in NON_EXECUTION_STAGES:
         open_span(data, cfg, target, now)
     data["history"].append(
         {"at": now, "stage": target, "round": data["round"], "note": args.note or ""}
@@ -670,6 +713,1222 @@ def cmd_sync(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
     print(json.dumps({"id": data["id"], "synced_with": base}))
 
 
+PRE_BUILD_STAGES = frozenset({"intake", "route", "spec", "spec-approval", "needs-info"})
+PR_FIELDS = "number,url,state,mergedAt,mergeCommit,headRefName,baseRefName,body"
+MAX_TARGETED_PR_LOOKUPS = 5
+OFFLINE_FALLBACK_RESERVE_SECONDS = 2.0
+RECONCILE_CURSOR_FILENAME = ".reconcile_cursor.json"
+GITHUB_API_BASE = "https://api.github.com"
+
+
+def _load_reconcile_cursor(repo: Path) -> int | None:
+    path = repo / "factory" / "jobs" / RECONCILE_CURSOR_FILENAME
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    val = raw.get("last_targeted_pr") if isinstance(raw, dict) else None
+    return val if isinstance(val, int) else None
+
+
+def _save_reconcile_cursor(repo: Path, last_pr: int) -> None:
+    path = repo / "factory" / "jobs" / RECONCILE_CURSOR_FILENAME
+    try:
+        atomic_write_json(path, {"last_targeted_pr": last_pr, "updated_at": utc_now()})
+    except OSError:
+        pass
+
+
+def _select_targeted_prs(
+    missing_sorted: list[int],
+    *,
+    cursor_pr: int | None,
+) -> tuple[list[int], list[int]]:
+    if cursor_pr is not None:
+        rotated = [n for n in missing_sorted if n > cursor_pr] + [n for n in missing_sorted if n <= cursor_pr]
+    else:
+        rotated = list(missing_sorted)
+    return rotated[:MAX_TARGETED_PR_LOOKUPS], rotated[MAX_TARGETED_PR_LOOKUPS:]
+
+
+def _normalize_rest_pr(raw: dict[str, Any]) -> dict[str, Any]:
+    merged_at = raw.get("merged_at") or ""
+    raw_state = str(raw.get("state") or "").upper()
+    state = "MERGED" if merged_at else raw_state
+    merge_sha = raw.get("merge_commit_sha") or ""
+    return {
+        "number": raw.get("number"),
+        "url": raw.get("html_url"),
+        "state": state,
+        "mergedAt": merged_at or None,
+        "mergeCommit": {"oid": merge_sha} if merge_sha else None,
+        "headRefName": (raw.get("head") or {}).get("ref"),
+        "baseRefName": (raw.get("base") or {}).get("ref"),
+        "body": raw.get("body") or "",
+    }
+
+
+def _extract_response_socket(resp: Any) -> Any:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    return getattr(raw, "_sock", None)
+
+
+def _github_rest_get(
+    url: str,
+    token: str,
+    *,
+    timeout: float = 10.0,
+    deadline_mono: float | None = None,
+) -> Any:
+    effective_deadline = (
+        deadline_mono
+        if deadline_mono is not None
+        else time.monotonic() + max(0.05, timeout)
+    )
+    if _remaining_budget(effective_deadline) <= 0.05:
+        raise TimeoutError("GitHub REST deadline exceeded")
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "erwin-factory",
+        },
+    )
+    cancel = threading.Event()
+    state_lock = threading.Lock()
+    active_sock: list[Any] = []
+    result_box: list[Any] = []
+    error_box: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            connect_rem = _remaining_budget(effective_deadline)
+            if connect_rem <= 0.05 or cancel.is_set():
+                raise TimeoutError("GitHub REST deadline exceeded")
+            with urllib.request.urlopen(req, timeout=max(0.05, connect_rem)) as resp:
+                sock = _extract_response_socket(resp)
+                with state_lock:
+                    if cancel.is_set():
+                        return
+                    if sock is not None:
+                        active_sock.append(sock)
+                reader = getattr(resp, "read1", resp.read)
+                chunks: list[bytes] = []
+                while True:
+                    read_rem = _remaining_budget(effective_deadline)
+                    if read_rem <= 0.05 or cancel.is_set():
+                        raise TimeoutError("GitHub REST total deadline exceeded")
+                    if sock is not None and hasattr(sock, "settimeout"):
+                        try:
+                            sock.settimeout(max(0.05, read_rem))
+                        except OSError:
+                            pass
+                    chunk = reader(8192)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                if not cancel.is_set():
+                    result_box.append(json.loads(b"".join(chunks).decode("utf-8")))
+        except BaseException as exc:
+            if cancel.is_set():
+                close_fn = getattr(exc, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except OSError:
+                        pass
+            else:
+                error_box.append(exc)
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.0, _remaining_budget(effective_deadline)))
+    if worker.is_alive():
+        with state_lock:
+            cancel.set()
+            sock = active_sock[0] if active_sock else None
+        # Shut down the underlying socket off the deadline thread so the caller never blocks
+        # on BufferedReader locks; the daemon worker closes resp in its own with-block exit.
+        if sock is not None:
+            def _abort_socket(target_sock: Any) -> None:
+                try:
+                    target_sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+            threading.Thread(target=_abort_socket, args=(sock,), daemon=True).start()
+        raise TimeoutError("GitHub REST total deadline exceeded")
+    if error_box:
+        raise error_box[0]
+    if not result_box:
+        raise TimeoutError("GitHub REST total deadline exceeded")
+    return result_box[0]
+
+
+def _index_pr(
+    pr: dict[str, Any],
+    by_branch: dict[str, list[dict[str, Any]]],
+    by_number: dict[int, dict[str, Any]],
+) -> None:
+    head = pr.get("headRefName")
+    if head:
+        by_branch.setdefault(head, []).append(pr)
+    num = pr.get("number")
+    if isinstance(num, int):
+        by_number[num] = pr
+
+
+def _remaining_budget(deadline_mono: float) -> float:
+    return deadline_mono - time.monotonic()
+
+
+def _fetch_github_prs(
+    cfg: dict[str, Any],
+    needed_pr_numbers: set[int],
+    *,
+    net_deadline_mono: float,
+    errors: list[str],
+    cursor_pr: int | None = None,
+    pr_to_job_ids: dict[int, list[str]] | None = None,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[int, dict[str, Any]], bool, int | None, list[int]]:
+    slug = cfg.get("repo", "")
+    base = cfg.get("base_branch", "main")
+    by_branch: dict[str, list[dict[str, Any]]] = {}
+    by_number: dict[int, dict[str, Any]] = {}
+
+    rem = _remaining_budget(net_deadline_mono)
+    if rem <= 0.1:
+        errors.append("reconcile network deadline exhausted before GitHub lookup")
+        return {}, {}, True, None, []
+
+    def _record_deferred_cap(deferred_prs: list[int]) -> None:
+        if not deferred_prs:
+            return
+        deferred_jobs = [jid for num in deferred_prs for jid in (pr_to_job_ids or {}).get(num, [])]
+        hint = (
+            f" (deferred jobs: {', '.join(deferred_jobs[:5])}; "
+            f"run ./factory/bin/job reconcile <job_id> or re-run bulk reconcile)"
+            if deferred_jobs
+            else ""
+        )
+        errors.append(
+            f"targeted PR lookup cap ({MAX_TARGETED_PR_LOOKUPS}) reached; "
+            f"deferred {len(deferred_prs)} PR(s){hint}"
+        )
+
+    gh_bin = shutil.which("gh")
+    if gh_bin:
+        try:
+            res = run_bounded_subprocess(
+                [
+                    gh_bin, "pr", "list", "--repo", slug, "--state", "all",
+                    "--base", base, "--limit", "200", "--json", PR_FIELDS,
+                ],
+                timeout=rem,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            errors.append(f"gh pr list failed: {exc}")
+            return {}, {}, True, None, []
+        if res.returncode != 0:
+            err_text = (res.stderr or "").strip() or (res.stdout or "").strip() or "gh pr list failed"
+            errors.append(err_text.splitlines()[0])
+            return {}, {}, True, None, []
+        try:
+            items = json.loads(res.stdout or "[]")
+        except json.JSONDecodeError:
+            errors.append("invalid JSON from gh pr list")
+            return {}, {}, True, None, []
+        if not isinstance(items, list):
+            errors.append("unexpected payload from gh pr list")
+            return {}, {}, True, None, []
+        for pr in items:
+            if isinstance(pr, dict):
+                _index_pr(pr, by_branch, by_number)
+
+        missing = sorted(needed_pr_numbers - set(by_number))
+        selected, deferred_prs = _select_targeted_prs(missing, cursor_pr=cursor_pr)
+        _record_deferred_cap(deferred_prs)
+
+        last_attempted: int | None = None
+        for idx, num in enumerate(selected):
+            rem = _remaining_budget(net_deadline_mono)
+            if rem <= 0.1:
+                errors.append(f"gh pr view #{num} skipped: network deadline reached")
+                deferred_prs.extend(selected[idx:])
+                break
+            last_attempted = num
+            try:
+                vres = run_bounded_subprocess(
+                    [gh_bin, "pr", "view", str(num), "--repo", slug, "--json", PR_FIELDS],
+                    timeout=rem,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                errors.append(f"gh pr view #{num} failed: {exc}")
+                continue
+            if vres.returncode != 0:
+                err_text = (vres.stderr or "").strip() or (vres.stdout or "").strip() or "non-zero exit"
+                errors.append(f"gh pr view #{num} failed: {err_text.splitlines()[0]}")
+                continue
+            if vres.stdout.strip():
+                try:
+                    pr = json.loads(vres.stdout)
+                    if isinstance(pr, dict):
+                        _index_pr(pr, by_branch, by_number)
+                except json.JSONDecodeError:
+                    errors.append(f"gh pr view #{num} returned invalid JSON")
+        return by_branch, by_number, False, last_attempted, deferred_prs
+
+    token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    if not token:
+        errors.append("gh CLI not found and GH_TOKEN/GITHUB_TOKEN unset")
+        return {}, {}, True, None, []
+
+    # Paginate up to 2 pages (200 PRs) to match gh pr list --limit 200.
+    for page in (1, 2):
+        rem = _remaining_budget(net_deadline_mono)
+        if rem <= 0.1:
+            if page == 1:
+                errors.append("GitHub REST deadline exhausted before pulls list")
+                return {}, {}, True, None, []
+            errors.append("GitHub REST page 2 skipped: network deadline reached")
+            break
+        try:
+            raw_list = _github_rest_get(
+                f"{GITHUB_API_BASE}/repos/{slug}/pulls?state=all&base={base}&per_page=100&page={page}",
+                token,
+                timeout=rem,
+                deadline_mono=net_deadline_mono,
+            )
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError) as exc:
+            if page == 1:
+                errors.append(f"GitHub REST error: {exc}")
+                return {}, {}, True, None, []
+            errors.append(f"GitHub REST page {page} error: {exc}")
+            break
+        if not isinstance(raw_list, list):
+            if page == 1:
+                errors.append("unexpected GitHub REST pulls response")
+                return {}, {}, True, None, []
+            break
+        for item in raw_list:
+            if isinstance(item, dict):
+                _index_pr(_normalize_rest_pr(item), by_branch, by_number)
+        if len(raw_list) < 100:
+            break
+
+    missing = sorted(needed_pr_numbers - set(by_number))
+    selected, deferred_prs = _select_targeted_prs(missing, cursor_pr=cursor_pr)
+    _record_deferred_cap(deferred_prs)
+
+    last_attempted = None
+    for idx, num in enumerate(selected):
+        rem = _remaining_budget(net_deadline_mono)
+        if rem <= 0.1:
+            errors.append(f"GitHub REST PR #{num} skipped: network deadline reached")
+            deferred_prs.extend(selected[idx:])
+            break
+        last_attempted = num
+        try:
+            item = _github_rest_get(
+                f"{GITHUB_API_BASE}/repos/{slug}/pulls/{num}",
+                token,
+                timeout=rem,
+                deadline_mono=net_deadline_mono,
+            )
+            if isinstance(item, dict):
+                _index_pr(_normalize_rest_pr(item), by_branch, by_number)
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ValueError, OSError) as exc:
+            errors.append(f"GitHub REST PR #{num} failed: {exc}")
+            continue
+    return by_branch, by_number, False, last_attempted, deferred_prs
+
+
+def _match_github_pr(
+    data: dict[str, Any],
+    base_branch: str,
+    by_branch: dict[str, list[dict[str, Any]]],
+    by_number: dict[int, dict[str, Any]],
+) -> tuple[str, dict[str, Any] | None]:
+    branch = data.get("branch")
+    if not branch:
+        return "none", None
+
+    created_dt = _parse_iso(data.get("created_at"))
+    pr_num = data.get("pr_number")
+    has_recorded_pr = isinstance(pr_num, int)
+
+    if has_recorded_pr:
+        # Never substitute a different PR matched only by branch when pr_number is recorded.
+        pr = by_number.get(pr_num)
+        if not pr:
+            return "none", None
+        if pr.get("headRefName") != branch or pr.get("baseRefName") != base_branch:
+            return "mismatch", None
+        matches = [pr]
+    else:
+        matches = [
+            pr for pr in by_branch.get(branch, [])
+            if pr.get("headRefName") == branch and pr.get("baseRefName") == base_branch
+        ]
+
+    if not matches:
+        return "none", None
+    if any(str(pr.get("state") or "").upper() == "OPEN" for pr in matches):
+        return "open", None
+
+    for pr in matches:
+        state = str(pr.get("state") or "").upper()
+        merged_at = (pr.get("mergedAt") or "").strip()
+        merge_sha = ((pr.get("mergeCommit") or {}).get("oid") or "").strip()
+        if state != "MERGED" or not merged_at or not OID.fullmatch(merge_sha):
+            continue
+        merged_dt = _parse_iso(merged_at)
+        if merged_dt is None:
+            continue
+        if not has_recorded_pr and created_dt is not None and merged_dt < created_dt:
+            continue
+        return "merged", {
+            "source": "github_pr",
+            "pr_number": pr.get("number"),
+            "pr_url": pr.get("url"),
+            "merge_sha": merge_sha,
+            "merged_at": merged_at,
+        }
+    return "closed", None
+
+
+def _reconcile_admission_lock(repo: Path, job_id: str, *, timeout: float):
+    return file_lock(journal(repo, job_id).with_suffix(".lock"), timeout=timeout)
+
+
+def _reconcile_effect_lock(repo: Path, job_id: str, *, timeout: float):
+    return file_lock(repo / "factory" / "jobs" / validate_job_id(job_id) / "github.lock", timeout=timeout)
+
+
+def _resolve_base_ref(
+    repo: Path,
+    base: str,
+    *,
+    deadline_mono: float,
+    prefer_local: bool = False,
+) -> str | None:
+    git_bin = shutil.which("git") or "git"
+    refs = (
+        (f"refs/heads/{base}", f"refs/remotes/origin/{base}")
+        if prefer_local
+        else (f"refs/remotes/origin/{base}", f"refs/heads/{base}")
+    )
+    for ref in refs:
+        rem = _remaining_budget(deadline_mono)
+        if rem <= 0.05:
+            return None
+        try:
+            res = run_bounded_subprocess(
+                [git_bin, "-C", str(repo), "rev-parse", "--verify", "--quiet", ref],
+                timeout=rem,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if res.returncode == 0:
+            return ref
+    return None
+
+
+def _branch_tip_shas(repo: Path, branch: str, *, deadline_mono: float) -> set[str]:
+    git_bin = shutil.which("git") or "git"
+    tips: set[str] = set()
+    for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+        rem = _remaining_budget(deadline_mono)
+        if rem <= 0.05:
+            break
+        try:
+            res = run_bounded_subprocess(
+                [git_bin, "-C", str(repo), "rev-parse", "--verify", "--quiet", ref],
+                timeout=rem,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        sha = res.stdout.strip()
+        if res.returncode == 0 and OID.fullmatch(sha):
+            tips.add(sha)
+    return tips
+
+
+def _get_git_first_parent_cache(
+    repo: Path,
+    base_branch: str,
+    git_cache: dict[str, Any],
+    *,
+    deadline_mono: float,
+    prefer_local: bool = False,
+) -> dict[str, Any]:
+    if "initialized" in git_cache:
+        return git_cache
+    git_cache["initialized"] = True
+    git_cache["base_ref"] = None
+    git_cache["merges"] = []
+    git_cache["commits"] = []
+
+    if _remaining_budget(deadline_mono) <= 0.05:
+        return git_cache
+    base_ref = _resolve_base_ref(
+        repo,
+        base_branch,
+        deadline_mono=deadline_mono,
+        prefer_local=prefer_local,
+    )
+    if not base_ref:
+        return git_cache
+    git_cache["base_ref"] = base_ref
+    git_bin = shutil.which("git") or "git"
+
+    rem = _remaining_budget(deadline_mono)
+    if rem > 0.05:
+        try:
+            merges_res = run_bounded_subprocess(
+                [git_bin, "-C", str(repo), "log", "--first-parent", "--merges", "--format=%H\t%P\t%cI\t%s", base_ref],
+                timeout=rem,
+            )
+            if merges_res.returncode == 0:
+                git_cache["merges"] = merges_res.stdout.splitlines()
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+    rem = _remaining_budget(deadline_mono)
+    if rem > 0.05:
+        try:
+            commits_res = run_bounded_subprocess(
+                [git_bin, "-C", str(repo), "log", "--first-parent", "--format=%H\t%cI\t%s", base_ref],
+                timeout=rem,
+            )
+            if commits_res.returncode == 0:
+                git_cache["commits"] = commits_res.stdout.splitlines()
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    return git_cache
+
+
+def _detect_git_merge(
+    repo: Path,
+    cfg: dict[str, Any],
+    data: dict[str, Any],
+    git_cache: dict[str, Any],
+    *,
+    deadline_mono: float,
+    prefer_local: bool = False,
+) -> dict[str, Any] | None:
+    if normalize_stage(data.get("stage")) in PRE_BUILD_STAGES:
+        return None
+    cache = _get_git_first_parent_cache(
+        repo,
+        cfg.get("base_branch", "main"),
+        git_cache,
+        deadline_mono=deadline_mono,
+        prefer_local=prefer_local,
+    )
+    if not cache.get("base_ref"):
+        return None
+
+    branch = str(data.get("branch") or "").strip()
+    pr_num = data.get("pr_number") if isinstance(data.get("pr_number"), int) else None
+    created_dt = _parse_iso(data.get("created_at"))
+    tips = _branch_tip_shas(repo, branch, deadline_mono=deadline_mono) if branch else set()
+
+    for line in cache.get("merges", []):
+        parts = line.split("\t", 3)
+        if len(parts) != 4:
+            continue
+        sha, parents_str, commit_iso, subject = parts
+        commit_dt = _parse_iso(commit_iso)
+        if commit_dt is None:
+            continue
+        parents = parents_str.split()
+        second_parent = parents[1] if len(parents) > 1 else ""
+        extracted = re.search(r"Merge pull request #(\d+)\b", subject)
+        subject_pr = int(extracted.group(1)) if extracted else None
+        if pr_num is not None and subject_pr is not None and subject_pr != pr_num:
+            continue
+        pr_match = pr_num is not None and subject_pr == pr_num
+        branch_match = bool(branch) and (
+            bool(re.search(rf"from [^/\s]+/{re.escape(branch)}(?:\s|$)", subject))
+            or f"Merge branch '{branch}'" in subject
+        )
+        parent_match = bool(tips) and second_parent in tips
+        if not (pr_match or branch_match or parent_match):
+            continue
+        if not pr_match and created_dt is not None and commit_dt < created_dt:
+            continue
+        found_pr = pr_num or subject_pr
+        return {
+            "source": "git_merge",
+            "pr_number": found_pr,
+            "pr_url": None,
+            "merge_sha": sha,
+            "merged_at": commit_iso,
+        }
+
+    if pr_num is None:
+        return None
+
+    suffix = f"(#{pr_num})"
+    for line in cache.get("commits", []):
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        sha, commit_iso, subject = parts
+        if not subject.rstrip().endswith(suffix):
+            continue
+        commit_dt = _parse_iso(commit_iso)
+        if commit_dt is None:
+            continue
+        if created_dt is not None and commit_dt < created_dt:
+            continue
+        return {
+            "source": "git_squash",
+            "pr_number": pr_num,
+            "pr_url": None,
+            "merge_sha": sha,
+            "merged_at": commit_iso,
+        }
+    return None
+
+
+def _is_reconciled_merged(data: dict[str, Any]) -> bool:
+    if normalize_stage(data.get("stage")) != "merged":
+        return False
+    if data.get("reconciled_externally") is True:
+        return True
+    return any(
+        isinstance(entry, dict)
+        and entry.get("stage") == "merged"
+        and str(entry.get("note") or "").startswith("reconciled externally merged (")
+        for entry in data.get("history") or []
+    )
+
+
+def _matching_claim_record(
+    repo: Path,
+    cfg: dict[str, Any],
+    job_id: str,
+    data: dict[str, Any],
+) -> dict[str, Any] | None:
+    claim = data.get("claim")
+    issue = data.get("issue")
+    if not claim or type(issue) is not int or issue < 1:
+        return None
+    wal_path = journal(repo, job_id)
+    try:
+        st = os.lstat(wal_path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"claim WAL path is not a regular file: {wal_path}")
+    record_data = read_record(repo, job_id)
+    if not isinstance(record_data, dict):
+        raise ValueError("claim WAL payload must be a JSON object")
+    if record_data.get("repo") != cfg.get("repo") or record_data.get("issue") != issue:
+        return None
+    if record_data.get("job") != job_id or record_data.get("ref") != claim_ref(issue):
+        return None
+    try:
+        if identity(record_data) != claim:
+            return None
+    except KeyError:
+        return None
+    return record_data
+
+
+def _pending_reconciled_claim(
+    repo: Path,
+    cfg: dict[str, Any],
+    job_id: str,
+    data: dict[str, Any],
+) -> dict[str, Any] | None:
+    record_data = _matching_claim_record(repo, cfg, job_id, data)
+    if not record_data or record_data.get("phase") == "released":
+        return None
+    return record_data
+
+
+def _needs_claim_released_metadata_sync(
+    repo: Path,
+    cfg: dict[str, Any],
+    job_id: str,
+    data: dict[str, Any],
+) -> bool:
+    if data.get("claim_released") is True:
+        return False
+    record_data = _matching_claim_record(repo, cfg, job_id, data)
+    return bool(record_data and record_data.get("phase") == "released")
+
+
+def _bounded_git(
+    repo: Path,
+    *args: str,
+    deadline_mono: float,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    rem = _remaining_budget(deadline_mono)
+    if rem <= 0.05:
+        raise TimeoutError("reconcile deadline exceeded")
+    git_bin = shutil.which("git") or "git"
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        res = run_bounded_subprocess(
+            [git_bin, "-C", str(repo), *args],
+            timeout=rem,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("reconcile deadline exceeded") from exc
+    if check and res.returncode:
+        raise SystemExit(res.stderr.strip() or f"git {args[0]} failed ({res.returncode})")
+    return res
+
+
+def _bounded_endpoint(repo: Path, cfg: dict[str, Any], *, deadline_mono: float) -> str:
+    slug = cfg["repo"]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+", slug):
+        raise SystemExit("Expected GitHub owner/repository.")
+    canonical = f"https://github.com/{slug}.git"
+    urls = _bounded_git(
+        repo, "remote", "get-url", "--push", "--all", "origin", deadline_mono=deadline_mono
+    ).stdout.splitlines()
+    equivalents = {
+        _bounded_git(repo, "ls-remote", "--get-url", canonical, deadline_mono=deadline_mono).stdout.strip(),
+        canonical.removesuffix(".git"),
+        f"git@github.com:{slug}.git",
+        f"git@github.com:{slug}",
+        f"ssh://git@github.com/{slug}.git",
+    }
+    if len(urls) != 1 or urls[0] not in equivalents or urls[0].startswith("-"):
+        raise SystemExit("origin must push to the configured issue repository.")
+    remote = urls[0]
+    rewrites = _bounded_git(
+        repo,
+        "config",
+        "--null",
+        "--get-regexp",
+        r"^url\..*\.(insteadof|pushinsteadof)$",
+        deadline_mono=deadline_mono,
+        check=False,
+    )
+    if rewrites.returncode not in {0, 1}:
+        raise SystemExit("Cannot read URL rewrite configuration.")
+    for pair in filter(None, rewrites.stdout.split("\0")):
+        if remote.startswith(pair.partition("\n")[2]):
+            raise SystemExit("Claim URL has a second rewrite; cannot confirm identical read/push endpoint.")
+    return remote
+
+
+def _bounded_observe(repo: Path, remote: str, number: int, *, deadline_mono: float) -> str | None:
+    ref = claim_ref(number)
+    lines = _bounded_git(
+        repo, "ls-remote", "--refs", remote, ref, deadline_mono=deadline_mono
+    ).stdout.splitlines()
+    if not lines:
+        return None
+    fields = lines[0].split()
+    if len(lines) != 1 or len(fields) != 2 or not OID.fullmatch(fields[0]) or fields[1] != ref:
+        raise SystemExit("Malformed claim lookup; do not dispatch or release.")
+    return fields[0]
+
+
+def _bounded_bridge_disposition(repo: Path, number: int, *, deadline_mono: float) -> Any:
+    rem = _remaining_budget(deadline_mono)
+    if rem <= 0.05:
+        raise TimeoutError("reconcile deadline exceeded")
+    try:
+        res = run_bounded_subprocess(
+            [sys.executable, str(SCRIPT_DIR / "github"), "--repo", str(repo), "disposition", str(number)],
+            timeout=rem,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("reconcile deadline exceeded") from exc
+    if res.returncode:
+        raise SystemExit(res.stderr.strip() or "GitHub disposition failed.")
+    try:
+        return json.loads(res.stdout)
+    except ValueError as exc:
+        raise SystemExit("Invalid GitHub disposition response.") from exc
+
+
+def _bounded_complete_cleanup(
+    repo: Path,
+    a: dict[str, Any],
+    observed: str | None,
+    *,
+    deadline_mono: float,
+) -> None:
+    if a.get("foreign_recovery"):
+        record(repo, a, phase="released", replaced=bool(observed))
+        return
+    pin = pin_name(a["job"])
+    result = _bounded_git(
+        repo, "show-ref", "--verify", "--quiet", pin, deadline_mono=deadline_mono, check=False
+    )
+    if result.returncode == 0:
+        _bounded_git(repo, "update-ref", "-d", pin, a["sha"], deadline_mono=deadline_mono)
+    elif result.returncode != 1:
+        raise SystemExit("Local pin cleanup failed; inspect before retry.")
+    record(repo, a, phase="released", replaced=bool(observed))
+
+
+def _bounded_cleanup(
+    repo: Path,
+    remote: str,
+    a: dict[str, Any],
+    *,
+    deadline_mono: float,
+) -> None:
+    number, sha = a["issue"], a["sha"]
+    ref = claim_ref(number)
+    if not OID.fullmatch(sha):
+        raise SystemExit("Invalid claim lease.")
+    observed = _bounded_observe(repo, remote, number, deadline_mono=deadline_mono)
+    while observed == sha:
+        count = a.get("deletes", 0)
+        if count >= LIMIT or a["phase"] == "blocked-cleanup":
+            record(repo, a, phase="blocked-cleanup")
+            raise SystemExit("blocked-cleanup: stop and reconcile; use manual conditional release.")
+        if count:
+            base_backoff = min(2.0, 0.25 * 2 ** (count - 1))
+            backoff = random.uniform(0.5, 1.0) * base_backoff
+            if _remaining_budget(deadline_mono) <= backoff + 0.15:
+                raise TimeoutError("reconcile deadline exceeded before claim delete retry")
+            time.sleep(backoff)
+        if _remaining_budget(deadline_mono) <= 0.15:
+            raise TimeoutError("reconcile deadline exceeded before claim ref delete")
+        record(repo, a, phase="cleanup", deletes=count + 1)
+        push_res = _bounded_git(
+            repo,
+            "push",
+            "--no-verify",
+            "--no-mirror",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            f"--force-with-lease={ref}:{sha}",
+            remote,
+            f":{ref}",
+            deadline_mono=deadline_mono,
+            check=False,
+        )
+        diagnostic = (push_res.stderr or "push failed").strip() if push_res.returncode else ""
+        if not retryable(diagnostic):
+            record(repo, a, phase="blocked-cleanup")
+        observed = _bounded_observe(repo, remote, number, deadline_mono=deadline_mono)
+    _bounded_complete_cleanup(repo, a, observed, deadline_mono=deadline_mono)
+
+
+def _release_reconciled_claim(
+    repo: Path,
+    cfg: dict[str, Any],
+    job_id: str,
+    data: dict[str, Any],
+    errors: list[str],
+    *,
+    non_blocking: bool = False,
+    deadline_mono: float,
+) -> bool:
+    try:
+        if _pending_reconciled_claim(repo, cfg, job_id, data) is None:
+            return False
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        errors.append(f"{job_id}: unreadable or malformed claim WAL ({exc})")
+        return False
+    rem = _remaining_budget(deadline_mono)
+    if rem <= 0.15:
+        errors.append(f"{job_id}: claim cleanup deferred (insufficient remaining deadline budget)")
+        return False
+    lock_timeout = 0.0 if non_blocking else rem
+    try:
+        with _reconcile_effect_lock(repo, job_id, timeout=lock_timeout):
+            if _remaining_budget(deadline_mono) <= 0.15:
+                errors.append(f"{job_id}: claim cleanup deferred (deadline reached after lock)")
+                return False
+            a = _pending_reconciled_claim(repo, cfg, job_id, data)
+            if a is None:
+                return False
+            remote = _bounded_endpoint(repo, cfg, deadline_mono=deadline_mono)
+            observed = _bounded_observe(repo, remote, a["issue"], deadline_mono=deadline_mono)
+            if observed != a["sha"]:
+                _bounded_complete_cleanup(repo, a, observed, deadline_mono=deadline_mono)
+                return True
+            if a.get("phase") not in {"acquired", "verify-unknown", "cleanup"}:
+                errors.append(f"{job_id}: claim cleanup skipped (phase={a.get('phase')})")
+                return False
+            if _bounded_bridge_disposition(repo, a["issue"], deadline_mono=deadline_mono) is True:
+                _bounded_cleanup(repo, remote, a, deadline_mono=deadline_mono)
+                return True
+            return False
+    except TimeoutError as exc:
+        errors.append(f"{job_id}: claim cleanup deferred ({exc})")
+        return False
+    except (SystemExit, Exception) as exc:
+        errors.append(f"{job_id}: claim cleanup warning: {exc}")
+        return False
+
+
+def _persist_claim_released(
+    repo: Path,
+    job_id: str,
+    *,
+    non_blocking: bool,
+    deadline_mono: float,
+    errors: list[str],
+) -> None:
+    cap_rem = _remaining_budget(deadline_mono)
+    if cap_rem <= 0.05:
+        errors.append(f"{job_id}: claim released but job.json update deferred (deadline reached)")
+        return
+    try:
+        with capacity_lock(
+            repo,
+            timeout=(0.0 if non_blocking else cap_rem),
+            git_timeout=min(2.0, cap_rem),
+            deadline_mono=deadline_mono,
+        ):
+            refreshed = load_job(repo, job_id)
+            refreshed["claim_released"] = True
+            save_job(repo, job_id, refreshed)
+    except SystemExit as lock_exc:
+        if "Timed out waiting for factory lock" not in str(lock_exc):
+            raise
+        errors.append(f"{job_id}: claim released but job.json update deferred (deadline reached)")
+
+
+def _reconcile_one_job(
+    repo: Path,
+    cfg: dict[str, Any],
+    job_id: str,
+    *,
+    by_branch: dict[str, list[dict[str, Any]]],
+    by_number: dict[int, dict[str, Any]],
+    deferred_pr_numbers: set[int],
+    git_cache: dict[str, Any],
+    offline: bool,
+    dry_run: bool,
+    no_release_claims: bool,
+    automatic: bool,
+    non_blocking: bool,
+    prefer_local: bool,
+    deadline_mono: float,
+    errors: list[str],
+    claims_released: list[str],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    base_branch = cfg.get("base_branch", "main")
+    slug = cfg.get("repo", "")
+    rem = _remaining_budget(deadline_mono)
+    if rem <= 0.05:
+        errors.append(f"{job_id}: skipped (reconcile deadline reached)")
+        return None, {"id": job_id, "reason": "deadline_exceeded", "stage": None}
+    lock_timeout = 0.0 if non_blocking else rem
+    can_release = not dry_run and not offline and not no_release_claims
+
+    try:
+        with _reconcile_admission_lock(repo, job_id, timeout=lock_timeout):
+            rem = _remaining_budget(deadline_mono)
+            if rem <= 0.05:
+                errors.append(f"{job_id}: skipped (reconcile deadline reached)")
+                return None, {"id": job_id, "reason": "deadline_exceeded", "stage": None}
+            with capacity_lock(
+                repo,
+                timeout=(0.0 if non_blocking else rem),
+                git_timeout=min(rem, 5.0),
+                deadline_mono=deadline_mono,
+            ):
+                data = load_job(repo, job_id)
+                stage_norm = normalize_stage(data.get("stage"))
+                if stage_norm in TERMINAL_STAGES:
+                    if not dry_run and _is_reconciled_merged(data):
+                        try:
+                            needs_sync = _needs_claim_released_metadata_sync(repo, cfg, job_id, data)
+                            retry_claim = (
+                                can_release
+                                and _pending_reconciled_claim(repo, cfg, job_id, data) is not None
+                            )
+                        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                            errors.append(f"{job_id}: unreadable or malformed claim WAL ({exc})")
+                            return None, {"id": job_id, "reason": "claim_wal_unreadable", "stage": data.get("stage")}
+                        if needs_sync:
+                            data["claim_released"] = True
+                            save_job(repo, job_id, data)
+                            return None, {"id": job_id, "reason": "claim_metadata_synced", "stage": data.get("stage")}
+                    else:
+                        retry_claim = False
+                    if not retry_claim:
+                        return None, {"id": job_id, "reason": "already_terminal", "stage": data.get("stage")}
+                else:
+                    retry_claim = False
+                    if automatic and stage_norm == "merging":
+                        return None, {"id": job_id, "reason": "managed_merge_deferred_to_cli", "stage": data.get("stage")}
+
+                    proof: dict[str, Any] | None = None
+                    if not offline:
+                        gh_status, proof = _match_github_pr(data, base_branch, by_branch, by_number)
+                        if gh_status == "mismatch":
+                            return None, {"id": job_id, "reason": "pr_identity_mismatch", "stage": data.get("stage")}
+                        if gh_status in {"open", "closed"}:
+                            return None, {"id": job_id, "reason": f"pr_{gh_status}", "stage": data.get("stage")}
+
+                    if proof is None:
+                        proof = _detect_git_merge(
+                            repo,
+                            cfg,
+                            data,
+                            git_cache,
+                            deadline_mono=deadline_mono,
+                            prefer_local=prefer_local,
+                        )
+                    if proof is None:
+                        pr_num_rec = data.get("pr_number")
+                        if not offline and isinstance(pr_num_rec, int) and pr_num_rec in deferred_pr_numbers:
+                            return None, {
+                                "id": job_id,
+                                "reason": "targeted_lookup_deferred",
+                                "stage": data.get("stage"),
+                                "pr_number": pr_num_rec,
+                                "recovery": f"./factory/bin/job reconcile {job_id}",
+                            }
+                        return None, {"id": job_id, "reason": "not_merged", "stage": data.get("stage")}
+
+                    merge_ts = proof["merged_at"]
+                    merge_sha = proof["merge_sha"]
+                    pr_num = data.get("pr_number") or proof.get("pr_number")
+                    pr_url = data.get("pr_url") or proof.get("pr_url")
+                    if not pr_url and pr_num and slug:
+                        pr_url = f"https://github.com/{slug}/pull/{pr_num}"
+                    prev_stage = data.get("stage")
+                    has_claim = bool(data.get("claim"))
+
+                    if not dry_run:
+                        close_open_span(data, merge_ts)
+                        data["stage"] = "merged"
+                        data["merge_sha"] = merge_sha
+                        data["reconciled_externally"] = True
+                        if pr_num is not None:
+                            data["pr_number"] = pr_num
+                        if pr_url:
+                            data["pr_url"] = pr_url
+                        if has_claim:
+                            data["claim_released"] = False
+                        data.setdefault("history", []).append(
+                            {
+                                "at": merge_ts,
+                                "stage": "merged",
+                                "round": data.get("round", 1),
+                                "note": f"reconciled externally merged ({proof['source']})",
+                            }
+                        )
+                        save_job(repo, job_id, data)
+
+            if retry_claim:
+                released = _release_reconciled_claim(
+                    repo,
+                    cfg,
+                    job_id,
+                    data,
+                    errors,
+                    non_blocking=non_blocking,
+                    deadline_mono=deadline_mono,
+                )
+                if released:
+                    claims_released.append(job_id)
+                    _persist_claim_released(
+                        repo,
+                        job_id,
+                        non_blocking=non_blocking,
+                        deadline_mono=deadline_mono,
+                        errors=errors,
+                    )
+                    return None, {"id": job_id, "reason": "claim_released", "stage": data.get("stage")}
+                return None, {"id": job_id, "reason": "claim_cleanup_pending", "stage": data.get("stage")}
+
+            if can_release and _release_reconciled_claim(
+                repo,
+                cfg,
+                job_id,
+                data,
+                errors,
+                non_blocking=non_blocking,
+                deadline_mono=deadline_mono,
+            ):
+                claims_released.append(job_id)
+                _persist_claim_released(
+                    repo,
+                    job_id,
+                    non_blocking=non_blocking,
+                    deadline_mono=deadline_mono,
+                    errors=errors,
+                )
+    except SystemExit as exc:
+        if "Timed out waiting for factory lock" in str(exc):
+            if non_blocking:
+                reason = "managed_merge_in_progress" if automatic else "lock_contended"
+                return None, {"id": job_id, "reason": reason, "stage": None}
+            errors.append(f"{job_id}: lock wait exceeded reconcile deadline")
+            return None, {"id": job_id, "reason": "deadline_exceeded", "stage": None}
+        raise
+
+    return {
+        "id": job_id,
+        "previous_stage": prev_stage,
+        "stage": "merged",
+        "source": proof["source"],
+        "merge_sha": merge_sha,
+        "merged_at": merge_ts,
+        "pr_number": pr_num,
+        "pr_url": pr_url,
+    }, None
+
+
+def cmd_reconcile(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+    deadline_seconds = max(1.0, float(getattr(args, "deadline_seconds", 12.0) or 12.0))
+    deadline_mono = float(getattr(args, "_deadline_mono", time.monotonic() + deadline_seconds))
+    reserve = (
+        OFFLINE_FALLBACK_RESERVE_SECONDS
+        if deadline_seconds > (OFFLINE_FALLBACK_RESERVE_SECONDS + 0.5)
+        else (deadline_seconds * 0.4)
+    )
+    net_deadline_mono = deadline_mono - reserve
+
+    jobs_root = repo / "factory" / "jobs"
+    target_ids: list[str] = []
+    non_terminal_ids: set[str] = set()
+    needed_prs: set[int] = set()
+    pr_to_job_ids: dict[int, list[str]] = {}
+    errors: list[str] = []
+    scan_skipped: list[dict[str, Any]] = []
+    can_release_claims = not args.offline and not args.no_release_claims and not args.dry_run
+    if args.job_id:
+        jid = validate_job_id(args.job_id)
+        target_ids = [jid]
+        data = load_job(repo, jid)
+        if normalize_stage(data.get("stage")) not in TERMINAL_STAGES:
+            non_terminal_ids.add(jid)
+            if isinstance(data.get("pr_number"), int):
+                needed_prs.add(data["pr_number"])
+                pr_to_job_ids.setdefault(data["pr_number"], []).append(jid)
+    elif jobs_root.is_dir():
+        for entry in sorted(jobs_root.iterdir()):
+            if _remaining_budget(deadline_mono) <= 0.05:
+                errors.append(f"reconcile deadline ({deadline_seconds}s) reached while scanning job records")
+                break
+            jf = entry / "job.json"
+            if not jf.is_file():
+                continue
+            try:
+                data = json.loads(jf.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            try:
+                jid = validate_job_id(str(data.get("id") or ""))
+            except SystemExit:
+                continue
+            stage_norm = normalize_stage(data.get("stage"))
+            if stage_norm not in TERMINAL_STAGES:
+                target_ids.append(jid)
+                non_terminal_ids.add(jid)
+                if isinstance(data.get("pr_number"), int):
+                    needed_prs.add(data["pr_number"])
+                    pr_to_job_ids.setdefault(data["pr_number"], []).append(jid)
+            elif not args.dry_run and _is_reconciled_merged(data):
+                try:
+                    needs_sync = _needs_claim_released_metadata_sync(repo, cfg, jid, data)
+                    has_pending = (
+                        can_release_claims
+                        and _pending_reconciled_claim(repo, cfg, jid, data) is not None
+                    )
+                except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                    errors.append(f"{jid}: unreadable or malformed claim WAL ({exc})")
+                    scan_skipped.append({"id": jid, "reason": "claim_wal_unreadable", "stage": data.get("stage")})
+                    continue
+                if needs_sync or has_pending:
+                    target_ids.append(jid)
+
+    by_branch: dict[str, list[dict[str, Any]]] = {}
+    by_number: dict[int, dict[str, Any]] = {}
+    offline_fallback = False
+    deferred_prs: list[int] = []
+    last_attempted_pr: int | None = None
+
+    if not args.offline and non_terminal_ids and _remaining_budget(deadline_mono) > 0.05:
+        cursor_pr = None if args.job_id else _load_reconcile_cursor(repo)
+        by_branch, by_number, offline_fallback, last_attempted_pr, deferred_prs = _fetch_github_prs(
+            cfg,
+            needed_prs,
+            net_deadline_mono=net_deadline_mono,
+            errors=errors,
+            cursor_pr=cursor_pr,
+            pr_to_job_ids=pr_to_job_ids,
+        )
+        if not args.job_id and not args.dry_run and last_attempted_pr is not None:
+            _save_reconcile_cursor(repo, last_attempted_pr)
+
+    deferred_pr_set = set(deferred_prs)
+    effective_offline = args.offline or offline_fallback
+    git_cache: dict[str, Any] = {}
+    reconciled: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = list(scan_skipped)
+    claims_released: list[str] = []
+    for jid in target_ids:
+        if _remaining_budget(deadline_mono) <= 0.05:
+            errors.append(f"reconcile deadline ({deadline_seconds}s) reached; deferred remaining jobs")
+            skipped.append({"id": jid, "reason": "deadline_exceeded", "stage": None})
+            continue
+        rec, skip = _reconcile_one_job(
+            repo,
+            cfg,
+            jid,
+            by_branch=by_branch,
+            by_number=by_number,
+            deferred_pr_numbers=deferred_pr_set,
+            git_cache=git_cache,
+            offline=effective_offline,
+            dry_run=args.dry_run,
+            no_release_claims=args.no_release_claims,
+            automatic=bool(getattr(args, "automatic", False)),
+            non_blocking=bool(getattr(args, "non_blocking", False)),
+            prefer_local=bool(getattr(args, "prefer_local_base", False)),
+            deadline_mono=deadline_mono,
+            errors=errors,
+            claims_released=claims_released,
+        )
+        if rec:
+            reconciled.append(rec)
+        elif skip:
+            skipped.append(skip)
+
+    deferred_targeted_lookups = [
+        {"id": s["id"], "pr_number": s["pr_number"], "recovery": s["recovery"]}
+        for s in skipped
+        if s.get("reason") == "targeted_lookup_deferred"
+    ]
+
+    print(
+        json.dumps(
+            {
+                "checked": len(target_ids) + len(scan_skipped),
+                "reconciled": reconciled,
+                "skipped": skipped,
+                "claims_released": claims_released,
+                "deferred_targeted_lookups": deferred_targeted_lookups,
+                "offline_fallback": offline_fallback,
+                "dry_run": bool(args.dry_run),
+                "errors": errors,
+            },
+            indent=2,
+        )
+    )
+
+
 def cmd_pr(repo: Path, _cfg: dict[str, Any], args: argparse.Namespace) -> None:
     github_bin = repo / "factory" / "bin" / "github"
     cmd = [sys.executable, str(github_bin), "--repo", str(repo), "create-pr", args.job_id]
@@ -683,6 +1942,7 @@ def cmd_pr(repo: Path, _cfg: dict[str, Any], args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    start_mono = time.monotonic()
     parser = argparse.ArgumentParser(description="Erwin factory job state machine.")
     parser.add_argument("--repo", help="Path to main git repository root")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -767,8 +2027,62 @@ def main() -> None:
     p_pr.add_argument("job_id")
     p_pr.add_argument("--draft", action="store_true")
 
+    p_rec = sub.add_parser("reconcile", help="Reconcile externally merged jobs to terminal merged stage")
+    p_rec.add_argument("job_id", nargs="?")
+    p_rec.add_argument("--offline", action="store_true", help="Skip GitHub lookup and use local git proof only")
+    p_rec.add_argument("--dry-run", action="store_true", help="Report planned reconciliations without modifying job.json")
+    p_rec.add_argument("--no-release-claims", action="store_true", help="Skip remote claim cleanup during reconcile")
+    p_rec.add_argument("--automatic", action="store_true", help="Defer active managed merges to explicit CLI (hook/dashboard)")
+    p_rec.add_argument("--non-blocking", action="store_true", help="Skip contended locks immediately instead of waiting")
+    p_rec.add_argument("--prefer-local-base", action="store_true", help="Prefer local base branch ref before origin/<base>")
+    p_rec.add_argument("--deadline-seconds", type=float, default=12.0, help="Overall time budget in seconds (default: 12)")
+
     args = parser.parse_args()
-    repo = resolve_repo(args.repo)
+    if args.command == "reconcile":
+        deadline_seconds = max(1.0, float(getattr(args, "deadline_seconds", 12.0) or 12.0))
+        deadline_mono = start_mono + deadline_seconds
+        args._deadline_mono = deadline_mono
+        rem_repo = _remaining_budget(deadline_mono)
+        if rem_repo <= 0.05:
+            print(
+                json.dumps(
+                    {
+                        "checked": 0,
+                        "reconciled": [],
+                        "skipped": [],
+                        "claims_released": [],
+                        "deferred_targeted_lookups": [],
+                        "offline_fallback": True,
+                        "dry_run": bool(args.dry_run),
+                        "errors": ["reconcile deadline exceeded before resolving repository"],
+                    },
+                    indent=2,
+                )
+            )
+            return
+        try:
+            repo = resolve_repo(args.repo, timeout=rem_repo)
+        except SystemExit as exc:
+            if "Timed out" in str(exc):
+                print(
+                    json.dumps(
+                        {
+                            "checked": 0,
+                            "reconciled": [],
+                            "skipped": [],
+                            "claims_released": [],
+                            "deferred_targeted_lookups": [],
+                            "offline_fallback": True,
+                            "dry_run": bool(args.dry_run),
+                            "errors": [f"reconcile deadline exceeded while resolving repository: {exc}"],
+                        },
+                        indent=2,
+                    )
+                )
+                return
+            raise
+    else:
+        repo = resolve_repo(args.repo)
     cfg = load_config(repo)
 
     handlers = {
@@ -792,6 +2106,7 @@ def main() -> None:
         "claim-release": manual_release,
         "sync": cmd_sync,
         "pr": cmd_pr,
+        "reconcile": cmd_reconcile,
     }
     try:
         if args.command in {"checkpoint", "record-span", "record-review", "set-routing"} and args.job_id:
