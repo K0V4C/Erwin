@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import socket
@@ -32,6 +33,7 @@ from factory.operator.receiver import (
     load_operator_tokens_file,
     prepare_private_dir,
     read_private_secret_file,
+    read_private_token_file,
     sign_payload,
     validate_operator_tokens,
     validate_private_dir,
@@ -100,6 +102,77 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
         if os.name == "nt":
             # AppData can grant other principals full control above the default TEMP.
             self.enterContext(mock.patch.object(tempfile, "tempdir", str(Path.home())))
+
+    def test_bearer_grammar_applies_to_configuration_files_and_pull_clients(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "token"
+            path.write_bytes(b"abCD_~+.12345/6789==\n")
+            ensure_private_file(path)
+            token = read_private_token_file(path)
+            self.assertEqual(validate_operator_tokens({"K0V4C": token}), {"K0V4C": "abCD_~+.12345/6789=="})
+            for invalid in (TOK_K + "é", TOK_K + "\u00a0", TOK_K + " a", TOK_K + "=a", TOK_K + "\x00"):
+                with self.subTest(value=invalid):
+                    with self.assertRaises(ValueError):
+                        validate_operator_tokens({"K0V4C": invalid})
+                    with self.assertRaises(ValueError):
+                        ReceiverPullClient("http://127.0.0.1:1", invalid)
+                    path.write_text(invalid, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        read_private_token_file(path)
+
+    def test_non_ascii_bearer_is_counted_as_unauthorized_and_service_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = ReceiverHTTPServer(
+                host="127.0.0.1", port=0, store=WebhookReceiverStore(Path(tmp) / "rx.sqlite3"),
+                webhook_secret=b"fixture", expected_repo="K0V4C/Erwin", operator_tokens={"K0V4C": TOK_K},
+            )
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for count, bad in enumerate((TOK_K + "é", TOK_K + "\xa0", TOK_K + " bad"), 1):
+                    with closing(http.client.HTTPConnection(*srv.server_address, timeout=3)) as conn:
+                        conn.request("GET", "/wakes/next", headers={"Authorization": "Bearer " + bad})
+                        with conn.getresponse() as response:
+                            self.assertEqual(response.status, 401)
+                            self.assertEqual(json.loads(response.read())["status"], "unauthorized")
+                    self.assertEqual(srv.rejected_requests, count)
+                    self.assertEqual(srv.handled_requests, 0)
+                client = ReceiverPullClient(f"http://127.0.0.1:{srv.server_port}", TOK_K)
+                self.assertEqual(client.poll_next(after_seq=0)["operator"], "K0V4C")
+            finally:
+                srv.shutdown()
+                thread.join(3)
+                srv.server_close()
+            self.assertEqual(srv.handled_requests, 1)
+
+    def test_service_caps_reject_before_credentials_state_or_socket_bind(self):
+        from factory.operator import cli
+
+        args = ["serve-receiver", "--mode", "shadow", "--allow-shadow", "--operator", "K0V4C",
+                "--secret-file", "unused", "--tokens-file", "unused"]
+        for flag, raw in (("--duration-seconds", "1e9"), ("--duration-seconds", "3600.01"),
+                          ("--duration-seconds", "nan"), ("--duration-seconds", "0"),
+                          ("--max-requests", "1000000000000"), ("--max-requests", "10001"), ("--max-requests", "0")):
+            with (self.subTest(flag=flag, value=raw), mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+                  mock.patch.object(cli, "read_private_secret_file", side_effect=OSError("unexpected read")) as secret,
+                  mock.patch.object(cli, "WebhookReceiverStore") as store,
+                  mock.patch.object(cli, "ReceiverHTTPServer") as server):
+                self.assertEqual(cli.main([*args, flag, raw]), 2)
+                self.assertIn(flag, json.loads(out.getvalue())["reason"])
+                secret.assert_not_called()
+                store.assert_not_called()
+                server.assert_not_called()
+        with (mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+              mock.patch.object(cli, "read_private_secret_file", return_value=b"test"),
+              mock.patch.object(cli, "load_operator_tokens_file", return_value={"K0V4C": TOK_K}),
+              mock.patch.object(cli, "WebhookReceiverStore"),
+              mock.patch.object(cli, "ReceiverHTTPServer") as server):
+            server.return_value.server_address = ("127.0.0.1", 1)
+            server.return_value.serve_bounded.return_value = 1
+            server.return_value.rejected_requests = 0
+            self.assertEqual(cli.main([*args, "--duration-seconds", "3600", "--max-requests", "10000"]), 0)
+            server.return_value.serve_bounded.assert_called_once_with(duration_seconds=3600)
+            self.assertEqual(server.call_args.kwargs["max_requests"], 10000)
 
     def test_token_and_secret_file_hardening_rejects_bad_mappings_and_symlinks(self) -> None:
         # Duplicate token across maintainers -> rejected
@@ -636,7 +709,7 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
             tokens = {"K0V4C": TOK_K, "TeodorDjelic": TOK_T}
             wait_entered = threading.Event()
 
-            # 1. Bounded concurrency (503) + slow-client absolute request deadline (408) + clean max_requests=2 exit!
+            # 1. Bounded concurrency (503) + absolute deadline disconnect + clean max_requests=2 exit.
             srv = ReceiverHTTPServer(
                 host="127.0.0.1",
                 port=0,
@@ -783,6 +856,32 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                         srv6.shutdown()
                         srv6.server_close()
                         t6.join(timeout=5)
+
+    def test_incomplete_post_body_gets_408_and_releases_admission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = ReceiverHTTPServer(
+                host="127.0.0.1", port=0, store=WebhookReceiverStore(Path(tmp) / "rx.sqlite3"),
+                webhook_secret=b"fixture", expected_repo="K0V4C/Erwin", operator_tokens={"K0V4C": TOK_K},
+                socket_timeout=0.4, max_concurrent_connections=2,
+            )
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with socket.create_connection(srv.server_address, timeout=3) as slow:
+                    slow.sendall(b"POST /webhook HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{")
+                    with http.client.HTTPResponse(slow) as response:
+                        response.begin()
+                        self.assertEqual(response.status, 408)
+                        self.assertEqual(json.loads(response.read())["reason"], "http_408")
+                with srv._active_cond:
+                    self.assertTrue(srv._active_cond.wait_for(lambda: srv._active_handlers == 0, timeout=2))
+                self.assertEqual(srv._active_preparse, 0)
+                self.assertEqual(srv.rejected_requests, 1)
+                self.assertEqual(srv.handled_requests, 0)
+            finally:
+                srv.shutdown()
+                thread.join(3)
+                srv.server_close()
 
     def test_partial_post_holds_admission_through_verification_and_bounded_shutdown(self) -> None:
         from factory.operator import receiver
@@ -1127,8 +1226,7 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                     conn.recv(4096)
                     conn.sendall(b"HTTP/1.1 200 OK\r\n")
                     idx = 0
-                    while not stop_hdr.is_set() and idx < 20:
-                        time.sleep(0.12)
+                    while idx < 20 and not stop_hdr.wait(0.12):
                         conn.sendall(f"X-Slow-{idx}: 1\r\n".encode("ascii"))
                         idx += 1
                 except OSError:

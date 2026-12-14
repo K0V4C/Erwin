@@ -44,10 +44,9 @@ from factory.operator.receiver import (
     ReceiverClientError,
     ReceiverPullClient,
     StorageQuotaExceededError,
-    ensure_private_file,
+    harden_new_db_files,
     prepare_private_dir,
-    validate_private_file,
-    validate_private_sidecar_if_present,
+    validate_db_files,
 )
 
 CLAIM_MARKER_RE = re.compile(r"<!--\s*erwin-claim:([0-9a-f]{40}(?:[0-9a-f]{24})?)\s*-->")
@@ -92,11 +91,10 @@ def _has_new_feedback(stored: str | None, current: set[str]) -> bool:
         previous = json.loads(stored) if stored else None
     except (ValueError, TypeError, RecursionError):
         return False
-    # A nonempty legacy list may contain whole-thread hashes, not individual items.
-    if isinstance(previous, dict):
-        previous = previous.get("items")
-    elif previous:
+    # Older snapshots omitted answered items, so they cannot distinguish a removed answer.
+    if not isinstance(previous, dict):
         return False
+    previous = previous.get("peer_items")
     if not isinstance(previous, list) or not all(
         isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item) for item in previous
     ):
@@ -406,11 +404,11 @@ class ObserverStore:
         self.max_target_rows = max(1, int(max_target_rows))
         prepare_private_dir(self.state_dir)
         with file_lock(self.stop_commit_lock_path):
-            existed = self._validate_existing_db_files(runtime=True)
+            existed = validate_db_files(self.db_path)
             try:
                 self._init_db()
             finally:
-                self._harden_newly_created_db_files(existed)
+                harden_new_db_files(self.db_path, existed)
 
     def _projected_db_bytes(self, conn: sqlite3.Connection, *, committing: bool = False, extra_pages: int = 0) -> int:
         page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
@@ -484,42 +482,6 @@ class ObserverStore:
                 conn.commit()
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return True
-
-    def _validate_existing_db_files(self, *, runtime: bool = False) -> set[str]:
-        existed: set[str] = set()
-        if os.path.lexists(self.db_path):
-            validate_private_file(self.db_path)
-            existed.add("")
-        for suffix in ("-wal", "-shm"):
-            p = Path(str(self.db_path) + suffix)
-            if runtime:
-                if validate_private_sidecar_if_present(p):
-                    existed.add(suffix)
-            elif os.path.lexists(p):
-                validate_private_file(p)
-                existed.add(suffix)
-        return existed
-
-    def _harden_newly_created_db_files(self, existed_before: set[str]) -> None:
-        if os.path.lexists(self.db_path):
-            if "" in existed_before:
-                validate_private_file(self.db_path)
-            else:
-                ensure_private_file(self.db_path)
-        for suffix in ("-wal", "-shm"):
-            p = Path(str(self.db_path) + suffix)
-            if not os.path.lexists(p):
-                continue
-            if os.name == "nt":
-                validate_private_sidecar_if_present(p)
-            elif suffix in existed_before:
-                validate_private_sidecar_if_present(p)
-            else:
-                try:
-                    ensure_private_file(p)
-                except (FileNotFoundError, ValueError):
-                    if os.path.lexists(p):
-                        raise
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
@@ -641,16 +603,8 @@ class ObserverStore:
             row = conn.execute("SELECT value FROM meta WHERE key = 'last_sweep_attempt_at'").fetchone()
             return str(row["value"]) if row else None
 
-    @_retry_after_reclaim
     def record_sweep_attempt(self, ts: str) -> None:
-        with closing(self._connect()) as conn:
-            conn.execute(
-                "INSERT INTO meta (key, value) VALUES ('last_sweep_attempt_at', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (ts,),
-            )
-            self._check_commit(conn)
-            conn.commit()
+        self.commit_progress(sweep_failure_at=ts)
 
     def get_target_state(self, dedup_key: str) -> dict[str, Any] | None:
         with closing(self._connect()) as conn:
@@ -692,26 +646,9 @@ class ObserverStore:
             ).fetchone()
             return str(row["failed_at"]) if row else None
 
-    @_retry_after_reclaim
     def record_target_failure(self, dedup_key: str, failed_at: str) -> None:
-        if not dedup_key:
-            return
-        existed = self._validate_existing_db_files(runtime=True)
-        with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "INSERT INTO target_failures (dedup_key, failed_at) VALUES (?, ?) "
-                    "ON CONFLICT(dedup_key) DO UPDATE SET failed_at = excluded.failed_at",
-                    (dedup_key, failed_at),
-                )
-                self._prune_bounded_tables_locked(conn)
-                self._check_commit(conn)
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-        self._harden_newly_created_db_files(existed)
+        if dedup_key:
+            self.commit_progress(target_failure=(dedup_key, failed_at))
 
     def get_unflushed_runs(self) -> list[tuple[str, list[dict[str, Any]]]]:
         with closing(self._connect()) as conn:
@@ -759,6 +696,8 @@ class ObserverStore:
         target_updates: list[dict[str, Any]] | None = None,
         pending_sweep: Any = _UNSET,
         pending_commit: Any = _UNSET,
+        sweep_failure_at: str | None = None,
+        target_failure: tuple[str, str] | None = None,
         clear_failure_keys: tuple[str, ...] = (),
         observations_to_persist: list[dict[str, Any]] | None = None,
         committed_at: str | None = None,
@@ -770,7 +709,7 @@ class ObserverStore:
         one-shot sentinel and returns _STOP_ABORTED_SENTINEL without committing any progress.
         """
         run_id: str | None = None
-        existed = self._validate_existing_db_files(runtime=True)
+        existed = validate_db_files(self.db_path)
         with file_lock(self.stop_commit_lock_path):
             if abort_if_stop_requested and self.is_stop_requested():
                 self.clear_stop_sentinel()
@@ -802,8 +741,15 @@ class ObserverStore:
                             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                             (last_sweep_at,),
                         )
-                    if pending_sweep is not _UNSET:
+                    if sweep_failure_at is not None:
+                        conn.execute(
+                            "INSERT INTO meta (key, value) VALUES ('last_sweep_attempt_at', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            (sweep_failure_at,),
+                        )
+                    elif pending_sweep is not _UNSET:
                         conn.execute("DELETE FROM meta WHERE key = 'last_sweep_attempt_at'")
+                    if pending_sweep is not _UNSET:
                         if pending_sweep is None:
                             conn.execute("DELETE FROM meta WHERE key = 'pending_sweep'")
                         else:
@@ -849,6 +795,12 @@ class ObserverStore:
                     for fkey in clear_failure_keys:
                         if fkey:
                             conn.execute("DELETE FROM target_failures WHERE dedup_key = ?", (fkey,))
+                    if target_failure is not None:
+                        conn.execute(
+                            "INSERT INTO target_failures (dedup_key, failed_at) VALUES (?, ?) "
+                            "ON CONFLICT(dedup_key) DO UPDATE SET failed_at = excluded.failed_at",
+                            target_failure,
+                        )
                     if observations_to_persist:
                         run_id = uuid.uuid4().hex
                         eff_seq = after_seq if after_seq is not None else cur_seq
@@ -871,7 +823,7 @@ class ObserverStore:
                 except Exception:
                     conn.rollback()
                     raise
-        self._harden_newly_created_db_files(existed)
+        harden_new_db_files(self.db_path, existed)
         return run_id
 
     def write_stop_sentinel(self, reason: str = "operator_stop") -> Path:
@@ -993,18 +945,16 @@ class ShadowObserver:
         else:
             classification = "observed_waiting"
 
-        unanswered_identities = sorted(
-            f"{t.target_id}:{t.latest_peer_comment_id or t.target_id}:{t.content_digest}"
-            for t in rec_me.targets
-            if not t.answered
-        )
-        # Removals change the material fingerprint, but only new or edited items warrant an alert.
-        identities = {
-            hashlib.sha256(f"{target.target_id}:{version}".encode()).hexdigest()
-            for target in rec_me.targets if not target.answered
-            for version in target.peer_versions or (f"{target.target_id}:{target.content_digest}",)
-        }
-        feedback_fp = json.dumps({"items": sorted(identities)}) if len(identities) <= 3000 else None
+        # Removing our answer reopens the question without creating a new peer version.
+        all_versions: set[str] = set()
+        unanswered: set[str] = set()
+        for target in rec_me.targets:
+            for version in target.peer_versions or (f"{target.target_id}:{target.content_digest}",):
+                digest = hashlib.sha256(f"{target.target_id}:{version}".encode()).hexdigest()
+                all_versions.add(digest)
+                if not target.answered:
+                    unanswered.add(digest)
+        feedback_fp = json.dumps({"peer_items": sorted(all_versions)}, separators=(",", ":"))
 
         fp = material_status_fingerprint(
             {
@@ -1017,9 +967,7 @@ class ShadowObserver:
                 "ci_passed": ci_passed,
                 "cost_valid": cost.valid,
                 "cost_risk": cost.risk_level,
-                # Include latest peer comment ID on each unanswered target so a second comment on an
-                # already-open inline thread changes the fingerprint without leaking node IDs to summaries.
-                "unanswered": unanswered_identities,
+                "unanswered": sorted(unanswered),
                 "outsider_comments": list(trust.outsider_comment_ids),
                 "claim": linked_claim_sha or body_claim,
             }
@@ -1043,7 +991,7 @@ class ShadowObserver:
         elif classification == "own_pr_feedback_pending":
             ci_txt = "required checks unverified" if unverified else ("CI green" if ci_passed else "CI pending/not green")
             q_word = "question/comment" if unanswered_count == 1 else "questions/comments"
-            if _has_new_feedback(prev_feedback_fp, identities):
+            if _has_new_feedback(prev_feedback_fp, unanswered):
                 summary = (
                     f"PR #{pr.number} ({short_sha}): new feedback from @{self.config.peer} since last observation "
                     f"({unanswered_count} unanswered {q_word}); {ci_txt}. "
@@ -1540,7 +1488,7 @@ class ShadowObserver:
                 min_pr_cost = 9 if isinstance(self.github, SubprocessGitHubReadClient) else 1
                 processed_this_tick = 0
 
-                def _checkpoint_partial_sweep() -> dict[str, Any]:
+                def _checkpoint_partial_sweep(failure: CanonicalReadError | None = None) -> dict[str, Any]:
                     now_iso = _format_iso_utc(self._now())
                     checkpoint = {
                         "pr_nums": pr_nums,
@@ -1554,6 +1502,7 @@ class ShadowObserver:
                         expected_after_seq=before_seq,
                         target_updates=target_updates,
                         pending_sweep=checkpoint,
+                        sweep_failure_at=now_iso if failure else None,
                         observations_to_persist=observations,
                         committed_at=now_iso,
                         abort_if_stop_requested=True,
@@ -1570,6 +1519,9 @@ class ShadowObserver:
                                 stopped=True,
                             )
                         )
+                    if failure:
+                        # The caller gets an error, not output. Leave completed observations for replay.
+                        raise failure
                     return _finalize(
                         self._base_result(
                             before_seq=before_seq,
@@ -1609,7 +1561,9 @@ class ShadowObserver:
                             return _checkpoint_partial_sweep()
                         store.record_sweep_attempt(_format_iso_utc(self._now()))
                         raise
-                    except CanonicalReadError:
+                    except CanonicalReadError as exc:
+                        if processed_this_tick:
+                            return _checkpoint_partial_sweep(exc)
                         store.record_sweep_attempt(_format_iso_utc(self._now()))
                         raise
                     dkey = f"{self.config.repo}:pr:{num}"
@@ -1644,7 +1598,9 @@ class ShadowObserver:
                         return _checkpoint_partial_sweep()
                     store.record_sweep_attempt(_format_iso_utc(self._now()))
                     raise
-                except CanonicalReadError:
+                except CanonicalReadError as exc:
+                    if processed_this_tick:
+                        return _checkpoint_partial_sweep(exc)
                     store.record_sweep_attempt(_format_iso_utc(self._now()))
                     raise
                 now_iso = _format_iso_utc(self._now())
@@ -1761,7 +1717,7 @@ class ShadowObserver:
                     min_pr_cost = 9 if isinstance(self.github, SubprocessGitHubReadClient) else 1
                     processed_this_tick = 0
 
-                    def _checkpoint_partial_commit() -> dict[str, Any]:
+                    def _checkpoint_partial_commit(failure: CanonicalReadError | None = None) -> dict[str, Any]:
                         now_iso = _format_iso_utc(self._now())
                         checkpoint = {
                             "dedup_key": effective_dkey,
@@ -1778,7 +1734,8 @@ class ShadowObserver:
                             expected_after_seq=before_seq,
                             target_updates=target_updates,
                             pending_commit=checkpoint,
-                            clear_failure_keys=(effective_dkey,),
+                            clear_failure_keys=() if failure else (effective_dkey,),
+                            target_failure=(effective_dkey, now_iso) if failure else None,
                             observations_to_persist=observations,
                             committed_at=now_iso,
                             abort_if_stop_requested=True,
@@ -1795,6 +1752,8 @@ class ShadowObserver:
                                     stopped=True,
                                 )
                             )
+                        if failure:
+                            raise failure
                         return _finalize(
                             self._base_result(
                                 before_seq=before_seq,
@@ -1875,7 +1834,9 @@ class ShadowObserver:
                             "canonical_fingerprint": fp,
                         }
                     )
-            except CanonicalReadError:
+            except CanonicalReadError as exc:
+                if tkind == "commit" and target_updates:
+                    return _checkpoint_partial_commit(exc)
                 store.record_target_failure(effective_dkey, _format_iso_utc(self._now()))
                 raise
 

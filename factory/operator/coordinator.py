@@ -11,7 +11,7 @@ from . import gates
 from .comments import reconcile_comment_targets
 from .config import file_lock, load_config, normalize_owner, resolve_me_and_peer
 from .github_client import CanonicalReadError, OID_RE, TickBudgetExhaustedError
-from .host import WorkerFailed
+from .host import WorkerFailed, WriteNotSent
 from .observer import (ObserverStore, ShadowObserver, evaluate_ci_terminal_pass,
                        evaluate_issue_trust, evaluate_trust_and_holds)
 from .state import Conflict, Journal, SharedPrRecord
@@ -451,6 +451,8 @@ class OperatorCoordinator:
         except WorkerFailed:
             self.finish(intent, "failed")
             raise
+        # A verified exit is also proof of custody, even if publication must wait.
+        self.journal.put("ack:" + intent["token"], True)
         try:
             item = intent["item"]
             pr, _, record = self.refresh(item)
@@ -460,6 +462,10 @@ class OperatorCoordinator:
                 self.review(intent, item, pr, record)
             else:
                 self.fix(intent, item, pr, record)
+        except WriteNotSent:
+            intent["stage"] = "waiting"
+            self.save(intent)
+            raise
         except (TickBudgetExhaustedError, CanonicalReadError):
             raise
         except (Conflict, ValueError, KeyError, TypeError, WriteBlockedError, OSError, subprocess.SubprocessError):
@@ -600,18 +606,27 @@ class OperatorCoordinator:
             self.effects.push(route, pr.head_ref, sha, expected=pr.head_sha)
             return
         target = change["target"]
-        if target not in item["pending"]:
+        if target not in item["pending"] or not isinstance(change.get("answer"), str):
             raise ValueError("unrequested reply")
         row = next(t for t in reconcile_comment_targets(pr, self.me).targets if t.target_id == target)
         inline = row.kind == "thread"
         if inline and (not row.root_comment_database_id or item["roots"].get(target) != row.root_comment_database_id):
             raise ValueError("missing root database ID")
         body = render_operator_comment(OperatorComment(change["answer"], self.me, () if inline else (target,)))
-        self.effect(intent, "reply", target=target, body=body, root=row.root_comment_database_id)
+        previous = self.reply_messages(pr, target, row.root_comment_database_id)
+        self.effect(intent, "reply", target=target, body=body, root=row.root_comment_database_id,
+                    previous=[message.id for message in previous])
         if inline:
             self.effects.reply_review_thread(pr.number, row.root_comment_database_id, body)
         else:
             self.effects.post_pr_comment(pr.number, body)
+
+    @staticmethod
+    def reply_messages(pr, target, root):
+        if root is None:
+            return pr.comments
+        return next((t.comments for t in pr.review_threads if t.id == target and t.comments
+                     and t.comments[0].database_id == root), ())
 
     @staticmethod
     def matches_panel(record, slots):
@@ -640,10 +655,14 @@ class OperatorCoordinator:
                     or not gates.can_land(fresh, locked, self.me, self.identity(fresh), proof)):
                 return
             self.effect(intent, "merge", issues=list(pr.linked_issue_numbers))
+            self.effects.merge_pr(pr.number, sha=pr.head_sha)
+        except WriteNotSent:
+            intent["stage"] = "locking"
+            self.save(intent)
+            raise
         finally:
             if intent["stage"] == "locking":
                 self.recover("intent:" + intent["token"], intent)
-        self.effects.merge_pr(pr.number, sha=pr.head_sha)
 
     def recover(self, key, intent, *, complete=False):
         token, lease = intent["token"], intent["lease"]
@@ -658,7 +677,8 @@ class OperatorCoordinator:
         stage = intent["stage"]
         if stage == "finished":
             if "request" in intent:
-                self.effects.cleanup(intent["request"])
+                published = intent.get("sha") if intent["state"]["status"] == "done" else None
+                self.effects.cleanup(intent["request"], published_sha=published)
             self.journal.put(intent["key"], intent["state"])
             del slots[token]
             self.shared.cas("capacity", oid, slots)
@@ -731,14 +751,15 @@ class OperatorCoordinator:
         elif gates.pin(pr) != intent["pin"]:
             return False
         if kind == "reply":
-            rows = reconcile_comment_targets(pr, self.me).targets
-            for row in rows:
-                if (row.target_id == intent["target"] and row.answered
-                        and row.root_comment_database_id == intent["root"]):
-                    messages = [*pr.comments, *(c for t in pr.review_threads for c in t.comments)]
-                    return any(c.id == row.answered_by_id and c.body == intent["body"]
-                               and normalize_owner(c.author) == self.me for c in messages)
-            return False
+            # A later edit can reopen the question without undoing this exact POST.
+            messages = self.reply_messages(pr, intent["target"], intent["root"])
+            if "previous" not in intent:
+                rows = reconcile_comment_targets(pr, self.me).targets
+                answered = {row.answered_by_id for row in rows if row.target_id == intent["target"] and row.answered}
+                messages = [m for m in messages if m.id in answered]
+            previous = set(intent.get("previous", ()))
+            return any(m.id not in previous and m.body == intent["body"]
+                       and normalize_owner(m.author) == self.me for m in messages)
         rev, data = self.shared.read(target)
         if kind == "merge":
             if (not pr.merged or not OID_RE.fullmatch(pr.merge_commit_sha or "")

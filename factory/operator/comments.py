@@ -27,12 +27,20 @@ _BACKTICK_RUN_RE = re.compile(r"`+")
 _PARA_BREAK_RE = re.compile(r"(\n[ \t]*\n)")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _RAW_HTML_OPEN = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[\s>]|$)", re.I)
+_HTML_BLOCK_TAG = re.compile(
+    r"^ {0,3}</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|"
+    r"dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|"
+    r"head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|"
+    r"p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=\s|/?>|$)",
+    re.I,
+)
+_HTML_TAG_LINE = re.compile(r"^ {0,3}</?[A-Za-z][A-Za-z0-9-]*(?:[ \t][^<>]*)?/?>[ \t]*$")
 # Non-whitespace sentinel replaces inline code spans so "`note` <!-- erwin: Re: ID -->" is never standalone.
 _CODE_SPAN_SENTINEL = "\x00"
 
 
-def _strip_paragraph_code_spans(para: str, *, keep_single_line: bool = False) -> str:
-    """Linear-time O(n) CommonMark code-span stripper replacing spans with non-whitespace sentinel."""
+def _strip_paragraph_code_spans(para: str, *, keep_single_line: bool = False, protect_html: bool = False) -> str:
+    """Match equal-length backtick runs in linear time."""
     runs = [(m.start(), m.end(), m.end() - m.start()) for m in _BACKTICK_RUN_RE.finditer(para)]
     if len(runs) < 2:
         return para
@@ -58,7 +66,10 @@ def _strip_paragraph_code_spans(para: str, *, keep_single_line: bool = False) ->
         if p < len(indices):
             close_idx = indices[p]
             span = para[start:runs[close_idx][1]]
-            out.append(span if keep_single_line and "\n" not in span else _CODE_SPAN_SENTINEL)
+            if protect_html:
+                out.append(span.replace("<", "&lt;"))
+            else:
+                out.append(span if keep_single_line and "\n" not in span else _CODE_SPAN_SENTINEL)
             pos = runs[close_idx][1]
             idx = close_idx + 1
         else:
@@ -79,6 +90,13 @@ def strip_non_authoritative_markdown(
 ) -> str:
     """Normalize CRLF and strip fences (incl. list-item fences), HTML comments, blockquotes, indented code, and code spans."""
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    # Quoted openers such as `<!--` must not start a block. Preserve the delimiters
+    # until after fence processing so the normal code-span rules still apply.
+    if "`" in normalized and "<" in normalized:
+        normalized = "".join(
+            _strip_paragraph_code_spans(part, protect_html=True) if "<" in part else part
+            for part in _PARA_BREAK_RE.split(normalized)
+        )
     kept_lines: list[str] = []
     fence_char: str | None = None
     fence_len = 0
@@ -96,11 +114,24 @@ def strip_non_authoritative_markdown(
 
         line = raw_line
         if not in_html_comment:
-            if not raw_end and (opening := _RAW_HTML_OPEN.match(line)):
-                raw_end = f"</{opening[1].lower()}>"
-            if raw_end:
-                if raw_end in line.lower():
+            if raw_end is None:
+                if opening := _RAW_HTML_OPEN.match(line):
+                    raw_end = f"</{opening[1].lower()}>"
+                elif re.match(r"^ {0,3}<\?", line):
+                    raw_end = "?>"
+                elif re.match(r"^ {0,3}<!\[CDATA\[", line):
+                    raw_end = "]]>"
+                elif re.match(r"^ {0,3}<![A-Za-z]", line):
+                    raw_end = ">"
+                elif _HTML_BLOCK_TAG.match(line) or (
+                    (not kept_lines or not kept_lines[-1].strip()) and _HTML_TAG_LINE.match(line)
+                ):
+                    raw_end = ""  # CommonMark HTML blocks 6 and 7 end at a blank line.
+            if raw_end is not None:
+                in_blockquote = False
+                if (raw_end and raw_end in line.lower()) or (not raw_end and not line.strip()):
                     raw_end = None
+                    kept_lines.append("")
                 continue
         if strip_html_comments:
             # Strip HTML comments BEFORE dropping indented lines so an indented closing `-->`

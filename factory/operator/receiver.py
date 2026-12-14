@@ -54,6 +54,9 @@ SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 DEFAULT_MAX_BODY_BYTES = 65536
 DEFAULT_SOCKET_TIMEOUT = 5.0
 MIN_TOKEN_LENGTH = 16
+BEARER_RE = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+MAX_SERVE_DURATION_SECONDS = 3600
+MAX_SERVE_REQUESTS = 10_000
 
 
 class ReceiverClientError(RuntimeError):
@@ -527,11 +530,14 @@ def read_private_secret_file(path: Path) -> bytes:
     return data
 
 
-def read_private_token_file(path: Path) -> str:
-    token = read_private_secret_file(path).decode("utf-8").strip()
-    if len(token) < MIN_TOKEN_LENGTH:
-        raise ValueError(f"Bearer token must be at least {MIN_TOKEN_LENGTH} characters")
+def _validated_token(token: str) -> str:
+    if not isinstance(token, str) or len(token) < MIN_TOKEN_LENGTH or not BEARER_RE.fullmatch(token):
+        raise ValueError(f"Expected an ASCII bearer token of at least {MIN_TOKEN_LENGTH} characters")
     return token
+
+
+def read_private_token_file(path: Path) -> str:
+    return _validated_token(read_private_secret_file(path).decode("utf-8"))
 
 
 def validate_operator_tokens(
@@ -550,11 +556,7 @@ def validate_operator_tokens(
             raise ValueError(f"Unknown or untrusted operator key in tokens mapping: {raw_key!r}")
         if canonical in validated:
             raise ValueError(f"Duplicate operator key in tokens mapping: {canonical!r}")
-        if not isinstance(raw_val, str) or len(raw_val.strip()) < MIN_TOKEN_LENGTH:
-            raise ValueError(
-                f"Bearer token for {canonical!r} must be a string of at least {MIN_TOKEN_LENGTH} characters"
-            )
-        tok = raw_val.strip()
+        tok = _validated_token(raw_val)
         if tok in seen_tokens:
             raise ValueError("Operator bearer tokens must be strictly distinct across maintainers")
         seen_tokens.add(tok)
@@ -752,6 +754,40 @@ def validate_webhook_delivery(
     return (200, {"status": "accepted"}, envelope)
 
 
+def validate_db_files(db_path: Path) -> set[str]:
+    """Remember pre-existing private files without racing SQLite sidecar unlink."""
+    existed = set()
+    if os.path.lexists(db_path):
+        validate_private_file(db_path)
+        existed.add("")
+    for suffix in ("-wal", "-shm"):
+        if validate_private_sidecar_if_present(Path(f"{db_path}{suffix}")):
+            existed.add(suffix)
+    return existed
+
+
+def harden_new_db_files(db_path: Path, existed: set[str]) -> None:
+    if os.path.lexists(db_path):
+        if "" in existed:
+            validate_private_file(db_path)
+        else:
+            ensure_private_file(db_path)
+    for suffix in ("-wal", "-shm"):
+        path = Path(f"{db_path}{suffix}")
+        if not os.path.lexists(path):
+            continue
+        # NTFS sidecars inherit the private directory ACL. Never race SetNamedSecurityInfoW
+        # against SQLite's DeleteFileW on close.
+        if os.name == "nt" or suffix in existed:
+            validate_private_sidecar_if_present(path)
+        else:
+            try:
+                ensure_private_file(path)
+            except (FileNotFoundError, ValueError):
+                if os.path.lexists(path):
+                    raise
+
+
 class WebhookReceiverStore:
     """SQLite WAL durable delivery + per-operator monotonic non-mutating wake feed with quotas."""
 
@@ -767,54 +803,14 @@ class WebhookReceiverStore:
     ) -> None:
         self.db_path = Path(os.path.abspath(str(db_path)))
         prepare_private_dir(self.db_path.parent)
-        existed = self._validate_existing_db_files(runtime=True)
+        existed = validate_db_files(self.db_path)
         self.max_deliveries = max_deliveries
         self.max_wake_targets_per_operator = max_wake_targets_per_operator
         self.delivery_ttl_seconds = delivery_ttl_seconds
         self.max_db_bytes = max_db_bytes
         self._now_fn = now_fn or time.time
         self._init_db()
-        self._harden_newly_created_db_files(existed)
-
-    def _validate_existing_db_files(self, *, runtime: bool = False) -> set[str]:
-        """Validate DB/WAL/SHM files without mutating permissions (sidecar-safe under concurrent SQLite closes)."""
-        existed: set[str] = set()
-        if os.path.lexists(self.db_path):
-            validate_private_file(self.db_path)
-            existed.add("")
-        for suffix in ("-wal", "-shm"):
-            p = Path(str(self.db_path) + suffix)
-            if runtime:
-                if validate_private_sidecar_if_present(p):
-                    existed.add(suffix)
-            elif os.path.lexists(p):
-                validate_private_file(p)
-                existed.add(suffix)
-        return existed
-
-    def _harden_newly_created_db_files(self, existed_before: set[str]) -> None:
-        """Apply owner-only permissions only to newly created DB/WAL/SHM files; validate pre-existing ones."""
-        if os.path.lexists(self.db_path):
-            if "" in existed_before:
-                validate_private_file(self.db_path)
-            else:
-                ensure_private_file(self.db_path)
-        for suffix in ("-wal", "-shm"):
-            p = Path(str(self.db_path) + suffix)
-            if not os.path.lexists(p):
-                continue
-            if os.name == "nt":
-                # Sidecars inherit the validated owner-only parent directory DACL; validate via handle without
-                # racing SetNamedSecurityInfoW against SQLite's DeleteFileW on connection close.
-                validate_private_sidecar_if_present(p)
-            elif suffix in existed_before:
-                validate_private_sidecar_if_present(p)
-            else:
-                try:
-                    ensure_private_file(p)
-                except (FileNotFoundError, ValueError):
-                    if os.path.lexists(p):
-                        raise
+        harden_new_db_files(self.db_path, existed)
 
     @staticmethod
     def _max_wal_frames_bound(page_count_before: int, page_count_after: int, *, btree_ops: int) -> int:
@@ -1005,7 +1001,7 @@ class WebhookReceiverStore:
             raise ValueError("At least one operator is required to enqueue wakes.")
 
         now_epoch = float(self._now_fn())
-        existed_before = self._validate_existing_db_files(runtime=True)
+        existed_before = validate_db_files(self.db_path)
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1176,7 +1172,7 @@ class WebhookReceiverStore:
                         f"Receiver DB exceeds max_db_bytes ({self.max_db_bytes}) after enqueue"
                     )
                 conn.commit()
-                self._harden_newly_created_db_files(existed_before)
+                harden_new_db_files(self.db_path, existed_before)
                 return ("accepted", enqueued)
             except Exception:
                 conn.rollback()
@@ -1257,8 +1253,8 @@ def _authenticate_bearer(
 ) -> str | None:
     if not isinstance(auth_header, str) or not auth_header.startswith("Bearer "):
         return None
-    candidate = auth_header[len("Bearer ") :].strip()
-    if not candidate:
+    candidate = auth_header[len("Bearer ") :].strip(" \t")
+    if not BEARER_RE.fullmatch(candidate):
         return None
     matched: str | None = None
     for operator, expected in operator_tokens.items():
@@ -1386,8 +1382,8 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
             )
         if type(port) is not int or port < 0 or port > 65535:
             raise ValueError(f"port must be an integer in 0..65535, got {port!r}")
-        if max_requests is not None and (type(max_requests) is not int or max_requests < 1):
-            raise ValueError(f"max_requests must be a positive integer, got {max_requests!r}")
+        if max_requests is not None and (type(max_requests) is not int or not 1 <= max_requests <= MAX_SERVE_REQUESTS):
+            raise ValueError(f"max_requests must be within [1, {MAX_SERVE_REQUESTS}]")
         self.operator_tokens = validate_operator_tokens(operator_tokens, trusted_owners)
         if not webhook_secret:
             raise ValueError("webhook_secret must be non-empty")
@@ -1565,14 +1561,18 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         super().shutdown()
 
     def serve_bounded(self, *, duration_seconds: float | None = None) -> int:
-        deadline = time.monotonic() + duration_seconds if duration_seconds is not None else None
+        if duration_seconds is None:
+            duration_seconds = MAX_SERVE_DURATION_SECONDS
+        if not 0 < duration_seconds <= MAX_SERVE_DURATION_SECONDS:
+            raise ValueError(f"duration_seconds must be within (0, {MAX_SERVE_DURATION_SECONDS}]")
+        deadline = time.monotonic() + duration_seconds
         try:
             while True:
                 with self._req_lock:
                     count = self.handled_requests
-                if self._stopping or (self.max_requests is not None and count >= self.max_requests):
+                if self._stopping or count >= (self.max_requests or MAX_SERVE_REQUESTS):
                     return count
-                if deadline is not None and time.monotonic() >= deadline:
+                if time.monotonic() >= deadline:
                     return count
                 self.handle_request()
         finally:
@@ -1853,9 +1853,7 @@ class ReceiverPullClient:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.base_url = validate_pull_base_url(base_url)
-        token = bearer_token.strip()
-        if len(token) < MIN_TOKEN_LENGTH:
-            raise ValueError(f"bearer_token must be at least {MIN_TOKEN_LENGTH} characters")
+        token = _validated_token(bearer_token)
         if type(max_response_bytes) is not int or max_response_bytes < 1:
             raise ValueError("max_response_bytes must be a positive integer")
         self.bearer_token = token

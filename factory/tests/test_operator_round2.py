@@ -1,16 +1,20 @@
 """Round-two behavioral controls; use the same tests against the pre-rework checkout."""
 
+import io
 import json
+import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 from factory.operator import gates, host, state
-from factory.operator.github_client import (CommentRecord, IssueRecord, ReviewThreadComment, ReviewThreadRecord,
+from factory.operator.github_client import (CanonicalReadError, CommentRecord, IssueRecord, ReviewThreadComment, ReviewThreadRecord,
                                             SubprocessGitHubReadClient, TickBudgetExhaustedError)
 from factory.operator.receiver import ensure_private_file
 from factory.operator.writer import WriteBlockedError
@@ -360,6 +364,182 @@ class HostRecoveryTests(unittest.TestCase):
             self.h.tick(self.pr.author, freed=True)
         self.assertEqual(calls, [["POST", "repos/K0V4C/Erwin/pulls/104/comments/9000000001/replies", "--input", "-"]])
         self.assertFalse(self.fx.shared.read("capacity")[1])
+
+    def canonical_thread(self):
+        """Route every read through the real adapter; only the outbound POST is simulated."""
+        pr = self.pr
+        root = dict(id="PRRC_root", databaseId="9000000001", author={"login": "K0V4C"},
+                    body="What about Windows?", createdAt="2026-12-13T10:01:00Z",
+                    lastEditedAt="2026-12-13T11:03:00+01:00")
+        previous = dict(id="PRRC_old", databaseId=9000000002, author={"login": pr.author},
+                        body="Only local data is used.", createdAt="2026-12-13T10:02:00Z", lastEditedAt=None)
+        thread = dict(id="PRRT_target", isResolved=False, isOutdated=False, path="a.dart", line=8,
+                      comments=dict(nodes=[root], pageInfo=dict(hasNextPage=True, endCursor="next")))
+        row = dict(title=pr.title, body=pr.body, author=pr.author, base_sha=pr.base_sha, head_sha=pr.head_sha,
+                   review_threads=[thread], commits=[dict(commit=dict(oid=pr.head_sha, message="change",
+                       author=dict(user=dict(login=pr.author)), committer=dict(user=dict(login="web-flow"))))])
+        page = [previous]
+        data = dict(auth_login=pr.author, prs={"104": row}, issues={}, required_checks=["build"], thread_page=page)
+        source = self.h.root / "inline.json"
+        log = self.h.root / "inline.log"
+        stub = str(_write_readonly_stub_gh(self.h.root, source, log))
+        self.fx.gh = self.h.gh = SubprocessGitHubReadClient("K0V4C/Erwin", gh_executable=stub)
+        calls = []
+
+        def offline(args, **kwargs):
+            if args[0] == stub:
+                # Run the same hermetic gh driver without launching Python for each GraphQL page.
+                source.write_text(json.dumps(data), encoding="utf-8")
+                driver = str(self.h.root / "stub_gh.py")
+                output = io.StringIO()
+                with patch.object(sys, "argv", [driver, str(source), str(log), *args[1:]]), \
+                        redirect_stdout(output), self.assertRaises(SystemExit) as stop:
+                    runpy.run_path(driver)
+                return subprocess.CompletedProcess(args, stop.exception.code, output.getvalue(), "")
+            if args[0] != "gh":
+                return self.h.offline(args, **kwargs)
+            self.assertEqual(args[5:], ["POST", "repos/K0V4C/Erwin/pulls/104/comments/9000000001/replies",
+                                        "--input", "-"])
+            body = json.loads(kwargs["input"])["body"]
+            self.assertNotIn("<!--", body)
+            calls.append(body)
+            page.append(dict(previous, id="PRRC_posted", databaseId=9000000003, body=body,
+                             createdAt="2026-12-13T10:04:00Z"))
+            raise TimeoutError("reply accepted but response lost")
+
+        self.enterContext(patch("subprocess.run", side_effect=offline))
+        return root, page, calls
+
+    def inline_request(self):
+        actions = self.h.tick(self.pr.author, freed=True)
+        requests = [a for a in actions if a["lane"] == "handoff"]
+        self.assertEqual(len(requests), 1, actions)
+        request = requests[0]
+        self.addCleanup(self.discard, request)
+        self.assertEqual(set(request["targets"]), {"PRRT_target"})
+        self.assertEqual(request["slots"], {"rework": coordinator_tests.CORE["gemini"]})
+        return request
+
+    def test_canonical_inline_edit_acknowledgment_post_and_restart(self):
+        root, page, calls = self.canonical_thread()
+        root["lastEditedAt"] = None
+        self.assertEqual(self.h.tick(self.pr.author, freed=True), [])
+        root["lastEditedAt"] = "2026-12-13T11:03:00+01:00"
+        request = self.inline_request()
+        token = request["token"]
+        for accepted in (True, False):
+            c = self.fx.coordinator(self.pr.author)
+            c.effects = host_tests.owner(self.h.root, self.fx.shared, self.h.gh, self.pr.author)
+            self.assertIs(c.tick(acknowledge=token)["accepted"], accepted)
+        self.assertEqual(self.h.tick(self.pr.author)[0]["lane"], "awaiting_completion")
+        with self.assertRaises(TimeoutError):
+            self.h.complete(request, {"rework": dict(target="PRRT_target", answer="Only local data is used.")})
+        self.assertIn(token, self.fx.shared.read("capacity")[1])
+        self.assertEqual(self.h.tick(self.pr.author, freed=True), [])
+        self.assertFalse(self.fx.shared.read("capacity")[1])
+        self.assertEqual(len(calls), 1)
+        bundle = self.h.gh.get_pr_bundle(104)
+        self.assertEqual(bundle.review_threads[0].comments[0].database_id, 9000000001)
+        self.assertIn("PRRT_target", gates.feedback(bundle, self.pr.author)[1])
+        self.assertEqual(page[-1]["body"], calls[0])
+
+    def test_canonical_inline_bad_metadata_cannot_launch_or_complete(self):
+        root, page, calls = self.canonical_thread()
+        for field, value in (("databaseId", True), ("lastEditedAt", "not a timestamp")):
+            with self.subTest(field=field), patch.dict(root, {field: value}):
+                with self.assertRaises(CanonicalReadError):
+                    self.h.tick(self.pr.author, freed=True)
+                self.assertFalse(self.fx.shared.read("capacity")[1])
+        request = self.inline_request()
+        self.h.tick(self.pr.author, acknowledge=request["token"])
+        del page[0]["lastEditedAt"]
+        with self.assertRaises(CanonicalReadError):
+            self.h.complete(request, {"rework": dict(target="PRRT_target", answer="Local only.")})
+        self.assertFalse(calls)
+        self.assertIn(request["token"], self.fx.shared.read("capacity")[1])
+        page[0]["lastEditedAt"] = None
+        root["databaseId"] = "9000000099"
+        with self.assertRaises(state.Conflict):
+            self.h.tick(self.pr.author, completion=request["token"])
+        self.assertFalse(calls)
+
+    def test_edited_again_before_recovery_does_not_strand_successful_post(self):
+        root, page, calls = self.canonical_thread()
+        request = self.inline_request()
+        self.h.tick(self.pr.author, acknowledge=request["token"])
+        with self.assertRaises(TimeoutError):
+            self.h.complete(request, {"rework": dict(target="PRRT_target", answer="Local only.")})
+        root.update(body="And on Linux?", lastEditedAt="2026-12-13T10:05:00Z")
+        posted = page.pop()
+        page[0]["body"] = posted["body"]
+        page.append(dict(posted, id="PRRC_other", databaseId=9000000004, author={"login": "outside"}))
+        self.h.tick(self.pr.author)
+        self.assertIn(request["token"], self.fx.shared.read("capacity")[1])
+        page.append(posted)
+        second = self.inline_request()
+        self.assertNotEqual(request["targets"], second["targets"])
+        self.assertNotIn(request["token"], self.fx.shared.read("capacity")[1])
+        self.assertEqual(len(calls), 1)
+
+    def test_verified_exit_with_missing_checkout_releases_for_bounded_retry(self):
+        request = self.request()
+        self.h.tick(acknowledge=request["token"])
+        self.discard(request)
+        with self.assertRaises((RuntimeError, OSError)):
+            self.h.complete(request, self.results(request))
+        self.assertFalse(self.fx.shared.read("capacity")[1])
+        self.assertEqual(self.h.tick(freed=True)[0]["blocked"], "failed")
+        self.assertFalse(self.h.calls)
+
+    def test_quota_before_post_reuses_receipt_instead_of_waiting_for_an_absent_effect(self):
+        request = self.request()
+        self.h.tick(acknowledge=request["token"])
+        with patch.object(self.h.gh, "_consume_request", side_effect=TickBudgetExhaustedError("no POST budget")):
+            self.h.complete(request, self.results(request))
+        self.assertFalse(self.h.calls)
+        self.assertIn(request["token"], self.fx.shared.read("capacity")[1])
+        self.h.tick(completion=request["token"])
+        self.assertEqual([call[2]["event"] for call in self.h.calls], ["APPROVE"])
+        self.assertFalse(self.fx.shared.read("capacity")[1])
+
+    def test_quota_before_merge_releases_only_the_unattempted_landing(self):
+        request = self.request()
+        self.h.complete(request, self.results(request))
+        with patch.object(self.h.gh, "_consume_request", side_effect=TickBudgetExhaustedError("no PUT budget")):
+            self.h.tick(self.pr.author, freed=True)
+        self.assertEqual([call[0] for call in self.h.calls], ["POST"])
+        self.assertIsNone(self.fx.shared.read("pr-104")[1]["merge_intent"])
+        self.assertFalse(self.fx.shared.read("capacity")[1])
+        self.h.tick(self.pr.author)
+        self.assertEqual([call[0] for call in self.h.calls], ["POST", "PUT", "GET"])
+
+    def test_failed_rework_preserves_clean_but_unpublished_commit(self):
+        q = CommentRecord("IC_review", 2, "K0V4C", "Why?", "2026-12-13")
+        self.h.gh.prs[104] = replace(self.pr, comments=(q,))
+        request, = [a for a in self.h.tick(self.pr.author) if a["lane"] == "handoff"]
+        self.addCleanup(self.discard, request)
+        path = Path(request["path"])
+        (path / "change.txt").write_text("prepared fix", encoding="utf-8")
+        git(path, "add", "change.txt")
+        git(path, "commit", "-m", "prepared fix")
+        prepared = git(path, "rev-parse", "HEAD")
+        with self.assertRaises(RuntimeError):
+            self.h.complete(request, {}, failed=True)
+        self.assertTrue(path.is_dir())
+        self.assertEqual(git(path, "rev-parse", "HEAD"), prepared)
+        self.assertFalse(self.h.calls)
+        self.assertFalse(self.fx.shared.read("capacity")[1])
+
+    def test_verified_bad_answer_is_a_failed_attempt_not_an_active_worker(self):
+        q = CommentRecord("IC_review", 2, "K0V4C", "Why?", "2026-12-13")
+        self.h.gh.prs[104] = replace(self.pr, comments=(q,))
+        request, = [a for a in self.h.tick(self.pr.author) if a["lane"] == "handoff"]
+        self.addCleanup(self.discard, request)
+        with self.assertRaises((ValueError, RuntimeError)):
+            self.h.complete(request, {"rework": dict(target=q.id, answer=None)})
+        self.assertFalse(self.h.calls)
+        self.assertFalse(self.fx.shared.read("capacity")[1])
+        self.assertEqual(self.h.tick(self.pr.author, freed=True)[0]["blocked"], "failed")
 
     def test_failed_checks_and_skipped_diff_are_not_proof(self):
         for stage in ("checks", "test_diff"):

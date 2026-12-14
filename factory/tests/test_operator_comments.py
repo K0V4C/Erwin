@@ -47,6 +47,10 @@ def _make_pr(
 
 
 class TestOperatorCommentsReadOnly(unittest.TestCase):
+    def test_quoted_openers_do_not_hide_replies_and_raw_html_is_not_a_reply(self):
+        body = "Use `<!--` here.\n\nRe: IC_real\n\n<div>\nRe: IC_example\n<!-- erwin: Re: IC_hidden -->\n</div>"
+        self.assertEqual(extract_reply_targets(body), ["IC_real"])
+
     def test_unrelated_html_comments_and_raw_blocks_are_not_replies(self) -> None:
         body = "<!-- example\nRe: IC_hidden\n-->\n<pre>\nRe: IC_pre\n</pre>\n<!-- erwin: Re: IC_ok -->\nRe: IC_real"
         self.assertEqual(extract_reply_targets(body), ["IC_ok", "IC_real"])

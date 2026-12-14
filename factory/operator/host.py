@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .config import normalize_owner
 from .gates import pin
+from .github_client import TickBudgetExhaustedError
 from .receiver import read_private_secret_file
 from .writer import WriteBlockedError, detached
 
@@ -21,6 +22,10 @@ def require(ok, reason):
 
 class WorkerFailed(RuntimeError):
     """The trusted host confirmed exit, but the result cannot authorize work."""
+
+
+class WriteNotSent(TickBudgetExhaustedError):
+    """The request budget rejected the write before gh was invoked."""
 
 
 def checks_command(script, path):
@@ -70,7 +75,12 @@ class OwnerHost:
         return json.loads(self.run(self.command(name, *args), timeout=900))
 
     def api(self, path, method="GET", **payload):
-        self.reads._consume_request()
+        try:
+            self.reads._consume_request()
+        except TickBudgetExhaustedError as exc:
+            if method == "GET":
+                raise
+            raise WriteNotSent(str(exc)) from exc
         command = ["gh", "api", "--hostname", "github.com", "--method", method, "repos/K0V4C/Erwin/" + path]
         if payload:
             command.extend(["--input", "-"])
@@ -269,6 +279,8 @@ class OwnerHost:
         require(isinstance(result, dict) and all(result.get(k) == request[k] for k in ("token", "actor", "pin", "number"))
                 and result.get("exited") is True, "unverified worker exit or wrong handoff")
         path = Path(request["path"])
+        if not path.is_dir():
+            raise WorkerFailed("worker exited without its pinned checkout")
         results = result.get("results")
         if result.get("failed") or not isinstance(results, dict) or set(results) != set(request["slots"]):
             raise WorkerFailed("incomplete worker results")
@@ -282,13 +294,14 @@ class OwnerHost:
             raise WorkerFailed("worker checkout drift")
         return results
 
-    def cleanup(self, request):
+    def cleanup(self, request, *, published_sha=None):
         if request["temporary"]:
             path = Path(request["path"])
             if path.exists():
                 # Discard only the isolated read-only council, not unpushed writer work.
                 if "rework" in request["slots"]:
-                    if self.git("status", "--porcelain", cwd=path):
+                    if (self.git("status", "--porcelain", cwd=path)
+                            or self.git("rev-parse", "HEAD", cwd=path) != (published_sha or request["pin"][2])):
                         return
                     self.git("worktree", "remove", str(path))
                 else:
