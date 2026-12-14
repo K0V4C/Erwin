@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -90,6 +92,9 @@ if args[:2] == ["api", "graphql"]:
             i += 2
         else:
             i += 1
+
+    if "timelineItems" in query:
+        emit(fixture["evidence"])
 
     def paginate(items, cursor):
         start = int(cursor) if cursor else 0
@@ -287,6 +292,47 @@ def build_base_fixture(num_issues: int = 101, num_prs: int = 1) -> dict:
     }
 
 
+LABEL = "factory:spec-approved"
+WORKER = "a" * 32
+JOB = "issue-90-49c93c8178e04b1baad81a27d711cb3b"
+
+
+def pause(repo, fixture, number=90):
+    job = JOB if number == 90 else f"issue-{number}-" + "b" * 32
+    directory = repo / "factory/jobs" / job
+    directory.mkdir(parents=True)
+    claim = dict(repo="K0V4C/Erwin", job=job, issue=number, run="c"*32, owner=WORKER,
+                 sha=f"{number:040x}", ref=f"refs/heads/factory-claims/issue-{number}")
+    data = dict(id=job, issue=number, claim=claim, stage="spec-approval", worktree=str(repo.parent/"trees"/job),
+                history=[dict(stage="spec-approval", at="2026-12-12T22:24:44Z")])
+    (directory/"job.json").write_text(json.dumps(data))
+    (directory/"spec.md").write_text("Private specification")
+    journal = directory.parent/".claims"/(hashlib.sha256(job.encode()).hexdigest()+".json")
+    journal.parent.mkdir(exist_ok=True)
+    journal.write_text(json.dumps(dict(claim, phase="acquired")))
+    with mock.patch.object(sys, "argv", ["github", "--repo", str(repo), "request-spec-signoff", job, "--dry-run"]), \
+            contextlib.redirect_stdout(io.StringIO()) as output:
+        gh.main()
+    body = json.loads(output.getvalue())["comment_body"]
+    key = hashlib.sha256(json.dumps([claim["sha"], number, body]).encode()).hexdigest()
+    nonce = "e"*32
+    (directory/"github-effects.json").write_text(json.dumps({"comment "+key: nonce}))
+    fixture.setdefault("remote_claims", []).append(claim["sha"]+"\t"+claim["ref"])
+    labels = [{"name": LABEL}]
+    author = {"login": "K0V4C"}
+    updated = "2026-12-14T00:00:00Z"
+    fixture["issues"].append(dict(number=number, user=author, labels=labels, comments=1, updated_at=updated))
+    request = {"__typename": "IssueComment", "author": author, "createdAt": "2026-12-12T22:25:00Z",
+               "lastEditedAt": None, "body": body+f"\n\n<!-- erwin:{nonce} -->"}
+    addition = {"__typename": "LabeledEvent", "actor": author, "label": labels[0],
+                "createdAt": "2026-12-13T12:50:14Z"}
+    page = {"hasNextPage": False}
+    node = dict(number=number, author=author, state="OPEN", updatedAt=updated,
+                labels=dict(nodes=labels, pageInfo=page), timelineItems=dict(nodes=[request, addition], pageInfo=page))
+    fixture.setdefault("evidence", {"data":{"repository":{"nameWithOwner":"K0V4C/Erwin"}}})["data"]["repository"][f"i{number}"] = node
+    return node
+
+
 class PrMonitorSkillTests(unittest.TestCase):
     def setUp(self) -> None:
         self.skill_text = SKILL_PATH.read_text(encoding="utf-8")
@@ -352,6 +398,47 @@ class PrMonitorSkillTests(unittest.TestCase):
             check=False,
         )
         return res, self._read_calls()
+
+    def spec_fixture(self):
+        factory = self.work_dir/"factory"
+        (factory/"bin").mkdir(parents=True)
+        for item in ("config.json", "bin/github", "bin/factory_lib.py", "bin/issue_claim.py"):
+            shutil.copy(ROOT/"factory"/item, factory/item)
+        return build_base_fixture(0, 0)
+
+    def test_spec_status_90(self):
+        fixture = self.spec_fixture()
+        pause(self.work_dir, fixture)
+        result, calls = self._run_snapshot(fixture)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"^[a-f0-9]{64}\n$")
+        self.assertNotIn("Private", result.stderr)
+        status, = [r["spec_status"] for r in map(json.loads, result.stderr.splitlines()) if "spec_status" in r]
+        self.assertEqual((status["issue"], status["job_id"], status["worker"], status["status"]),
+                         (90, JOB, WORKER, "approved"))
+        self.assertIn(WORKER, status["next_action"])
+        self.assertIn(JOB, status["next_action"])
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(self._persist_digest(self.work_dir/"state.json", result.stdout.strip())[1], [])
+        fixture["fail_remote_claims"] = True
+        failed, _ = self._run_snapshot(fixture)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(failed.stdout, "")
+        self.assertIn('"status": "unknown"', failed.stderr)
+
+    def test_spec_status_read_budget(self):
+        fixture = self.spec_fixture()
+        self.assertEqual(len(self._run_snapshot(fixture)[1]), 3)
+        for n in reversed(range(6, 15)):
+            pause(self.work_dir, fixture, n)
+        result, calls = self._run_snapshot(fixture)
+        self.assertEqual(len(calls), 4, result.stderr)
+        query = calls[-1]["args"]
+        self.assertEqual(query[:2], ["api", "graphql"])
+        self.assertEqual([query[i+1] for i, arg in enumerate(query) if arg == "-F"],
+                         [f"n{n}={n}" for n in range(6, 14)])
+        reports = [r["spec_status"] for r in map(json.loads, result.stderr.splitlines()) if "spec_status" in r]
+        self.assertEqual({r["issue"]:r["status"] for r in reports}, {**dict.fromkeys(range(6,14),"approved"),14:"unknown"})
 
     def test_snapshot_detects_change_when_only_issue_101_changes_and_two_phase_persist(self) -> None:
         state_path = self.work_dir / "nested-state" / "state.json"
@@ -780,6 +867,7 @@ class MonitorPassTests(DispatchFixture, unittest.TestCase):
         db.close()
         config = self.repo / "factory/config.local.json"
         config.write_text(json.dumps({**json.loads(config.read_text()), "usage": {"session_db_path": str(self.db)}}))
+        self.capture = self.code["compute_snapshot"]
         self.code.update(factory=self.factory, compute_snapshot=self.snapshot)
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -787,6 +875,9 @@ class MonitorPassTests(DispatchFixture, unittest.TestCase):
         popen = subprocess.Popen
 
         def offline(cmd, **kwargs):
+            if cmd[:2] == [sys.executable, self.repo/"factory/bin/github"]:
+                self.assertEqual(cmd[2:], ["--repo", self.repo, "request-spec-signoff", JOB, "--dry-run"])
+                return popen([sys.executable, ROOT/"factory/bin/github", *cmd[2:]], **kwargs)
             if cmd[0] == sys.executable:
                 self.assertEqual(cmd[1:], [self.repo / "factory/bin/dispatch", "--owner-only", "--limit", "1"])
                 self.calls.append("dispatch")
@@ -873,6 +964,160 @@ class MonitorPassTests(DispatchFixture, unittest.TestCase):
 
     def tick(self, mode="once"):
         self.code["monitor_pass"](self.repo, mode, self.foreman)
+
+    def paused(self):
+        self.fixture = build_base_fixture(0, 0)
+        self.node = pause(self.repo, self.fixture)
+        self.events = self.node["timelineItems"]["nodes"]
+        self.issue = self.fixture["issues"][0]
+        self.response = lambda: json.dumps(self.fixture["evidence"])
+        (self.repo/"tickets.json").write_text("[]")
+
+        def run(cmd):
+            if cmd[0] == "git":
+                self.assertIn("ls-remote", cmd)
+                return "\n".join(self.fixture["remote_claims"])
+            if cmd[:3] == ["gh", "api", "graphql"]:
+                self.calls.append("evidence")
+                return self.response()
+            self.assertEqual(cmd[:4], ["gh", "api", "--paginate", "--slurp"])
+            return json.dumps([self.fixture["issues"] if "/issues?" in cmd[-1] else []])
+
+        self.code["compute_snapshot"] = lambda repo: self.capture(repo, run)
+
+    def reports(self, tick=False):
+        with contextlib.redirect_stderr(io.StringIO()) as output:
+            if tick:
+                self.tick()
+            else:
+                self.code["compute_snapshot"](self.repo)
+        records = list(map(json.loads, output.getvalue().splitlines()))
+        self.assertEqual(len(records), 2, records)
+        return {k:v for record in records for k,v in record.items()}
+
+    def test_spec_status_repeat_pass(self):
+        self.paused()
+        dispatch = self.jobs/".dispatch"
+        dispatch.mkdir()
+        (dispatch/"scan.lock").touch()
+
+        def evidence():
+            return ({p:p.read_bytes() for p in self.jobs.rglob("*") if p.is_file() and "pr-monitor" not in p.parts},
+                    self.git(self.origin, "show-ref"), self.git(self.repo, "worktree", "list"))
+        before = evidence()
+        first = self.reports(True)
+        self.assertEqual(first["spec_status"]["status"], "approved")
+        self.assertEqual(self.reports(True), first)
+        self.events.append(dict(self.events[-1], __typename="UnlabeledEvent", createdAt="2026-12-13T15:00:00Z"))
+        self.issue["labels"].clear()
+        self.assertEqual(self.reports(True)["spec_status"]["status"], "unknown")
+        self.assertEqual(self.calls.count("evidence"), 3)
+        self.assertEqual(self.calls.count("triage"), 2)
+        self.assertEqual(self.calls.count("dispatch"), 3)
+        self.assertFalse(set(self.calls) & {"prompt-guard","intake","build","POST","create-pr"})
+        self.assertEqual(evidence(), before)
+
+    def test_spec_status_evidence(self):
+        self.paused()
+        request, add = self.events
+        reply = dict(request, body="approve spec", createdAt=add["createdAt"], author={"login":"TeodorDjelic"})
+        for events, present, expected in [
+            ([request], False, "awaiting_owner"), ([request, reply], False, "approved"),
+            ([request, dict(reply, author=add["actor"])], False, "approved"),
+            ([request, dict(add, actor=reply["author"])], True, "approved"),
+            ([request, dict(reply, body="> approve spec")], False, "unknown"),
+            ([request, dict(reply, author={"login":"other"})], False, "unknown"),
+            ([request, dict(reply, lastEditedAt=reply["createdAt"])], False, "unknown"),
+            ([request, dict(add, actor={"login":"other"})], True, "unknown"),
+            ([dict(add, createdAt="2026-12-12T22:24:00Z"), request], True, "unknown"),
+            ([request, add, dict(add, __typename="UnlabeledEvent", createdAt="2026-12-13T15:00:00Z"),
+              dict(add, createdAt="2026-12-13T16:00:00Z", actor={"login":"other"})], True, "unknown"),
+            ([dict(request, author={"login":"other"}), add], True, "unknown"),
+            ([dict(request, lastEditedAt=add["createdAt"]), add], True, "unknown"),
+            ([request, dict(add, createdAt=request["createdAt"])], True, "unknown"),
+            ([dict(request, createdAt="2026-12-11T01:00:00Z"), add], True, "unknown"),
+            ([dict(request, body=request["body"]+"!"), add], True, "unknown"),
+            ([request, request, add], True, "unknown"), ([request], True, "unknown"),
+            ([request, add], False, "unknown"),
+            ([request, add, dict(reply, body="revise", createdAt="2026-12-13T17:00:00Z")], True, "unknown"),
+        ]:
+            with self.subTest(expected=expected, events=events):
+                self.events[:] = events
+                self.issue["comments"] = sum(e["__typename"] == "IssueComment" for e in events)
+                self.issue["labels"][:] = [add["label"]] if present else []
+                report = self.reports()["spec_status"]
+                self.assertEqual(report["status"], expected)
+                self.assertIn({"unknown":"Hold", "approved":WORKER, "awaiting_owner":"@TeodorDjelic"}[expected],
+                              report["next_action"])
+        self.events[:] = [request, add]
+        self.issue["comments"] = 1
+        for obj, change in [(self.node, {"number":91}), (self.node, {"state":"CLOSED"}),
+                            (self.node["timelineItems"]["pageInfo"], {"hasNextPage":True}),
+                            (self.issue, {"user":{"login":"other"}}), (self.issue, {"labels":[]})]:
+            with mock.patch.dict(obj, change):
+                self.assertEqual(self.reports()["spec_status"]["status"], "unknown")
+        for failure in ("bad", '{"errors":[{}]}', subprocess.TimeoutExpired("gh", 20)):
+            with mock.patch.object(self, "response", side_effect=failure if isinstance(failure, Exception) else None,
+                                   return_value=failure):
+                self.assertEqual(self.reports()["spec_status"]["status"], "unknown")
+        self.assertEqual(self.reports()["spec_status"]["status"], "approved")
+        path = self.jobs/JOB/"job.json"
+        data = json.loads(path.read_text())
+        for change in ({"id":"wrong"}, {"issue":91}, {"claim":dict(data["claim"],owner="")}, {"external":True}):
+            path.write_text(json.dumps(dict(data, **change)))
+            self.assertEqual(self.reports()["spec_status"]["status"], "unknown")
+        path.write_text(json.dumps(data))
+        with mock.patch.dict(self.fixture, remote_claims=self.fixture["remote_claims"]*2):
+            self.assertIsNone(self.reports()["spec_status"]["worker"])
+        for claims in ([], ["f"*40+"\trefs/heads/factory-claims/issue-90"]):
+            with mock.patch.dict(self.fixture, remote_claims=claims):
+                self.assertIsNone(self.reports()["spec_status"]["worker"])
+        self.state.parent.mkdir()
+        self.state.write_text(json.dumps({"issues":{"90":{"external":True}}}))
+        self.assertEqual(self.reports()["spec_status"]["status"], "unknown")
+        self.state.unlink()
+
+        def revise():
+            (self.jobs/JOB/"spec.md").write_text("changed")
+            return json.dumps(self.fixture["evidence"])
+        self.response = revise
+        self.assertEqual(self.reports()["spec_status"]["status"], "unknown")
+        self.assertEqual(self.reports()["spec_status"]["status"], "unknown")
+
+    def test_spec_status_capacity(self):
+        self.paused()
+        import factory_lib
+        config = self.repo/"factory/config.local.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), concurrency=8,
+                                          parallel_worktrees={"enabled":True,"max_concurrent":8})))
+        trees = self.root/"trees"
+        for n in range(6):
+            directory = self.jobs/f"active-{n}"
+            directory.mkdir()
+            (directory/"job.json").write_text(json.dumps(dict(id=directory.name, stage="build",
+                issue=n+1, worktree=str(trees/directory.name))))
+        actual = [self.repo, trees/JOB, trees/"other", *(trees/f"active-{n}" for n in range(5))]
+        with mock.patch.object(factory_lib, "registered_worktrees", return_value=[{"worktree":str(p)} for p in actual]):
+            self.assertEqual(self.reports()["factory_capacity"], dict(active_count=6, max_concurrent=8,
+                occupied_worktrees=8, reserved_worktrees=1, worktree_limit=8, available_slots=0, blockers=["worktree"]))
+        self.configure(self.repo, [110])
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), concurrency=8,
+                                          parallel_worktrees={"enabled":True,"max_concurrent":6},
+                                          usage={"session_db_path":str(self.db)})))
+        self.assertEqual(self.reports(True)["factory_capacity"]["available_slots"], 0)
+        self.assertFalse((self.repo/"scans").exists())
+        self.assertNotIn("prompt-guard", self.calls)
+        for active, trees, available, blockers in [(6,8,0,["worktree"]), (8,7,0,["compute"]),
+                                                     (8,8,0,["compute","worktree"]), (6,7,1,[])]:
+            snapshot = dict(active_count=active, max_concurrent=8, occupied_worktrees=[JOB,*range(trees-1)],
+                            reserved_worktrees=[0], worktree_limit=8, available_slots=available)
+            with mock.patch.object(factory_lib, "capacity_snapshot", return_value=snapshot) as read:
+                report = self.reports()["factory_capacity"]
+                read.assert_called_once()
+                self.assertEqual(report, dict(active_count=active, max_concurrent=8, occupied_worktrees=trees,
+                    reserved_worktrees=1, worktree_limit=8, available_slots=available, blockers=blockers))
+        with mock.patch.object(factory_lib, "capacity_snapshot", side_effect=OSError):
+            self.assertEqual(self.reports()["factory_capacity"]["status"], "unknown")
 
     def test_modes_converge_after_pr_work_without_idle_agents(self):
         (self.repo / "tickets.json").write_text("[]")
