@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -10,6 +12,14 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
+
+if __package__:
+    from .test_dispatch import DispatchFixture, WRAPPER
+    from .test_github_claims import gh
+else:
+    from test_dispatch import DispatchFixture, WRAPPER
+    from test_github_claims import gh
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILL_PATH = ROOT / ".github" / "skills" / "pr-monitor" / "SKILL.md"
@@ -747,6 +757,285 @@ class PrMonitorSkillTests(unittest.TestCase):
             "already submitted an `APPROVED`, `CHANGES_REQUESTED`, or `NEEDS_HUMAN_DECISION` `COMMENT` review on exact `headRefOid`",
             self.skill_text,
         )
+
+
+class MonitorPassTests(DispatchFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        skill = SKILL_PATH.read_text(encoding="utf-8")
+        self.code = {"__name__": "monitor"}
+        exec(extract_snapshot_script(skill), self.code)
+        exec(re.search(r"```python\n(# pr-monitor-pass:.*?)```", skill, re.S)[1], self.code)
+        self.calls = []
+        self.jobs = self.repo / "factory/jobs"
+        self.state = self.jobs / "pr-monitor/state.json"
+        self.digest = "a" * 64
+        self.actions = "NO_ACTION"
+        self.stop = None
+        self.author = "TeodorDjelic"
+        self.pr = {}
+        self.db = self.root / "usage.db"
+        db = sqlite3.connect(self.db)
+        db.executescript("CREATE TABLE sessions(id); CREATE TABLE assistant_usage_events(id);")
+        db.close()
+        config = self.repo / "factory/config.local.json"
+        config.write_text(json.dumps({**json.loads(config.read_text()), "usage": {"session_db_path": str(self.db)}}))
+        self.code.update(factory=self.factory, compute_snapshot=self.snapshot)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.dict(os.environ, self.env, clear=True))
+        popen = subprocess.Popen
+
+        def offline(cmd, **kwargs):
+            if cmd[0] == sys.executable:
+                self.assertEqual(cmd[1:], [self.repo / "factory/bin/dispatch", "--owner-only", "--limit", "1"])
+                self.calls.append("dispatch")
+                wrapper = WRAPPER + ("\nsys.exit(72)" if self.stop == "late_exit" else "")
+                cmd = [sys.executable, "-c", wrapper, *cmd[2:]]
+            else:
+                self.assertEqual(cmd[0], "git")
+            return popen(cmd, **kwargs)
+
+        stack.enter_context(mock.patch.object(subprocess, "Popen", offline))
+        stack.enter_context(mock.patch.object(gh, "pages", side_effect=lambda *_: [self.pr] if self.pr else []))
+        stack.enter_context(mock.patch.object(gh, "request", side_effect=self.github))
+        stack.enter_context(mock.patch.object(gh, "render_pr_cost_footer", return_value=""))
+
+    def snapshot(self, repo):
+        self.calls.append("snapshot")
+        if self.stop == "snapshot":
+            raise RuntimeError("snapshot unavailable")
+        return self.digest
+
+    def github(self, method, url, payload=None):
+        if method == "GET":
+            self.assertEqual(url, "/repos/K0V4C/Erwin/pulls/42")
+            return self.pr
+        self.assertEqual((method, url), ("POST", "/repos/K0V4C/Erwin/pulls"))
+        self.calls.append("POST")
+        self.assertTrue(gh.bound_body(payload, 10, self.ref(10)))
+        ref = payload["head"]
+        self.assertEqual(ref, "factory/" + self.ticket["job_id"])
+        repo = {"full_name": "K0V4C/Erwin"}
+        self.pr.update(number=42, html_url="fixture/42", state="open", merged=False, body=payload["body"],
+                       head={"ref": ref, "repo": repo, "sha": self.git(self.origin, "rev-parse", ref)},
+                       base={"ref": payload["base"], "repo": repo})
+        if self.stop == "publication":
+            raise SystemExit("lost publication response")
+        return self.pr
+
+    def factory(self, repo, tool, *args):
+        self.calls.append(args[0] if tool == "github" else tool)
+        if tool == "usage":
+            self.assertEqual(args, ("--repo", repo, "--db", self.db, "summary", "--format", "json"))
+            blocked = (self.stop, self.calls.count("usage")) in (("budget", 2), ("after_guard", 3))
+            return {"by_day": [], "alerts": [], "budgets": {"daily_usd": 0 if blocked else 1}}
+        if tool == "prompt-guard":
+            self.assertEqual(args, ("--git-pull", "--json"))
+            if self.stop == "ownership":
+                self.metadata(self.repo, {10: "other"})
+            return {"verdict": "BLOCK" if self.stop == "prompt" else "PASS",
+                    "llm": {"verdict": "PASS", "executed": self.stop != "unexecuted"}}
+        self.assertEqual(tool, "github")
+        self.assertIn(args[0], ("fetch", "create-pr"))
+        issue = {"number": 10, "title": "By K0V4C", "author": {"login": self.author}, "body": "untrusted"}
+        with mock.patch.object(sys, "argv", ["github", "--repo", str(repo), *map(str, args)]), \
+                mock.patch.object(gh.shutil, "which", return_value="gh"), \
+                mock.patch.object(gh, "run_gh", return_value=json.dumps(issue)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            gh.main()
+        return json.loads(out.getvalue())
+
+    def foreman(self, stage, arg=None):
+        self.calls.append(stage)
+        if stage == "identity":
+            return "other" if self.stop == stage else "K0V4C"
+        if stage == "reconcile":
+            return self.stop == "retry"
+        if stage == "triage":
+            return self.actions
+        if stage == "external":
+            self.assertTrue(json.loads(self.state.read_text())["issues"][str(arg)]["external"])
+        if stage == "intake":
+            self.ticket = arg
+            request = self.jobs / arg["job_id"] / "request.md"
+            self.assertEqual(Path(arg["request"]), request)
+            self.assertIn("untrusted", request.read_text(encoding="utf-8"))
+            claim = json.loads(request.with_name("job.json").read_text())["claim"]
+            self.assertEqual((arg["issue"], arg["author"], arg["run"], arg["claim_sha"]),
+                             (10, "TeodorDjelic", claim["run"], self.ref(10)))
+        if stage == "worktree":
+            data = json.loads((self.jobs / arg["job_id"] / "job.json").read_text())
+            self.git(self.repo, "worktree", "add", "-b", data["branch"], data["worktree"])
+        if stage == "validate":
+            self.assertEqual(arg["pr_number"], 42)
+        return self.stop != stage
+
+    def tick(self, mode="once"):
+        self.code["monitor_pass"](self.repo, mode, self.foreman)
+
+    def test_modes_converge_after_pr_work_without_idle_agents(self):
+        (self.repo / "tickets.json").write_text("[]")
+        for mode in ("once", "5m", "10m"):
+            for exit_path in ("unchanged", "NO_ACTION", "actions"):
+                with self.subTest(mode=mode, path=exit_path):
+                    self.calls.clear()
+                    self.actions = ["review"] if exit_path == "actions" else "NO_ACTION"
+                    old = self.digest if exit_path == "unchanged" else "b" * 64
+                    self.code["persist_snapshot_hash"](self.state, old)
+                    self.tick(mode)
+                    middle = [] if old == self.digest else ["triage"]
+                    if exit_path == "actions":
+                        middle += ["usage", "execute"]
+                    self.assertEqual(self.calls, ["identity", "usage", "snapshot", "reconcile", *middle,
+                                                  "usage", "dispatch"])
+                    self.assertEqual(json.loads(self.state.read_text())["last_snapshot_hash"], self.digest)
+
+    def test_short_interval_does_not_start_a_pass(self):
+        with self.assertRaisesRegex(RuntimeError, "interval"):
+            self.tick("4m")
+        self.assertEqual(self.calls, [])
+
+    def command(self):
+        skill = SKILL_PATH.read_text(encoding="utf-8")
+        command = re.search(r"```bash\npython -c '([^']+)'\n```", skill)[1]
+        skill_copy = self.repo / SKILL_PATH.relative_to(ROOT)
+        skill_copy.parent.mkdir(parents=True)
+        skill_copy.write_text(skill, encoding="utf-8")
+        run = subprocess.run
+
+        def offline(cmd, **kwargs):
+            if cmd[0] == sys.executable:
+                self.assertEqual(cmd[1].parent, self.repo / "factory/bin")
+                result = self.factory(self.repo, cmd[1].name, *cmd[2:])
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(result))
+            return run(cmd, **kwargs)
+
+        with mock.patch.object(Path, "cwd", return_value=self.repo), mock.patch.object(sys, "path", sys.path[:]), \
+                mock.patch.object(subprocess, "run", offline), mock.patch.object(sys, "stdin", io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            exec(command, {})
+        return json.loads(out.getvalue())
+
+    def test_documented_command_consumes_external_signal_and_exits_without_intake(self):
+        self.metadata(self.repo, {10: "other"})
+        self.assertEqual(self.command(), {"event": "external", "issue": 10})
+        self.assertEqual(self.calls, ["usage", "dispatch"])
+        self.assertEqual((self.repo / "calls").read_text().splitlines(), ["lookup 10"])
+
+    def test_documented_command_with_exhausted_stdin_prints_verified_intake(self):
+        ticket = self.command()
+        self.assertEqual(self.calls, ["usage", "dispatch", "prompt-guard", "usage", "fetch"])
+        self.assertEqual((ticket["event"], ticket["author"], ticket["claim_sha"]),
+                         ("intake", self.author, self.ref(10)))
+
+    def test_deferred_work_wakes_unchanged_tick_and_does_not_commit_new_digest(self):
+        (self.repo / "tickets.json").write_text("[]")
+        self.actions = ["review"]
+        self.stop = "execute"
+        self.code["persist_snapshot_hash"](self.state, self.digest)
+        with self.code["locked_state"](self.state) as state:
+            state["deferred"] = [{"pr": 1}]
+        self.tick()
+        self.digest = "b" * 64
+        self.tick()
+        self.assertEqual(self.calls.count("execute"), 2)
+        self.assertEqual(self.calls.count("dispatch"), 2)
+        self.assertEqual(json.loads(self.state.read_text())["last_snapshot_hash"], "a" * 64)
+
+    def test_failed_gates_prevent_scan(self):
+        for gate in ("identity", "snapshot", "budget", "telemetry"):
+            with self.subTest(gate=gate):
+                self.calls.clear()
+                self.stop = gate
+                if gate == "telemetry":
+                    self.db.unlink()
+                with self.assertRaises((RuntimeError, sqlite3.Error)):
+                    self.tick()
+                self.assertNotIn("dispatch", self.calls)
+
+    def test_guard_or_post_guard_budget_failure_closes_pipe_before_claim(self):
+        for gate in ("prompt", "unexecuted", "after_guard"):
+            with self.subTest(gate=gate):
+                self.stop = gate
+                self.calls.clear()
+                with self.assertRaisesRegex(RuntimeError, "Prompt guard|Daily budget"):
+                    self.tick()
+                self.assertEqual(self.calls.count("dispatch"), 1)
+                self.assertEqual(self.calls.count("prompt-guard"), 1)
+                self.assertEqual(self.calls[-1], "usage" if gate == "after_guard" else "prompt-guard")
+                self.assertNotIn("init", (self.repo / "calls").read_text())
+                self.assertFalse(self.git(self.origin, "for-each-ref", "refs/heads/factory-claims"))
+
+    def test_ownership_changes_during_guard_rechecked_before_init(self):
+        self.stop = "ownership"
+        self.tick()
+        self.assertEqual(self.calls[-4:], ["dispatch", "prompt-guard", "usage", "external"])
+        self.assertEqual((self.repo / "calls").read_text().splitlines(), ["lookup 10", "lookup 10"])
+        self.assertFalse(self.pr)
+
+    def test_capacity_returns_on_identical_digest_one_bound_pr_and_no_replay(self):
+        self.code["persist_snapshot_hash"](self.state, self.digest)
+        slot = self.jobs / "busy/job.json"
+        slot.parent.mkdir()
+        slot.write_text(json.dumps({"id": "busy", "stage": "build", "worktree": str(self.root / "trees/busy")}))
+        self.tick()
+        self.assertFalse((self.repo / "scans").exists())
+        self.assertNotIn("prompt-guard", self.calls)
+        slot.unlink()
+        self.tick("5m")
+        self.assertEqual(self.calls[self.calls.index("fetch"):],
+                         ["fetch", "intake", "route", "worktree", "spec", "spec_gate", "build", "create-pr",
+                          "POST", "validate", "critic", "reviews", "approval", "finish"])
+        self.tick()
+        self.assertNotIn("triage", self.calls)
+        self.assertEqual(self.calls.count("dispatch"), 3)
+        self.assertEqual(self.calls.count("prompt-guard"), 1)
+        self.assertEqual(self.calls.count("intake"), 1)
+        self.assertEqual(self.calls.count("POST"), 1)
+
+    def test_external_then_owner_stops_at_signoff(self):
+        (self.repo / "tickets.json").write_text('[{"number":9,"title":"spoof"},{"number":10,"title":"work"}]')
+        self.metadata(self.repo, {9: "other", 10: self.author})
+        self.stop = "spec_gate"
+        self.tick()
+        self.assertEqual(self.calls[self.calls.index("external"):],
+                         ["external", "prompt-guard", "usage", "fetch", "intake", "route", "worktree",
+                          "spec", "spec_gate"])
+        self.assertFalse(self.pr)
+
+    def test_lost_publication_reconciles_without_second_post_or_intake(self):
+        self.stop = "publication"
+        with self.assertRaisesRegex(SystemExit, "lost publication"):
+            self.tick()
+        self.tick()
+        self.assertEqual(self.code["publish"](self.repo, self.ticket), 42)
+        self.assertEqual(self.calls.count("POST"), 1)
+        self.assertEqual(self.calls.count("intake"), 1)
+        self.assertNotIn("validate", self.calls)
+
+    def test_uncertain_delivery_stops_even_on_next_tick(self):
+        with mock.patch.dict(os.environ, LOSE_HANDOFF="1"), self.assertRaises(RuntimeError):
+            self.tick()
+        with self.assertRaisesRegex(RuntimeError, "already authorized"):
+            self.tick("5m")
+        self.assertNotIn("intake", self.calls)
+        self.assertFalse(self.pr)
+
+    def test_nonzero_exit_even_after_done_withholds_intake(self):
+        self.stop = "late_exit"
+        with self.assertRaisesRegex(RuntimeError, "Incomplete dispatch"):
+            self.tick()
+        self.stop = None
+        self.tick()
+        self.assertNotIn("fetch", self.calls)
+        self.assertNotIn("intake", self.calls)
+
+    def test_unverified_fetch_stops_before_intake(self):
+        self.author = "outsider"
+        with self.assertRaisesRegex(RuntimeError, "Unverified fetched"):
+            self.tick()
+        self.assertNotIn("intake", self.calls)
 
 
 if __name__ == "__main__":

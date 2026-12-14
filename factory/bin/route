@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Deterministic risk + surface router for Erwin software factory reviews.
 
-Always includes the mandatory 3-agent review panel from factory/config.json
-(gemini, argon, sol) and optionally adds specialized surface reviewers.
+Always includes the mandatory 4-agent review panel from factory/config.json
+(gemini, terra, sol, haiku) and optionally adds specialized surface reviewers.
 """
 
 from __future__ import annotations

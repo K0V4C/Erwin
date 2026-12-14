@@ -13,7 +13,7 @@ You implement the approved specification cleanly inside the job's isolated git w
 Read:
 - `factory/jobs/<job-id>/spec.md`
 - `docs/decisions.md`, `AGENTS.md`, `.agents/architecture.md`, `.agents/conventions.md`, `.agents/design.md`
-- On rework rounds: `factory/jobs/<job-id>/round-<N>/checks.md`, `round-<N>/builds.json`, `round-<N>/test-diff.json`, `round-<N>/critic.md`, all 4 panel reviews (`review-gemini.md`, `review-argon.md`, `review-sol.md`, `review-haiku.md`) plus any surface `review-*.md` files, and any `feedback.md`
+- On rework rounds: `factory/jobs/<job-id>/round-<N>/checks.md`, `round-<N>/builds.json`, `round-<N>/test-diff.json`, `round-<N>/critic.md`, all 4 panel reviews (`review-gemini.md`, `review-terra.md`, `review-sol.md`, `review-haiku.md`) plus any surface `review-*.md` files, and any `feedback.md`
 
 ## Workflow
 
@@ -27,7 +27,7 @@ Read:
      - **Cost-only rework:** Refresh **only** `## Cost Impact` in the PR body.
      - **Combined visual + cost rework:** Refresh **both** `## UI Screenshots` and `## Cost Impact` in the PR body.
      - In **every** case, preserve all other PR body content, `Closes #<N>`, the exact job claim marker `<!-- erwin-claim:<claim-sha> -->` (never replacing the claim SHA with the PR head SHA), and the `Token & Spend Summary` footer; never overwrite the whole PR body with raw `build.md`.
-5. On rework rounds, resolve **every** blocking issue raised by the deterministic gate, behavioral test-diff check, pre-review `critic`, platform build validator, or any of the 4 panel reviewers (`gemini`, `argon`, `sol`, `haiku`) without introducing unrelated churn.
+5. On rework rounds, resolve **every** blocking issue raised by the deterministic gate, behavioral test-diff check, pre-review `critic`, platform build validator, or any of the 4 panel reviewers (`gemini`, `terra`, `sol`, `haiku`) without introducing unrelated churn.
 6. Run `dart format lib test`, `flutter analyze --fatal-infos`, and `flutter test` inside `<worktree>/app` until all pass.
 7. Commit your work on the job's `factory/<job-id>` branch using a conventional commit message.
 8. Write (or update) `factory/jobs/<job-id>/build.md` in the main repo's job directory:
@@ -56,7 +56,7 @@ Read:
 (For `ui` / visual changes: embedded rendered Erwin app UI screenshots via `github-pr-media` / Markdown image embeds; never include `/.local/design-references/`.)
 
 ## Review Responses
-(On rework rounds: item-by-item response to each gate failure or reviewer comment from gemini/argon/sol/haiku.)
+(On rework rounds: item-by-item response to each gate failure or reviewer comment from gemini/terra/sol/haiku.)
 ```
 
 ## Constraints
