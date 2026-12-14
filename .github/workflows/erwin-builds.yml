@@ -193,19 +193,23 @@ jobs:
     if: always()
     steps:
       - name: Verify all platform builds succeeded
-        if: always()
+        if: ${{ !cancelled() }}
         shell: bash
         env:
-          WORKFLOW_CANCELLED: ${{ cancelled() }}
           EVENT_NAME: ${{ github.event_name }}
           DETECT_RESULT: ${{ needs.detect-changes.result }}
           RUN_BUILDS: ${{ needs.detect-changes.outputs.run_builds }}
           BUILD_RESULT: ${{ needs.build.result }}
         run: |
-          [[ "${WORKFLOW_CANCELLED:-}" == false ]] || exit 1
           expected=success
           if [[ "$EVENT_NAME" == pull_request && "$DETECT_RESULT" == success && "$RUN_BUILDS" == false ]]; then
             expected=skipped
           fi
           echo "Expected matrix result: $expected; actual: $BUILD_RESULT"
           [[ "$BUILD_RESULT" == "$expected" ]]
+
+      - name: Fail on workflow cancellation
+        if: cancelled()
+        shell: bash
+        run: |
+          exit 1

@@ -73,7 +73,7 @@ class TestErwinBuildsWorkflowSecurity(unittest.TestCase):
         for stage in (detect, aggregate):
             self.assertIn("runs-on: ubuntu-latest\n    timeout-minutes: 5", stage)
             self.assertIn("EVENT_NAME: ${{ github.event_name }}", stage)
-            self.assertEqual(len(scripts(stage)), 1)
+        self.assertEqual(len(scripts(detect)), 1)
         self.assertIn("name: Detect changed paths", detect)
         self.assertIn("fetch-depth: 0", detect)
         self.assertIn("run_builds: ${{ steps.classify.outputs.run_builds }}", detect)
@@ -85,7 +85,9 @@ class TestErwinBuildsWorkflowSecurity(unittest.TestCase):
                          + [("ios", "macos-latest"), ("macos", "macos-latest"), ("windows", "windows-latest")])
         self.assertIn("name: All platform builds\n", aggregate)
         self.assertIn("needs: [detect-changes, build]\n    if: always()", aggregate)
-        self.assertIn("WORKFLOW_CANCELLED: ${{ cancelled() }}", aggregate)
+        self.assertEqual(re.findall(r"^        if: (.*)$", aggregate, re.M),
+                         ["${{ !cancelled() }}", "cancelled()"])
+        self.assertEqual(aggregate.count("cancelled()"), 2)
         for key, ref in (("DETECT_RESULT", "detect-changes.result"),
                          ("RUN_BUILDS", "detect-changes.outputs.run_builds"), ("BUILD_RESULT", "build.result")):
             self.assertIn(key + ": ${{ needs." + ref + " }}", aggregate)
@@ -198,19 +200,20 @@ class TestErwinBuildsFastPathExecution(unittest.TestCase):
                    r"needs\.detect-changes\.result == '(\w+)' && "
                    r"needs\.detect-changes\.outputs\.run_builds == '(\w+)'\)")
         literals = re.fullmatch(pattern, condition).groups()
-        script = scripts(stages["all-platform-builds"])[0]
+        verify, reject = scripts(stages["all-platform-builds"])
         for event, detect, output in itertools.product(("pull_request", "workflow_dispatch"),
                                                        ("success", "failure", "cancelled", "skipped"),
                                                        ("false", "true", "")):
             inputs = (event, detect, output)
             skip = inputs == ("pull_request", "success", "false")
             for cancelled in (True, False):
+                script = reject if cancelled else verify
                 run = not cancelled and inputs != literals
                 self.assertEqual(run, not cancelled and not skip)
                 for result in ("success", "skipped", "failure", "cancelled"):
                     with self.subTest(inputs=inputs, result=result, cancelled=cancelled):
                         env = dict(ENV, EVENT_NAME=event, DETECT_RESULT=detect, RUN_BUILDS=output,
-                                   BUILD_RESULT=result, WORKFLOW_CANCELLED=str(cancelled).lower())
+                                   BUILD_RESULT=result)
                         proc = subprocess.run([BASH, "-c", script], env=env, capture_output=True, cwd=self.repo)
                         passed = not cancelled and result == ("skipped" if skip else "success")
                         self.assertEqual(proc.returncode, 0 if passed else 1)
