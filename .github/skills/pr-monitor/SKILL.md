@@ -116,6 +116,7 @@ Enforce these bounds across every tick:
    #   Persist: python3 - --state-file <path> --write-digest <64-hex-sha256>
    import errno, hashlib, json, os, re, subprocess, sys, tempfile, time
    from contextlib import contextmanager
+   from datetime import datetime
    from pathlib import Path
 
    OWNER, REPO = "K0V4C", "Erwin"
@@ -129,10 +130,10 @@ Enforce these bounds across every tick:
            raise RuntimeError(f"invalid PR_MONITOR_{tool.upper()}_CMD override")
        return parsed
 
-   def _default_run(cmd):
+   def _default_run(cmd, timeout=None):
        full_cmd = [*_cmd_prefix(cmd[0]), *cmd[1:]]
        return subprocess.run(
-           full_cmd, check=True, capture_output=True, text=True, encoding="utf-8"
+           full_cmd, check=True, capture_output=True, text=True, encoding="utf-8", timeout=timeout
        ).stdout
 
    Q_PR_META = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
@@ -161,8 +162,268 @@ Enforce these bounds across every tick:
      }}}}
    }}"""
 
+   def diagnostic(key, value):
+       print(json.dumps({key: value}), file=sys.stderr)
+
+   def capacity(repo, cfg, paused):
+       try:
+           from factory_lib import capacity_lock, capacity_snapshot
+           with capacity_lock(repo):
+               snap = capacity_snapshot(repo, cfg)
+           counts = {k: snap[k] for k in ("active_count", "max_concurrent", "worktree_limit", "available_slots")}
+           for key in ("occupied_worktrees", "reserved_worktrees"):
+               counts[key] = len(snap[key])
+           blockers = []
+           if counts["active_count"] >= counts["max_concurrent"]:
+               blockers.append("compute")
+           if counts["occupied_worktrees"] >= counts["worktree_limit"]:
+               blockers.append("worktree")
+           if paused or not counts["available_slots"]:
+               diagnostic("factory_capacity", dict(counts, blockers=blockers))
+       except (Exception, SystemExit):
+           diagnostic("factory_capacity", {"status":"unknown", "reason":"capacity unavailable"})
+
+   def spec_batch(numbers, runner):
+       variables = ",".join(f"$n{n}:Int!" for n in numbers)
+       fields = " ".join(f"i{n}:issue(number:$n{n}){{...Evidence}}" for n in numbers)
+       query = ('query(' + variables + '){repository(owner:"K0V4C",name:"Erwin"){nameWithOwner ' + fields + '}}' +
+           """fragment Evidence on Issue {
+             number state updatedAt author{login}
+             labels(first:100){pageInfo{hasNextPage} nodes{name}}
+             timelineItems(first:100,itemTypes:[ISSUE_COMMENT,LABELED_EVENT,UNLABELED_EVENT]){
+               pageInfo{hasNextPage} nodes{__typename
+                 ... on IssueComment{author{login} createdAt body lastEditedAt}
+                 ... on LabeledEvent{actor{login} createdAt label{name}}
+                 ... on UnlabeledEvent{actor{login} createdAt label{name}}
+               }
+             }
+           }""")
+       cmd = ["gh", "api", "graphql", "-f", "query=" + query]
+       for n in numbers:
+           cmd.extend(["-F", f"n{n}={n}"])
+       response = json.loads(runner(cmd, timeout=30) if runner is _default_run else runner(cmd))
+       repo = response["data"]["repository"]
+       if "errors" in response or repo["nameWithOwner"] != "K0V4C/Erwin":
+           raise ValueError
+       return repo
+
+   def complete(connection):
+       nodes = connection["nodes"]
+       if connection["pageInfo"]["hasNextPage"] is not False or not isinstance(nodes, list) or len(nodes) > 100:
+           raise ValueError
+       return nodes
+
+   def instant(value):
+       if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", value):
+           raise ValueError
+       stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+       return stamp
+
+   def decision(issue, node, owners, label, paused, message):
+       labels = sorted(item["name"] for item in complete(node["labels"]))
+       if (type(node["number"]) is not int or node["number"] != issue["number"] or node["state"] != "OPEN"
+               or not all(isinstance(name, str) and name.strip() for name in labels)
+               or node["author"]["login"] != issue["author"] or node["updatedAt"] != issue["updated_at"]
+               or labels != issue["labels"] or len(set(labels)) != len(labels)):
+           return "unknown", "issue snapshots disagree"
+       updated = instant(node["updatedAt"])
+       comments = 0
+       requested = replied = applied = False
+       previous = None
+       for event in complete(node["timelineItems"]):
+           kind = event["__typename"]
+           at = instant(event["createdAt"])
+           if at > updated or (previous and at < previous):
+               return "unknown", "inconsistent timeline"
+           if kind == "IssueComment":
+               comments += 1
+               body = event["body"]
+               login = event["author"]["login"]
+               if (not isinstance(body, str) or not body.strip() or not isinstance(login, str)
+                       or not login.strip() or event["lastEditedAt"] is not None):
+                   return "unknown", "edited or unverifiable comment"
+               if body == message:
+                   if requested or login not in owners or at <= paused:
+                       return "unknown", "duplicate, unauthorized or stale request"
+                   if applied:
+                       return "unknown", "label predates request"
+                   requested = True
+               elif requested:
+                   if login not in owners or body.strip().lower() != "approve spec":
+                       return "unknown", "possible revision or unauthorized reply"
+                   replied = True
+           elif kind in ("LabeledEvent", "UnlabeledEvent"):
+               login = event["actor"]["login"]
+               name = event["label"]["name"]
+               if not isinstance(login, str) or not login.strip() or not isinstance(name, str) or not name.strip():
+                   raise ValueError
+               if name != label:
+                   continue
+               adding = kind == "LabeledEvent"
+               if adding == applied or (requested and (not adding or login not in owners)):
+                   return "unknown", "revoked, conflicting or unauthorized label"
+               applied = adding
+           else:
+               raise ValueError
+           if requested and at == previous:
+               return "unknown", "ambiguous event order"
+           previous = at
+       if not requested or type(issue["comments"]) is not int or comments != issue["comments"] or applied != (label in labels):
+           return "unknown", "request or history not confirmed"
+       if applied or replied:
+           return "approved", "owner approval by " + ("label" if applied else "reply")
+       return "awaiting_owner", "current request without a decision"
+
+   def local_evidence(repo, directory, job, cfg, claims):
+       import issue_claim
+       n = job["issue"]
+       ref = issue_claim.claim_ref(n)
+       if job["id"] != directory.name or job.get("repo", cfg["repo"]) != cfg["repo"]:
+           raise ValueError
+       files = {name: directory/name for name in ("job.json", "spec.md", "github-effects.json", "intake.md", "risk.json")}
+       files["journal"] = issue_claim.journal(repo, directory.name)
+       if any(path.resolve() != path for path in files.values()):
+           raise ValueError
+       claim = issue_claim.job_record(repo, cfg, job)
+       observed = [line.split() for line in claims if ref in line.split()]
+       if (claim["job"] != job["id"] or claim["phase"] != "acquired" or type(claim["issue"]) is not int
+               or type(job["claim"]["issue"]) is not int
+               or claim["ref"] != ref or not issue_claim.OID.fullmatch(claim["sha"])
+               or not all(re.fullmatch("[a-f0-9]{32}", claim[k]) for k in ("owner","run"))
+               or observed != [[claim["sha"], ref]]):
+           raise ValueError
+       contents = {name: p.read_text(encoding="utf-8") if p.exists() else "" for name,p in files.items()}
+       if json.loads(contents["job.json"]) != job or json.loads(contents["journal"]) != claim:
+           raise ValueError
+       return contents
+
+   def posted_request(repo, job, contents):
+       cmd = [sys.executable, repo/"factory/bin/github", "--repo", repo, "request-spec-signoff", job["id"], "--dry-run"]
+       result = subprocess.run(cmd, check=True, capture_output=True, encoding="utf-8", timeout=10)
+       body = json.loads(result.stdout)["comment_body"]
+       key = hashlib.sha256(json.dumps([job["claim"]["sha"], job["issue"], body]).encode()).hexdigest()
+       nonce = json.loads(contents["github-effects.json"])["comment " + key]
+       if not re.fullmatch("[a-f0-9]{32}", nonce):
+           raise ValueError
+       return body + f"\n\n<!-- erwin:{nonce} -->"
+
+   def report_pauses(repo, issues, claims, runner):
+       root = repo/"factory/jobs"
+       reports, candidates = [], {}
+       owners = ["K0V4C", "TeodorDjelic"]
+       cfg = None
+       try:
+           from factory_lib import load_config
+           config = load_config(repo)
+           names = [name.removeprefix("@") for name in config["escalation"]["owners"]]
+           label = config["spec_gate"]["approval_label"]
+           if (config["repo"] == "K0V4C/Erwin" and names and set(names) <= set(owners)
+                   and isinstance(label, str) and label.strip()):
+               cfg, owners = config, names
+       except (Exception, SystemExit):
+           pass
+       state = root/"pr-monitor/state.json"
+       try:
+           flags = {}
+           if state.resolve() != state:
+               raise ValueError
+           if state.exists():
+               flags = json.loads(state.read_text(encoding="utf-8")).get("issues", {})
+       except (OSError, ValueError, AttributeError):
+           flags = None
+       for path in sorted(root.glob("*/job.json")):
+           directory = path.parent
+           try:
+               if path.resolve() != path:
+                   continue
+               job = json.loads(path.read_text(encoding="utf-8"))
+               n = job.get("issue")
+               if job.get("stage") != "spec-approval" or n is None:
+                   continue
+           except (OSError, ValueError, AttributeError):
+               continue
+           report = dict(job_id=directory.name, issue=n if type(n) is int else None, worker=None,
+                         status="unknown", reason="snapshot unavailable" if claims is None else "claim or configuration unverifiable")
+           reports.append(report)
+           if not cfg or claims is None:
+               continue
+           try:
+               contents = local_evidence(repo, directory, job, cfg, claims)
+               report["worker"] = job["claim"]["owner"]
+               report["reason"] = "issue ownership or external hold"
+               issue, = [i for i in issues if type(i["number"]) is int and i["number"] == n]
+               prior = flags.get(str(n), {})
+               artifacts = contents["intake.md"] + "\n" + contents["risk.json"]
+               if (issue["author"] not in owners or any(prior.get(k) for k in ("external","labeled","owner_notified"))
+                       or job.get("external") or job.get("external_contributor")
+                       or {"suspicious","factory:needs-human","needs-human","factory:parked"} & set(issue["labels"])
+                       or re.search(r'external[-_ ]contribut|"external":\s*true', artifacts, re.I)):
+                   continue
+               report["reason"] = "current pause or request unverifiable"
+               entry = job["history"][-1]
+               if entry["stage"] != "spec-approval" or not contents["spec.md"].strip() or not contents["github-effects.json"]:
+                   continue
+               candidates[n] = (directory, job, contents, report, issue, instant(entry["at"]))
+           except (Exception, SystemExit):
+               continue
+       if cfg:
+           capacity(repo, cfg, reports)
+       else:
+           diagnostic("factory_capacity", {"status":"unknown", "reason":"configuration unavailable"})
+       batch = {}
+       for n in sorted(candidates):
+           directory, job, contents, report, issue, paused = candidates[n]
+           if len(batch) == 8:
+               report["reason"] = "evidence batch limit"
+               continue
+           try:
+               batch[n] = posted_request(repo, job, contents)
+           except Exception:
+               continue
+       if batch:
+           try:
+               live = spec_batch(batch, runner)
+           except Exception:
+               live = {}
+           for n, message in batch.items():
+               directory, job, contents, report, issue, paused = candidates[n]
+               try:
+                   if local_evidence(repo, directory, job, cfg, claims) != contents:
+                       raise ValueError
+               except (Exception, SystemExit):
+                   report.update(worker=None, reason="local evidence changed")
+                   continue
+               try:
+                   report["status"], report["reason"] = decision(issue, live[f"i{n}"], owners, label, paused, message)
+               except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+                   report["reason"] = "incomplete or unavailable GitHub evidence"
+       humans = " ".join("@"+name for name in owners)
+       for report in reports:
+           worker = report["worker"]
+           if report["status"] == "approved":
+               action = f"Awaiting owning-worker resumption: only {worker} may recheck gate, claim and capacity and continue {report['job_id']}."
+           elif report["status"] == "awaiting_owner":
+               action = f"{humans}: review the existing request."
+           else:
+               action = f"Hold for verification by {worker or humans}."
+           diagnostic("spec_status", dict(report, next_action=action))
+
    def compute_snapshot(main_repo, run_cmd=None):
        runner = run_cmd or _default_run
+       repo = Path(main_repo).resolve()
+       sys.path.insert(0, str(repo/"factory/bin"))
+       try:
+           try:
+               digest, issues, claims = capture(main_repo, runner)
+           except Exception:
+               report_pauses(repo, [], None, runner)
+               raise RuntimeError("mandatory snapshot unavailable") from None
+           report_pauses(repo, issues, claims, runner)
+           return digest
+       finally:
+           sys.path.pop(0)
+
+   def capture(main_repo, runner):
 
        def run_json(cmd):
            return json.loads(runner(cmd))
@@ -218,7 +479,7 @@ Enforce these bounds across every tick:
                "number": i["number"],
                "updated_at": i.get("updated_at"),
                "author": (i.get("user") or {}).get("login"),
-               "labels": sorted(lbl["name"] for lbl in i.get("labels", [])),
+               "labels": sorted(lbl["name"] for lbl in i["labels"]),
                "comments": i.get("comments"),
            }
            for i in rest_pages(f"repos/{OWNER}/{REPO}/issues?state=open&per_page=100")
@@ -299,7 +560,7 @@ Enforce these bounds across every tick:
            "claims": sorted(line.strip() for line in claims_out if line.strip()),
        }
        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-       return hashlib.sha256(canonical).hexdigest()
+       return hashlib.sha256(canonical).hexdigest(), open_issues, claims_out
 
    @contextmanager
    def _state_lock(lock_path, timeout=60.0):
@@ -367,6 +628,7 @@ Enforce these bounds across every tick:
            )
    ```
 3. Follow the strict **two-phase capture-then-persist** flow so events arriving during triage/execution can never be swallowed:
+   - Include Phase 1 stderr `spec_status` and `factory_capacity` diagnostics in local summaries even on unchanged, `NO_ACTION` and full passes. The optional evidence batch fails to `unknown` independently of mandatory snapshot reads. Recheck next normal tick only. Never turn diagnostics into tickets, permission, alerts, sign-off requests or replayed handoffs. `available_slots` is for **new** jobs: a paused tree still counts, reserved-only slots are included, and approval neither frees a slot nor necessarily requires a new tree. At zero explain the listed blockers for new work such as #110; open does not mean eligible. Monitor concurrency is separate.
    - **Phase 1 (Capture):** Run `python3 - <main_repo>` to capture `step0_digest` (pure read-only; never writes `state.json`). If Step 0 fails on any page/API call, **do NOT call `--write-digest`**, do NOT persist `last_snapshot_hash`, and do NOT silently exit as up-to-date — log the error and retry on the next tick.
    - Reconcile any stale `in_flight` entries under `state.lock`, then compare `step0_digest` against `state.json -> last_snapshot_hash`. If `step0_digest` is unchanged **AND** `state.json -> deferred` is empty **AND** no active unfinished `comment_reply` journal (`status in {"in_flight", "failed"}`) or retry-eligible failed action (`status == "failed"`, `attempts < 2`, and `now >= next_retry_at`) is due, **skip Steps 1–2 and digest persistence; go directly to Step 3**.
    - **Phase 2 (Persist exact captured digest):** Otherwise proceed to Step 1 (and revalidate/drain `state.json -> deferred` when capacity/budget is available). ONLY when Step 1 returns `NO_ACTION` OR after Step 2 completes with no actionable items remaining unscheduled, persist the **exact `step0_digest` captured in Phase 1** via `python3 - --state-file <main_repo>/factory/jobs/pr-monitor/state.json --write-digest <step0_digest>` (creates parent dir + `state.lock` on first use, updates `last_snapshot_hash` atomically under `state.lock`, and **never** re-fetches GitHub).
@@ -545,6 +807,7 @@ Execute actionable items in priority order:
   - Record `review_council: done` for `(pr, "<baseRefName>:<base_sha>:<reviewed_sha>")` in `state.json`.
 
 ### 5. Human-Approval Handback (`NEEDS_HUMAN_DECISION`)
+- Use current Phase 1 evidence for local spec pauses, not stage or age. Distinguish approved worker handbacks from outstanding human decisions and verification holds; these local reports never trigger a notification or change any PR hold or factory gate.
 - Hand back to `ME` **once** per `(pr, headRefOid, blocker_fingerprint)` (deduped via `state.json -> prs["<num>"].actions.human_decision` with `status: "done"`).
 - Present a concise breakdown of the exact blocker(s) and next human decision required, explicitly distinguishing:
   - **PRs `ME` can decide or approve directly (`PEER`-authored PRs):** e.g., draft scope or closing-link decisions (`Closes #N` vs `Refs #N`), `protected_paths` / `spike-risk` / `auto_merge_eligible: false` / `RISK: high` owner sign-off (waiting on the same SHA after a clean technical council `COMMENT` reporting `NEEDS_HUMAN_DECISION`), or direct GitHub `APPROVE` once CI and review council are clean.
