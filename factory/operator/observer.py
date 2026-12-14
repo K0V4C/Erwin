@@ -11,6 +11,7 @@ import sqlite3
 import uuid
 from contextlib import closing
 from dataclasses import asdict, dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -357,6 +358,19 @@ DEFAULT_OBSERVER_MAX_TARGET_ROWS = 1024
 DEFAULT_OBSERVER_MAX_DB_BYTES = 16_777_216
 
 
+def _retry_after_reclaim(write):
+    @wraps(write)
+    def bounded_write(self, *args, **kwargs):
+        try:
+            return write(self, *args, **kwargs)
+        except StorageQuotaExceededError:
+            if not self._reclaim_flushed():
+                raise
+        return write(self, *args, **kwargs)
+
+    return bounded_write
+
+
 class ObserverStore:
     """Per-observer local SQLite WAL store for cursor, last_sweep_at, debounce, resumable work, and atomic stop."""
 
@@ -374,13 +388,16 @@ class ObserverStore:
         self.max_db_bytes = max(1, int(max_db_bytes))
         self.max_target_rows = max(1, int(max_target_rows))
         prepare_private_dir(self.state_dir)
-        # Use sidecar-safe validation at startup too so concurrent `stop` / `observe` never races SQLite WAL unlink.
-        existed = self._validate_existing_db_files(runtime=True)
-        self._init_db()
-        self._harden_newly_created_db_files(existed)
+        with file_lock(self.stop_commit_lock_path):
+            existed = self._validate_existing_db_files(runtime=True)
+            try:
+                self._init_db()
+            finally:
+                self._harden_newly_created_db_files(existed)
 
-    def _projected_db_bytes(self, conn: sqlite3.Connection) -> int:
+    def _projected_db_bytes(self, conn: sqlite3.Connection, *, committing: bool = False, extra_pages: int = 0) -> int:
         page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        page_count += extra_pages
         page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
         logical_main = page_count * page_size
         main_size = self.db_path.stat().st_size if self.db_path.is_file() else 0
@@ -388,6 +405,12 @@ class ObserverStore:
         shm_path = Path(f"{self.db_path}-shm")
         wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
         shm_size = shm_path.stat().st_size if shm_path.is_file() else 0
+        if committing:
+            # With cache spill disabled each dirty page can appear at most once in this commit.
+            frames = page_count + wal_size // (page_size + 24)
+            wal_size += (0 if wal_size else 32) + page_count * (page_size + 24)
+            # WAL-index regions hold 4062 frames in the first 32 KiB, then 4096 each.
+            shm_size = max(shm_size, 32768 * (1 + (frames + 33) // 4096))
         return max(main_size, logical_main) + wal_size + shm_size
 
     def _prune_bounded_tables_locked(self, conn: sqlite3.Connection) -> None:
@@ -426,16 +449,24 @@ class ObserverStore:
             """
         )
 
-    def _enforce_storage_quota_locked(self, conn: sqlite3.Connection) -> None:
-        """Fail closed with StorageQuotaExceededError if DB exceeds max_db_bytes; never drops unflushed work."""
-        self._prune_bounded_tables_locked(conn)
-        if self._projected_db_bytes(conn) > self.max_db_bytes:
-            # Drop all already-flushed replay history before failing closed; unflushed rows stay intact.
-            conn.execute("DELETE FROM observation_runs WHERE flushed = 1")
-        if self._projected_db_bytes(conn) > self.max_db_bytes:
+    def _check_commit(self, conn: sqlite3.Connection, *, extra_pages: int = 0) -> None:
+        if self._projected_db_bytes(conn, committing=True, extra_pages=extra_pages) > self.max_db_bytes:
             raise StorageQuotaExceededError(
                 f"Observer DB exceeds max_db_bytes ({self.max_db_bytes}) while preserving unflushed observations"
             )
+
+    def _reclaim_flushed(self) -> bool:
+        # The failed write has rolled back. FULL auto-vacuum frees pages only at commit.
+        with closing(self._connect()) as conn:
+            conn.execute("PRAGMA busy_timeout=0")
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                return False
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("DELETE FROM observation_runs WHERE flushed = 1").rowcount:
+                self._check_commit(conn)
+                conn.commit()
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return True
 
     def _validate_existing_db_files(self, *, runtime: bool = False) -> set[str]:
         existed: set[str] = set()
@@ -478,10 +509,25 @@ class ObserverStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA cache_spill=OFF")
         return conn
 
     def _init_db(self) -> None:
+        if not self.db_path.exists() or not self.db_path.stat().st_size:
+            with closing(sqlite3.connect(str(self.db_path))) as new:
+                # Four tables and four primary-key indexes, schema root and pointer map.
+                self._check_commit(new, extra_pages=10)
+                new.execute("PRAGMA auto_vacuum=FULL")
         with closing(self._connect()) as conn:
+            if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 1:
+                # Reserve the new pointer-map pages before upgrading pre-FULL stores.
+                pages = conn.execute("PRAGMA page_count").fetchone()[0]
+                page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+                self._check_commit(conn, extra_pages=1 + pages // (page_size // 5))
+                conn.execute("PRAGMA auto_vacuum=FULL")
+                conn.execute("VACUUM")
+            conn.execute("BEGIN IMMEDIATE")
+            schema = conn.execute("PRAGMA schema_version").fetchone()[0]
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS meta (
@@ -524,8 +570,15 @@ class ObserverStore:
                 )
                 """
             )
+            legacy = conn.execute("SELECT value FROM meta WHERE key = 'pending_commit'").fetchone()
+            if legacy:
+                key = json.loads(legacy["value"])["dedup_key"]
+                conn.execute("UPDATE meta SET key = ? WHERE key = 'pending_commit'", ("pending_commit:" + key,))
+            if legacy or schema != conn.execute("PRAGMA schema_version").fetchone()[0]:
+                self._check_commit(conn)
             conn.commit()
 
+    @_retry_after_reclaim
     def ensure_identity(self, repo: str, operator: str) -> None:
         """Bind state_dir strictly to (repo, operator) so cross-owner/cross-repo reuse fails closed."""
         with closing(self._connect()) as conn:
@@ -536,6 +589,7 @@ class ObserverStore:
                 if r_row is None and o_row is None:
                     conn.execute("INSERT INTO meta (key, value) VALUES ('bound_repo', ?)", (repo,))
                     conn.execute("INSERT INTO meta (key, value) VALUES ('bound_operator', ?)", (operator,))
+                    self._check_commit(conn)
                     conn.commit()
                     return
                 bound_repo = str(r_row["value"]) if r_row else ""
@@ -570,6 +624,7 @@ class ObserverStore:
             row = conn.execute("SELECT value FROM meta WHERE key = 'last_sweep_attempt_at'").fetchone()
             return str(row["value"]) if row else None
 
+    @_retry_after_reclaim
     def record_sweep_attempt(self, ts: str) -> None:
         with closing(self._connect()) as conn:
             conn.execute(
@@ -577,6 +632,7 @@ class ObserverStore:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (ts,),
             )
+            self._check_commit(conn)
             conn.commit()
 
     def get_target_state(self, dedup_key: str) -> dict[str, Any] | None:
@@ -600,9 +656,9 @@ class ObserverStore:
                 return None
             return parsed if isinstance(parsed, dict) else None
 
-    def get_pending_commit(self) -> dict[str, Any] | None:
+    def get_pending_commit(self, dedup_key: str) -> dict[str, Any] | None:
         with closing(self._connect()) as conn:
-            row = conn.execute("SELECT value FROM meta WHERE key = 'pending_commit'").fetchone()
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", ("pending_commit:" + dedup_key,)).fetchone()
             if not row:
                 return None
             try:
@@ -619,6 +675,7 @@ class ObserverStore:
             ).fetchone()
             return str(row["failed_at"]) if row else None
 
+    @_retry_after_reclaim
     def record_target_failure(self, dedup_key: str, failed_at: str) -> None:
         if not dedup_key:
             return
@@ -631,7 +688,8 @@ class ObserverStore:
                     "ON CONFLICT(dedup_key) DO UPDATE SET failed_at = excluded.failed_at",
                     (dedup_key, failed_at),
                 )
-                self._enforce_storage_quota_locked(conn)
+                self._prune_bounded_tables_locked(conn)
+                self._check_commit(conn)
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -657,28 +715,23 @@ class ObserverStore:
         ids = [rid for rid in run_ids if rid]
         if not ids:
             return
+        self._mark_runs_flushed(ids)
+
+    @_retry_after_reclaim
+    def _mark_runs_flushed(self, ids: list[str]) -> None:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 for rid in ids:
                     conn.execute("UPDATE observation_runs SET flushed = 1 WHERE run_id = ?", (rid,))
-                # Keep bounded history of flushed runs (last 32) so observer DB stays small.
-                conn.execute(
-                    """
-                    DELETE FROM observation_runs
-                    WHERE flushed = 1 AND run_id NOT IN (
-                        SELECT run_id FROM observation_runs
-                        WHERE flushed = 1
-                        ORDER BY rowid DESC
-                        LIMIT 32
-                    )
-                    """
-                )
+                self._prune_bounded_tables_locked(conn)
+                self._check_commit(conn)
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
 
+    @_retry_after_reclaim
     def commit_progress(
         self,
         *,
@@ -689,7 +742,7 @@ class ObserverStore:
         target_updates: list[dict[str, Any]] | None = None,
         pending_sweep: Any = _UNSET,
         pending_commit: Any = _UNSET,
-        clear_failure_keys: Iterable[str] = (),
+        clear_failure_keys: tuple[str, ...] = (),
         observations_to_persist: list[dict[str, Any]] | None = None,
         committed_at: str | None = None,
         abort_if_stop_requested: bool = False,
@@ -743,12 +796,14 @@ class ObserverStore:
                             )
                     if pending_commit is not _UNSET:
                         if pending_commit is None:
-                            conn.execute("DELETE FROM meta WHERE key = 'pending_commit'")
+                            conn.execute("DELETE FROM meta WHERE key GLOB 'pending_commit:*'")
+                        elif isinstance(pending_commit, str):
+                            conn.execute("DELETE FROM meta WHERE key = ?", ("pending_commit:" + pending_commit,))
                         else:
                             conn.execute(
-                                "INSERT INTO meta (key, value) VALUES ('pending_commit', ?) "
+                                "INSERT INTO meta (key, value) VALUES (?, ?) "
                                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                                (json.dumps(pending_commit, sort_keys=True),),
+                                ("pending_commit:" + pending_commit["dedup_key"], json.dumps(pending_commit, sort_keys=True)),
                             )
                     for upd in target_updates or ():
                         conn.execute(
@@ -792,7 +847,8 @@ class ObserverStore:
                                 json.dumps(observations_to_persist, sort_keys=True),
                             ),
                         )
-                    self._enforce_storage_quota_locked(conn)
+                    self._prune_bounded_tables_locked(conn)
+                    self._check_commit(conn)
                     conn.commit()
                 except Exception:
                     conn.rollback()
@@ -865,7 +921,7 @@ class ShadowObserver:
         claims: dict[int, str],
         *,
         prev_feedback_fp: str | None = None,
-    ) -> tuple[dict[str, Any], str, str]:
+    ) -> tuple[dict[str, Any], str, str | None]:
         repo_owner = self.config.repo.split("/", 1)[0]
         trust = evaluate_trust_and_holds(
             pr,
@@ -922,7 +978,9 @@ class ShadowObserver:
             for t in rec_me.targets
             if not t.answered
         )
-        feedback_fp = material_status_fingerprint({"unanswered": unanswered_identities})
+        # Store bounded per-comment fingerprints; a legacy aggregate hash has no comparable baseline.
+        identities = {hashlib.sha256(key.encode()).hexdigest()[:32] for key in unanswered_identities}
+        feedback_fp = json.dumps(sorted(identities)) if len(identities) <= 3000 else None
 
         fp = material_status_fingerprint(
             {
@@ -961,8 +1019,7 @@ class ShadowObserver:
         elif classification == "own_pr_feedback_pending":
             ci_txt = "CI green" if ci.passed else "CI pending/not green"
             q_word = "question/comment" if unanswered_count == 1 else "questions/comments"
-            # Compare feedback-specific identity (not whole-status fp) so CI-only changes do not claim "new feedback"!
-            if prev_feedback_fp is not None and prev_feedback_fp != feedback_fp:
+            if prev_feedback_fp and prev_feedback_fp.startswith("[") and identities.difference(json.loads(prev_feedback_fp)):
                 summary = (
                     f"PR #{pr.number} ({short_sha}): new feedback from @{self.config.peer} since last observation "
                     f"({unanswered_count} unanswered {q_word}); {ci_txt}. "
@@ -1149,11 +1206,13 @@ class ShadowObserver:
                 if before_seq == 0
                 else (before_seq > latest_seq or (min_avail > 0 and before_seq < min_avail - 1))
             )
-            if expected_gap and not cursor_gap:
+            if expected_gap != cursor_gap:
                 raise ReceiverClientError(
-                    f"Contradictory receiver response: cursor_gap=False despite watermark gap "
+                    f"Contradictory receiver response: cursor_gap={cursor_gap} disagrees with watermarks "
                     f"(before_seq={before_seq}, min_available_seq={min_avail}, latest_seq={latest_seq})"
                 )
+        if not cursor_gap and wake is None and before_seq < latest_seq:
+            raise ReceiverClientError("Contradictory receiver response: missing retained wake")
 
         if wake is not None:
             if not isinstance(wake, dict):
@@ -1277,7 +1336,6 @@ class ShadowObserver:
             last_attempt_at = store.get_last_sweep_attempt_at()
             stored_gen = store.get_receiver_generation()
             pending_sweep = store.get_pending_sweep()
-            pending_commit = store.get_pending_commit()
 
             unflushed = store.get_unflushed_runs()
             replayed_run_ids = [rid for rid, _ in unflushed]
@@ -1382,18 +1440,20 @@ class ShadowObserver:
                 )
 
             # 2. Debounce & failure-cooldown check on targeted wake: NEVER consume/advance after_seq!
+            pending_commit = None
             if not should_sweep and isinstance(wake, dict):
                 dedup_key = str(wake.get("dedup_key") or "")
                 wake_head = wake.get("head_sha")
-                resuming_same_commit = (
-                    pending_commit is not None
-                    and wake.get("target_kind") == "commit"
-                    and pending_commit.get("dedup_key") == (dedup_key or f"{self.config.repo}:commit:{wake_head}")
-                    and pending_commit.get("head_sha") == wake_head
-                    and pending_commit.get("seq") == wake.get("seq")
-                    and pending_commit.get("revision") == wake.get("revision")
-                )
-                if not resuming_same_commit and self.config.min_target_read_interval_seconds > 0 and dedup_key:
+                if wake.get("target_kind") == "commit":
+                    saved = store.get_pending_commit(dedup_key or f"{self.config.repo}:commit:{wake_head}")
+                    if (
+                        saved and rx_gen and saved.get("rx_gen") == rx_gen
+                        and saved.get("head_sha") == wake_head
+                        and saved["seq"] <= wake["seq"]
+                        and saved["revision"] <= wake["revision"]
+                    ):
+                        pending_commit = saved
+                if pending_commit is None and self.config.min_target_read_interval_seconds > 0 and dedup_key:
                     prev = store.get_target_state(dedup_key)
                     if prev is not None:
                         elapsed = (now - _parse_iso_utc(prev["last_read_at"])).total_seconds()
@@ -1596,7 +1656,7 @@ class ShadowObserver:
                     last_sweep_at=now_iso,
                     target_updates=target_updates,
                     pending_sweep=None,
-                    pending_commit=None,
+                    pending_commit=None if sweep_cursor_gap else _UNSET,
                     observations_to_persist=observations,
                     committed_at=now_iso,
                     abort_if_stop_requested=True,
@@ -1666,14 +1726,7 @@ class ShadowObserver:
                     )
                 elif tkind == "commit":
                     assert isinstance(tsha, str) and tsha
-                    same_pending = (
-                        pending_commit is not None
-                        and pending_commit.get("dedup_key") == effective_dkey
-                        and pending_commit.get("head_sha") == tsha
-                        and pending_commit.get("seq") == wseq
-                        and pending_commit.get("revision") == wrev
-                    )
-                    if same_pending and pending_commit is not None:
+                    if pending_commit is not None:
                         pr_nums = [int(n) for n in pending_commit.get("pr_nums", [])]
                         pr_index = int(pending_commit.get("pr_index", 0))
                         pr_fps = [str(x) for x in pending_commit.get("pr_fps", [])]
@@ -1808,7 +1861,7 @@ class ShadowObserver:
                 after_seq=new_after_seq,
                 receiver_generation=rx_gen if isinstance(rx_gen, str) and rx_gen else None,
                 target_updates=target_updates,
-                pending_commit=None,
+                pending_commit=effective_dkey if tkind == "commit" else _UNSET,
                 clear_failure_keys=(effective_dkey,),
                 observations_to_persist=observations,
                 committed_at=now_iso,

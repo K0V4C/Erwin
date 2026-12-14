@@ -30,6 +30,27 @@ def result(reply):
     return json.loads(reply.stdout)
 
 
+def owner_issue(repo, cfg, number):
+    if cfg["repo"] != "K0V4C/Erwin" or type(number) is not int or number < 1:
+        raise SystemExit("Unexpected monitor repository or issue.")
+    item = result(subprocess.run(
+        ["gh", "api", f"repos/{cfg['repo']}/issues/{number}"], cwd=repo,
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    ))
+    if (not isinstance(item, dict) or type(item.get("number")) is not int
+            or item["number"] != number or "pull_request" in item
+            or item.get("url") != f"https://api.github.com/repos/{cfg['repo']}/issues/{number}"):
+        raise SystemExit(f"Unexpected issue metadata for #{number}.")
+    user = item.get("user")
+    login = user.get("login") if isinstance(user, dict) else None
+    if not isinstance(login, str) or not login.strip():
+        raise SystemExit(f"Unverified author for #{number}.")
+    if login not in {"K0V4C", "TeodorDjelic"}:
+        emit("external", issue=number)
+        return False
+    return True
+
+
 def attempt(repo, cfg, directory, entry, selector, markers):
     number = entry["number"]
     path = directory / f"{number}.json"
@@ -117,7 +138,20 @@ def dispatch(repo, cfg, args):
         if not limit:
             reason = "no-slot"
         else:
+            guarded = False
             for _, entry in sorted(rows.items()):
+                # Recovery markers bypass the queue and carry no trusted identity.
+                if args.owner_only:
+                    if not owner_issue(repo, cfg, entry["number"]):
+                        continue
+                    if not guarded:
+                        # Only spend on the prompt guard when there is work to admit.
+                        emit("guard")
+                        if sys.stdin.readline() != "PASS\n":
+                            raise SystemExit("Monitor guard not confirmed; no admission.")
+                        guarded = True
+                        if not owner_issue(repo, cfg, entry["number"]):
+                            continue
                 outcome = attempt(repo, cfg, directory, entry, selector, markers)
                 if outcome == "no-slot":
                     reason = outcome
@@ -132,6 +166,8 @@ def dispatch(repo, cfg, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo")
+    parser.add_argument("--owner-only", action="store_true",
+                        help="Monitor: verify authors and require PASS on stdin at the guard event")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--label")
     group.add_argument("--labeled-only", action="store_true")

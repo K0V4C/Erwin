@@ -181,18 +181,20 @@ if os.name == "nt":
     _WIN_DENY_ACE_TYPES = frozenset({1, 6, 10, 12})
     _WIN_OWNER_AND_DACL_INFO = 0x00000001 | 0x00000004  # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
 
-    def _win_verify_owner_sid(owner_sid: ctypes.c_void_p, path: Path) -> None:
+    def _win_verify_owner_sid(owner_sid: ctypes.c_void_p, path: Path, *, ancestor: bool = False) -> None:
         """Fail-closed verification that the Windows security-descriptor owner is current user / SYSTEM / Administrators."""
         if not owner_sid.value:
             raise ValueError(f"Private path {path} has no verifiable Windows owner SID")
         owner_str = _win_sid_to_str(owner_sid)
         allowed = {_win_current_user_sid(), "S-1-5-18", "S-1-5-32-544"}
+        if ancestor:
+            allowed.add("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")  # TrustedInstaller
         if owner_str not in allowed:
             raise ValueError(
                 f"Private path {path} is owned by untrusted Windows SID {owner_str}; refusing access"
             )
 
-    def _win_verify_dacl_entries(dacl: ctypes.c_void_p, path: Path) -> None:
+    def _win_verify_dacl_entries(dacl: ctypes.c_void_p, path: Path, *, ancestor: bool = False) -> None:
         """Fail-closed inspection of a Windows DACL: allow only owner/SYSTEM/Administrators grant ACEs and explicit deny ACEs."""
         if not dacl.value:
             raise ValueError(f"Private path {path} has a null DACL (world-accessible)")
@@ -207,6 +209,11 @@ if os.name == "nt":
             ace = _WinAccessAllowedAce.from_address(ace_ptr.value)
             ace_type = int(ace.Header.AceType)
             if ace_type == 0:  # ACCESS_ALLOWED_ACE_TYPE
+                if ancestor:
+                    # Ignore inherit-only and read/traverse grants. The volume root normally allows mkdir.
+                    unsafe = 0x500D0156 if path.parent != path else 0x500D0152
+                    if ace.Header.AceFlags & 0x08 or not ace.Mask & unsafe:
+                        continue
                 sid_addr = ace_ptr.value + _WinAccessAllowedAce.SidStart.offset
                 sid_str = _win_sid_to_str(ctypes.c_void_p(sid_addr))
                 if sid_str not in allowed:
@@ -296,7 +303,7 @@ if os.name == "nt":
             raise ValueError(f"Cannot open private file {path} for ACL validation (winerror {last_err})")
         raise ValueError(f"Cannot open private file {path} for ACL validation (winerror {last_err})")
 
-    def _win_verify_path_acl(path: Path) -> None:
+    def _win_verify_path_acl(path: Path, *, ancestor: bool = False) -> None:
         owner_sid = ctypes.c_void_p()
         dacl = ctypes.c_void_p()
         sd = ctypes.c_void_p()
@@ -306,11 +313,14 @@ if os.name == "nt":
         if rc != 0:
             raise ValueError(f"Cannot verify Windows owner/ACL on {path} (winerror {rc})")
         try:
-            _win_verify_owner_sid(owner_sid, path)
-            _win_verify_dacl_entries(dacl, path)
+            _win_verify_owner_sid(owner_sid, path, ancestor=ancestor)
+            _win_verify_dacl_entries(dacl, path, ancestor=ancestor)
         finally:
             if sd.value:
                 _kernel32.LocalFree(sd)
+
+    class _SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", _wt.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", _wt.BOOL)]
 
     def _win_set_private_acl(path: Path, *, is_dir: bool) -> None:
         user_sid = _win_current_user_sid()
@@ -320,6 +330,11 @@ if os.name == "nt":
         if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
             raise OSError(ctypes.get_last_error(), f"Failed to build private Windows DACL for {path}")
         try:
+            if is_dir:
+                attrs = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), sd, False)
+                if not _kernel32.CreateDirectoryW(str(path), ctypes.byref(attrs)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                return
             present = _wt.BOOL()
             dacl = ctypes.c_void_p()
             defaulted = _wt.BOOL()
@@ -343,14 +358,32 @@ def _reject_symlink_or_reparse(path: Path) -> os.stat_result:
     return st
 
 
+def _validate_ancestor(path: Path) -> None:
+    st = _reject_symlink_or_reparse(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Not a directory: {path}")
+    if os.name == "posix":
+        # Sticky, trusted temporary roots protect existing owner-created entries.
+        if st.st_uid not in (0, os.geteuid()) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+            raise ValueError(f"Unsafe private path ancestor: {path}")
+    elif os.name == "nt":
+        _win_verify_path_acl(path, ancestor=True)
+
+
+def _validate_ancestry(path: Path) -> None:
+    for parent in reversed(path.parents):
+        _validate_ancestor(parent)
+
+
 def validate_private_dir(path: Path) -> None:
     """Validate an existing directory is not a link and is owner-restricted (NEVER modifies permissions)."""
     p = Path(os.path.abspath(str(path)))
+    _validate_ancestry(p)
     st = _reject_symlink_or_reparse(p)
     if not stat.S_ISDIR(st.st_mode):
         raise ValueError(f"Private state path must be a directory: {p}")
     if os.name == "posix":
-        if (st.st_mode & 0o077) != 0:
+        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
             raise ValueError(f"Existing state directory {p} is group/world-accessible (chmod 700 required)")
     elif os.name == "nt":
         _win_verify_path_acl(p)
@@ -359,43 +392,32 @@ def validate_private_dir(path: Path) -> None:
 def prepare_private_dir(path: Path) -> None:
     """Validate an existing private directory (never mutating it) or create only new private leaf directories."""
     p = Path(os.path.abspath(str(path)))
-    if os.path.lexists(p):
-        validate_private_dir(p)
-        return
-
-    # Walk up to find the first existing ancestor; never mutate pre-existing ancestors and reject links.
-    to_create: list[Path] = []
-    cur = p
-    while not os.path.lexists(cur):
-        to_create.append(cur)
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    if os.path.lexists(cur):
-        anc_st = _reject_symlink_or_reparse(cur)
-        if not stat.S_ISDIR(anc_st.st_mode):
-            raise ValueError(f"Parent path is not a directory: {cur}")
-
-    for new_dir in reversed(to_create):
-        if os.name == "posix":
-            os.mkdir(new_dir, 0o700)
-            os.chmod(new_dir, 0o700)
-        else:
-            os.mkdir(new_dir)
-            if os.name == "nt":
-                _win_set_private_acl(new_dir, is_dir=True)
+    for directory in (*reversed(p.parents), p):
+        if not os.path.lexists(directory):
+            try:
+                if os.name == "nt":
+                    _win_set_private_acl(directory, is_dir=True)
+                else:
+                    os.mkdir(directory, 0o700)
+            except FileExistsError:
+                pass  # A concurrent observer may have created it; validate the winner below.
+        if directory != p:
+            _validate_ancestor(directory)
+    validate_private_dir(p)
 
 
 def ensure_private_file(path: Path) -> None:
     """Apply owner-only permissions to a newly created regular file (never call on pre-existing user files)."""
     p = Path(os.path.abspath(str(path)))
+    _validate_ancestry(p)
     if not os.path.lexists(p):
         return
     st = _reject_symlink_or_reparse(p)
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Private file path must be a regular file: {p}")
     if os.name == "posix":
+        if st.st_uid != os.geteuid():
+            raise ValueError(f"Private file not owned by current user: {p}")
         os.chmod(p, 0o600)
     elif os.name == "nt":
         _win_set_private_acl(p, is_dir=False)
@@ -405,6 +427,7 @@ def validate_private_file(path: Path) -> None:
     """Atomically open and validate an existing private regular file without mutating permissions."""
     p = Path(os.path.abspath(str(path)))
     if os.name == "nt":
+        _validate_ancestry(p)
         _win_validate_file_metadata_handle(p, allow_transient_delete=False)
         return
     _read_private_regular_bytes(p, read_content=False)
@@ -417,6 +440,7 @@ def validate_private_sidecar_if_present(path: Path) -> bool:
     Persistent access-denied, symlinks/reparse points, and unsafe permissions/ACLs fail closed.
     """
     p = Path(os.path.abspath(str(path)))
+    _validate_ancestry(p)
     if not os.path.lexists(p):
         return False
     if os.name == "nt":
@@ -432,7 +456,7 @@ def validate_private_sidecar_if_present(path: Path) -> bool:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Private sidecar path must be a regular file: {p}")
-        if (st.st_mode & 0o077) != 0:
+        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
             raise ValueError(f"Private sidecar {p} must not be group/world-accessible (chmod 600 required)")
         return True
     finally:
@@ -442,6 +466,7 @@ def validate_private_sidecar_if_present(path: Path) -> bool:
 def _read_private_regular_bytes(path: Path, *, read_content: bool = True) -> bytes:
     """Atomically open and validate a private regular file without following symlinks (POSIX + Windows)."""
     p = Path(os.path.abspath(str(path)))
+    _validate_ancestry(p)
     if os.name == "posix":
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -452,7 +477,7 @@ def _read_private_regular_bytes(path: Path, *, read_content: bool = True) -> byt
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"Private file path must be a regular file: {p}")
-            if (st.st_mode & 0o077) != 0:
+            if st.st_uid != os.geteuid() or st.st_mode & 0o077:
                 raise ValueError(f"Private file {p} must not be group/world-accessible (chmod 600 required)")
             if not read_content:
                 return b""
@@ -1526,7 +1551,7 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
             while True:
                 with self._req_lock:
                     count = self.handled_requests
-                if self.max_requests is not None and count >= self.max_requests:
+                if self._stopping or (self.max_requests is not None and count >= self.max_requests):
                     return count
                 if deadline is not None and time.monotonic() >= deadline:
                     return count
@@ -1680,7 +1705,6 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
         self.server.record_success_request()
 
     def do_POST(self) -> None:  # noqa: N802
-        self._release_preparse()
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path != "/webhook":
             # Drain tiny unread request bodies before closing so Windows TCP does not RST the 404 response.
@@ -1707,6 +1731,7 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
             expected_repo=self.server.expected_repo,
             max_body_bytes=self.server.max_body_bytes,
         )
+        self._release_preparse()
         if status == 202:
             self._send_json(202, payload)
             self.server.record_success_request()

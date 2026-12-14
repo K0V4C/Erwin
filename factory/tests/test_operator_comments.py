@@ -47,6 +47,10 @@ def _make_pr(
 
 
 class TestOperatorCommentsReadOnly(unittest.TestCase):
+    def test_unrelated_html_comments_and_raw_blocks_are_not_replies(self) -> None:
+        body = "<!-- example\nRe: IC_hidden\n-->\n<pre>\nRe: IC_pre\n</pre>\n<!-- erwin: Re: IC_ok -->\nRe: IC_real"
+        self.assertEqual(extract_reply_targets(body), ["IC_ok", "IC_real"])
+
     def test_extract_reply_targets_hidden_legacy_and_ignores_fenced_and_quoted(self) -> None:
         body = (
             "Normal text\n\n"

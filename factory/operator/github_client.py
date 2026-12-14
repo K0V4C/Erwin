@@ -423,18 +423,28 @@ class SubprocessGitHubReadClient:
         pr = _nested_get(data, "repository", "pullRequest")
         if (
             not isinstance(pr, dict)
+            or type(pr.get("number")) is not int
+            or pr["number"] != pr_number
+            or pr.get("state") not in ("OPEN", "CLOSED", "MERGED")
+            or not isinstance(pr.get("baseRefName"), str)
+            or not pr["baseRefName"].strip()
+            or "headRepositoryOwner" not in pr
+            or "author" not in pr
+            or "reviewDecision" not in pr
+            or not isinstance(pr.get("body"), str)
             or not isinstance(pr.get("headRefOid"), str)
-            or not pr["headRefOid"]
+            or not pr["headRefOid"].strip()
             or not isinstance(pr.get("baseRefOid"), str)
-            or not pr["baseRefOid"]
+            or not pr["baseRefOid"].strip()
         ):
             raise CanonicalReadError(f"Incomplete PR metadata for #{pr_number}")
         for flag in ("isDraft", "isCrossRepository", "merged"):
             if type(pr.get(flag)) is not bool:
                 raise CanonicalReadError(f"Missing or non-boolean {flag} on PR #{pr_number}")
-        # Validate headRepositoryOwner shape if present; None is allowed so observer records a per-PR hard hold.
-        self._optional_login(pr.get("headRepositoryOwner"), field_name="headRepositoryOwner", pr_number=pr_number)
-        self._optional_login(pr.get("author"), field_name="author", pr_number=pr_number)
+        # Explicit null means a deleted owner/author (isolated hold), not a partial response.
+        for key in ("headRepositoryOwner", "author"):
+            if pr[key] is not None and not self._optional_login(pr[key], field_name=key, pr_number=pr_number):
+                raise CanonicalReadError(f"Incomplete PR metadata for #{pr_number}: {key}.login")
 
         labels_conn = pr.get("labels")
         if not isinstance(labels_conn, dict):
@@ -557,7 +567,8 @@ class SubprocessGitHubReadClient:
             meta.get("headRefOid"),
             meta.get("baseRefOid"),
             meta.get("baseRefName"),
-            str(meta.get("state") or "").upper(),
+            meta["state"],
+            meta["merged"],
             meta.get("isDraft"),
             meta.get("isCrossRepository"),
             _nested_get(meta, "headRepositoryOwner", "login"),
@@ -573,7 +584,7 @@ class SubprocessGitHubReadClient:
             meta_before, labels_before = self._fetch_pr_meta_and_labels(pr_number)
             head_sha = str(meta_before["headRefOid"])
             base_sha = str(meta_before["baseRefOid"])
-            base_ref = str(meta_before.get("baseRefName") or "main")
+            base_ref = meta_before["baseRefName"]
             head_owner = _nested_get(meta_before, "headRepositoryOwner", "login")
 
             # Fetch commits first so confirmed missing-owner or empty-commits PRs produce an isolated per-PR
@@ -616,7 +627,7 @@ class SubprocessGitHubReadClient:
                     title=str(meta_before.get("title") or ""),
                     body=str(meta_before.get("body") or ""),
                     author=_nested_get(meta_before, "author", "login"),
-                    state=str(meta_before.get("state") or "OPEN").upper(),
+                    state=meta_before["state"],
                     is_draft=meta_before["isDraft"],
                     is_cross_repository=meta_before["isCrossRepository"],
                     head_repository_owner=head_owner,
@@ -857,7 +868,7 @@ class SubprocessGitHubReadClient:
                 title=str(meta_before.get("title") or ""),
                 body=str(meta_before.get("body") or ""),
                 author=_nested_get(meta_before, "author", "login"),
-                state=str(meta_before.get("state") or "OPEN").upper(),
+                state=meta_before["state"],
                 is_draft=meta_before["isDraft"],
                 is_cross_repository=meta_before["isCrossRepository"],
                 head_repository_owner=_nested_get(meta_before, "headRepositoryOwner", "login"),

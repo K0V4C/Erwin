@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,11 @@ def _sample_issue_comment_payload(
 
 
 class TestWebhookReceiverSlice1(unittest.TestCase):
+    def setUp(self) -> None:
+        if os.name == "nt":
+            # AppData can grant other principals full control above the default TEMP.
+            self.enterContext(mock.patch.object(tempfile, "tempdir", str(Path.home())))
+
     def test_token_and_secret_file_hardening_rejects_bad_mappings_and_symlinks(self) -> None:
         # Duplicate token across maintainers -> rejected
         with self.assertRaises(ValueError):
@@ -678,6 +684,10 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                             break
                     except socket.timeout:
                         pass
+                    except (ConnectionAbortedError, ConnectionResetError):
+                        break
+                else:
+                    self.fail("Slow client survived the absolute request deadline")
                 slow_sock.close()
                 self.assertTrue(b"408" in slow_resp or b"429" in slow_resp or slow_resp == b"")
 
@@ -714,6 +724,7 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                     srv._stopping = True
                     srv._wake_cond.notify_all()
                 st_thread.join(timeout=5.0)
+                self.assertFalse(st_thread.is_alive(), "Bounded server did not stop before close")
                 srv.server_close()
 
             # 2. Bounded ReceiverPullClient response size cap rejects oversized JSON!
@@ -765,6 +776,98 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                         srv6.shutdown()
                         srv6.server_close()
                         t6.join(timeout=5)
+
+    def test_partial_post_holds_admission_through_verification_and_bounded_shutdown(self) -> None:
+        from factory.operator import receiver
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = ReceiverHTTPServer(
+                host="127.0.0.1", port=0, store=WebhookReceiverStore(Path(tmp) / "rx.sqlite3"),
+                webhook_secret=b"test", expected_repo="K0V4C/Erwin", operator_tokens={"K0V4C": TOK_K},
+                max_concurrent_connections=2,
+            )
+            reading = threading.Event()
+            read = receiver._ReceiverHandler._read_exact_body
+            slots = []
+
+            def read_body(handler):
+                reading.set()
+                return read(handler)
+
+            def verify(*args, **kwargs):
+                slots.append(srv._active_preparse)
+                return validate_webhook_delivery(*args, **kwargs)
+
+            thread = threading.Thread(target=srv.serve_bounded, kwargs={"duration_seconds": 5})
+            with (
+                mock.patch.object(receiver._ReceiverHandler, "_read_exact_body", read_body),
+                mock.patch.object(receiver, "validate_webhook_delivery", verify),
+            ):
+                thread.start()
+                try:
+                    with socket.create_connection(srv.server_address, timeout=3) as slow:
+                        slow.sendall(b"POST /webhook HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{")
+                        self.assertTrue(reading.wait(2))
+                        with closing(http.client.HTTPConnection(*srv.server_address, timeout=2)) as probe:
+                            probe.request("GET", "/wakes/next")
+                            self.assertEqual(probe.getresponse().status, 503)
+                        slow.sendall(b"}")
+                        self.assertIn(b"401", slow.recv(1024))
+                        self.assertEqual(slots, [1])
+                finally:
+                    with srv._wake_cond:
+                        srv._stopping = True
+                        srv._wake_cond.notify_all()
+                    thread.join(2)
+                    stopped = not thread.is_alive()
+                    thread.join(6)
+                    srv.server_close()
+                self.assertTrue(stopped)
+                self.assertEqual(srv._active_preparse, 0)
+
+    def test_private_ancestry_ownership_and_simultaneous_first_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "parent"
+            leaf = parent / "leaf"
+            barrier = threading.Barrier(2)
+            exists = os.path.lexists
+
+            def simultaneous(path):
+                present = exists(path)
+                if path == parent and not present:
+                    barrier.wait(3)
+                return present
+
+            with mock.patch.object(os.path, "lexists", simultaneous), ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(prepare_private_dir, [leaf, leaf]))
+            validate_private_dir(leaf)
+            secret = leaf / "secret"
+            secret.write_bytes(b"test")
+            ensure_private_file(secret)
+            self.assertEqual(read_private_secret_file(secret), b"test")
+            link = Path(tmp) / "linked"
+            try:
+                link.symlink_to(parent, target_is_directory=True)
+            except OSError:
+                pass
+            else:
+                with self.assertRaises(ValueError):
+                    prepare_private_dir(link / "leaf")
+                with self.assertRaises(ValueError):
+                    read_private_secret_file(link / "leaf" / "secret")
+            if os.name == "posix":
+                with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
+                    with self.assertRaises(ValueError):
+                        validate_private_dir(leaf)
+                    with self.assertRaises(ValueError):
+                        read_private_secret_file(secret)
+                parent.chmod(0o777)
+            else:
+                subprocess.run(["icacls", str(parent), "/grant", "*S-1-1-0:(M)"], check=True, capture_output=True)
+            with self.assertRaises(ValueError):
+                prepare_private_dir(leaf)
+            with self.assertRaises(ValueError):
+                read_private_secret_file(secret)
 
     def test_existing_dir_never_mutated_unsafe_rejected_and_unknown_ace_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

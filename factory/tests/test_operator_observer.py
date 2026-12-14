@@ -13,8 +13,10 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from factory.operator.config import OperatorConfig, assert_valid_interval, load_operator_config
 from factory.operator.github_client import (
@@ -41,6 +43,7 @@ from factory.operator.receiver import (
     ReceiverClientError,
     ReceiverHTTPServer,
     ReceiverPullClient,
+    StorageQuotaExceededError,
     WebhookReceiverStore,
     sign_payload,
     validate_private_dir,
@@ -159,7 +162,7 @@ if args[:2] == ["api", "graphql"]:
         first_chunk = all_labels[:50]
         lbl_has_next = len(all_labels) > 50
         label_nodes = pr["raw_label_nodes"] if "raw_label_nodes" in pr else [{"name": l} for l in first_chunk]
-        out({"data": {"repository": {"pullRequest": {
+        metadata = {
             "number": int(n), "title": pr["title"], "body": body_val, "state": "OPEN",
             "isDraft": pr.get("is_draft", False), "isCrossRepository": False, "baseRefName": base_ref,
             "baseRefOid": pr["base_sha"], "headRefName": "factory/issue-104",
@@ -172,7 +175,10 @@ if args[:2] == ["api", "graphql"]:
                 "pageInfo": {"hasNextPage": lbl_has_next, "endCursor": "50" if lbl_has_next else None},
                 "nodes": label_nodes,
             },
-        }}}})
+        }
+        metadata.update(pr.get("override_meta", {}))
+        metadata.pop(pr.get("omit_meta"), None)
+        out({"data": {"repository": {"pullRequest": metadata}}})
 
     if "labels(first:100" in q:
         all_labels = pr.get("labels", [])
@@ -328,6 +334,11 @@ class _FakeReadClient:
 
 
 class TestOperatorObserverSlice1(unittest.TestCase):
+    def setUp(self) -> None:
+        if os.name == "nt":
+            # AppData can grant other principals full control above the default TEMP.
+            self.enterContext(mock.patch.object(tempfile, "tempdir", str(Path.home())))
+
     def test_default_off_noop_across_all_subcommands_and_rejects_live_mode(self) -> None:
         for sub in (
             ["status", "--operator", "TeodorDjelic"],
@@ -972,6 +983,20 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             bundle = client.get_pr_bundle(104)
             self.assertEqual(bundle.checks, ())
 
+            for change in (
+                {"override_meta": {"number": 105}},
+                {"override_meta": {"state": "UNKNOWN"}},
+                {"override_meta": {"baseRefName": " "}},
+                {"override_meta": {"headRepositoryOwner": {}}},
+                *({"omit_meta": key} for key in ("number", "state", "baseRefName", "headRepositoryOwner")),
+            ):
+                with self.subTest(change=change):
+                    invalid = json.loads(json.dumps(base_state))
+                    invalid["prs"]["104"].update(change)
+                    state_file.write_text(json.dumps(invalid), encoding="utf-8")
+                    with self.assertRaisesRegex(CanonicalReadError, "Incomplete PR metadata"):
+                        client.get_pr_bundle(104)
+
             # 2. Mid-read baseRefName drift fails closed
             drift_state = json.loads(json.dumps(base_state))
             drift_state["prs"]["104"]["drift_base_ref"] = "release"
@@ -1196,9 +1221,22 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             self.assertIn("since last observation", r3["observations"][0]["summary"])
             self.assertNotIn("PRRC_2", r3["observations"][0]["summary"])
 
+            other = replace(t1, id="PRRT_other", comments=(replace(t1.comments[0], id="PRRC_other"),))
+            gh.prs[104] = _make_pr(review_threads=(t2, other))
+            both = obs_restarted.observe(wake_response=dict(w3, latest_seq=5, wake=dict(w3["wake"], seq=5, revision=5)))
+            self.assertEqual(both["observations"][0]["unanswered_peer_count"], 2)
+            answer = ReviewThreadComment("PRRC_answer", "PRRC_other", "TeodorDjelic", "Done", "2026-12-13T10:03:00Z")
+            gh.prs[104] = _make_pr(review_threads=(t2, replace(other, comments=other.comments + (answer,))))
+            restarted = ShadowObserver(cfg, github_client=gh, claims_reader=lambda: {}, clock=lambda: now_box[0])
+            one = restarted.observe(wake_response=dict(w3, latest_seq=6, wake=dict(w3["wake"], seq=6, revision=6)))
+            self.assertEqual(one["observations"][0]["unanswered_peer_count"], 1)
+            self.assertNotIn("new feedback", one["observations"][0]["summary"])
+
         # Indented closing `-->` on HTML-commented Cost Impact section must still be rejected!
         indented_comment_cost = f"<!--\n{BOLD_COST_BODY}\n    -->\n"
         self.assertFalse(parse_cost_impact(indented_comment_cost).valid)
+        self.assertFalse(parse_cost_impact(f"<PRE class='example'>\n{BOLD_COST_BODY}\n</pre>").valid)
+        self.assertTrue(parse_cost_impact(f"<pre>\n{BOLD_COST_BODY}\n</pre>\n{BOLD_COST_BODY}").valid)
 
     def test_resumable_sweep_commit_debounce_failure_cooldown_owner_mismatch_midrun_stop_and_crash_replay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1576,6 +1614,29 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             self.assertEqual([o["number"] for o in r3["observations"]], [205])
             self.assertEqual(ObserverStore(cfg.state_dir).get_after_seq(), 2)
 
+            for reset in (False, True):
+                with self.subTest(reset=reset):
+                    local = replace(cfg, state_dir=root / f"interleaved-{reset}")
+                    gh = _CommitFanoutClient(max_tick=25)
+
+                    def restart(feed):
+                        observer = ShadowObserver(local, github_client=gh, claims_reader=lambda: {}, clock=lambda: t0)
+                        return observer.observe(wake_response=feed)
+
+                    self.assertTrue(restart(commit_wake)["fanout_partial"])
+                    if reset:
+                        fresh = restart(dict(commit_wake, receiver_generation="replacement"))
+                        self.assertTrue(fresh["fanout_partial"])
+                        self.assertEqual(gh.read_prs, [201, 202, 201, 202])
+                        self.assertEqual(ObserverStore(local.state_dir).get_after_seq(), 0)
+                    else:
+                        restart(dict(later_wake, latest_seq=3))
+                        self.assertEqual(ObserverStore(local.state_dir).get_after_seq(), 2)
+                        coalesced = dict(commit_wake["wake"], revision=2, seq=3)
+                        restart(dict(commit_wake, latest_seq=3, wake=coalesced))
+                        self.assertEqual(gh.read_prs, [201, 202, 205, 203, 204])
+                        self.assertEqual(ObserverStore(local.state_dir).get_after_seq(), 3)
+
     def test_closure_group2_canonical_throttle_malformed_body_drift_early_hold_and_contradictory_feed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1725,6 +1786,12 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             )
             gh_fake = _FakeReadClient(auth_login="TeodorDjelic", prs={104: _make_pr()})
             obs_feed = ShadowObserver(cfg_feed, github_client=gh_fake, claims_reader=lambda: {})
+            for gap in (False, True):
+                with self.subTest(gap=gap), self.assertRaises(ReceiverClientError):
+                    obs_feed.observe(wake_response={
+                        "operator": "TeodorDjelic", "receiver_generation": "g1",
+                        "wake": None, "min_available_seq": 1, "latest_seq": 2, "cursor_gap": gap,
+                    })
             # Contradictory: min_available_seq=5 with before_seq=0 but cursor_gap=False
             with self.assertRaises(ReceiverClientError):
                 obs_feed.observe(
@@ -1761,9 +1828,64 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             self.assertEqual(gh_fake.requests_used, 0)
             self.assertEqual(ObserverStore(cfg_feed.state_dir).get_after_seq(), 0)
 
+    def test_pre_full_store_upgrade_retains_pending_work_and_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ObserverStore(Path(tmp) / "obs")
+            replay = store.commit_progress(after_seq=7, observations_to_persist=[{"summary": "keep"}])
+            pending = {"dedup_key": "repo:commit:abc", "rx_gen": "g", "pr_index": 2}
+            with closing(store._connect()) as conn:
+                conn.execute("PRAGMA auto_vacuum=NONE")
+                conn.execute("VACUUM")
+                conn.execute("INSERT INTO meta VALUES ('pending_commit', ?)", (json.dumps(pending),))
+                conn.commit()
+            reopened = ObserverStore(store.state_dir)
+            with closing(reopened._connect()) as conn:
+                self.assertEqual(conn.execute("PRAGMA auto_vacuum").fetchone()[0], 1)
+            self.assertEqual(reopened.get_pending_commit(pending["dedup_key"]), pending)
+            self.assertEqual(reopened.get_after_seq(), 7)
+            self.assertEqual(reopened.get_unflushed_runs(), [(replay, [{"summary": "keep"}])])
+
+    def test_observer_pinned_reader_quota_and_flushed_reclamation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(StorageQuotaExceededError):
+                ObserverStore(Path(tmp) / "obs", max_db_bytes=1)
+            self.assertLessEqual(sum(p.stat().st_size for p in (Path(tmp) / "obs").glob("observer.sqlite3*")), 1)
+            store = ObserverStore(Path(tmp) / "obs")
+            old = store.commit_progress(after_seq=1, observations_to_persist=[{"summary": "a" * 160000}])
+            store.mark_runs_flushed([old])
+            keep = store.commit_progress(after_seq=2, observations_to_persist=[{"summary": "keep"}])
+            with closing(store._connect()) as reader:
+                self.assertEqual(reader.execute("PRAGMA auto_vacuum").fetchone()[0], 1)
+                reader.execute("BEGIN")
+                reader.execute("SELECT * FROM meta").fetchall()
+                store.record_sweep_attempt("first")
+                store.max_db_bytes = store._projected_db_bytes(reader) + 1
+                for write in (
+                    lambda: store.mark_runs_flushed([keep]),
+                    lambda: store.record_sweep_attempt("second"),
+                    lambda: store.record_target_failure("test", "second"),
+                    lambda: store.ensure_identity("repo", "owner"),
+                    lambda: store.commit_progress(after_seq=3),
+                ):
+                    with self.assertRaises(StorageQuotaExceededError):
+                        write()
+                    physical = sum(p.stat().st_size for p in store.state_dir.glob("observer.sqlite3*"))
+                    self.assertLessEqual(physical, store.max_db_bytes)
+                self.assertEqual(store.get_after_seq(), 2)
+                self.assertEqual(store.get_last_sweep_attempt_at(), "first")
+                self.assertIsNone(store.get_target_failure("test"))
+                self.assertEqual(store.get_unflushed_runs(), [(keep, [{"summary": "keep"}])])
+
+            before = store.db_path.stat().st_size
+            with closing(store._connect()) as conn:
+                store.max_db_bytes = store._projected_db_bytes(conn, committing=True) + 8192
+            store.commit_progress(after_seq=3, observations_to_persist=[{"summary": "b" * 50000}])
+            self.assertLess(store.db_path.stat().st_size, before)
+            self.assertEqual(store.get_after_seq(), 3)
+            self.assertEqual(store.get_unflushed_runs()[0], (keep, [{"summary": "keep"}]))
+
     def test_closure_group3_atomic_stop_commit_startup_sidecar_and_bounded_observer_storage(self) -> None:
         from factory.operator.observer import _STOP_ABORTED_SENTINEL
-        from factory.operator.receiver import StorageQuotaExceededError
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

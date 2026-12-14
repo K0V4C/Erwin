@@ -26,6 +26,7 @@ _INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _PARA_BREAK_RE = re.compile(r"(\n[ \t]*\n)")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_RAW_HTML_OPEN = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[\s>]|$)", re.I)
 # Non-whitespace sentinel replaces inline code spans so "`note` <!-- erwin: Re: ID -->" is never standalone.
 _CODE_SPAN_SENTINEL = "\x00"
 
@@ -81,6 +82,7 @@ def strip_non_authoritative_markdown(
     fence_len = 0
     in_blockquote = False
     in_html_comment = False
+    raw_end = None
 
     for raw_line in normalized.split("\n"):
         if fence_char is not None:
@@ -91,6 +93,13 @@ def strip_non_authoritative_markdown(
             continue
 
         line = raw_line
+        if not in_html_comment:
+            if not raw_end and (opening := _RAW_HTML_OPEN.match(line)):
+                raw_end = f"</{opening[1].lower()}>"
+            if raw_end:
+                if raw_end in line.lower():
+                    raw_end = None
+                continue
         if strip_html_comments:
             # Strip HTML comments BEFORE dropping indented lines so an indented closing `-->`
             # still closes the comment instead of leaking hidden declarations.
@@ -159,7 +168,8 @@ def extract_reply_targets(raw_body: str) -> list[str]:
                 seen.add(target_id)
                 found.append(target_id)
 
-    for match in LEGACY_MARKER_RE.finditer(cleaned):
+    visible = strip_non_authoritative_markdown(raw_body, strip_html_comments=True)
+    for match in LEGACY_MARKER_RE.finditer(visible):
         target_id = match.group(1).strip()
         if TARGET_ID_RE.fullmatch(target_id) and target_id not in seen:
             seen.add(target_id)
