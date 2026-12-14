@@ -12,7 +12,8 @@ Every pull request targeting `main` runs `.github/workflows/erwin-builds.yml` (`
 ## Markdown-only PRs
 
 `detect-changes` uses one read-only full-history checkout on `ubuntu-latest` (5-minute timeout).
-It compares the merge-base to the PR head with `git diff --raw --no-renames -z`.
+It requires exactly one best ancestor from `git merge-base --all`, then compares
+that ancestor to the PR head with `git diff --raw --no-renames -z`.
 Only a nonempty list of additions or modifications (`A`/`M`, new mode `100644`)
 to root `*.md` or `docs/**/*.md` (including directly under `docs/`) sets `run_builds=false`.
 The suffix is case-sensitive; hidden components, traversal and control characters are excluded.
@@ -42,6 +43,7 @@ The `all-platform-builds` job exposes a single stable required status check name
 - Runs on `ubuntu-latest` with `timeout-minutes: 5`, `needs: [detect-changes, build]`, and `if: always()`.
 - `effective_skip` requires `EVENT_NAME=pull_request`, `DETECT_RESULT=success` and `RUN_BUILDS=false` together.
   Only then must `BUILD_RESULT` be `skipped`; otherwise it must be `success`.
+  Workflow cancellation fails even if the matrix was skipped after successful docs detection.
   A failed or cancelled matrix or an unverified skip never passes. A verified skip is not compilation proof.
 
 ## Security Posture

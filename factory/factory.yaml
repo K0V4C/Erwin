@@ -141,7 +141,7 @@ blueprint:
         file: stages/approve.md
       gates:
         human_escalation:
-          when: Approver returned ESCALATE (non-owner/external-contributor/unverifiable PR creator, risk.json auto_merge_eligible=false, assumptions, native/dependency change, budget exceeded, or max rounds hit).
+          when: Approver returned ESCALATE (non-owner/external-contributor/unverifiable PR creator, risk.json auto_merge_eligible=false, assumptions, native/dependency change, or budget exceeded).
           prompt: Ping @K0V4C and @TeodorDjelic on the GitHub issue/PR with decision.md and wait for human decision.
           outputs: "'approved' to merge, 'rework' with feedback, or 'close' to abort."
       to:

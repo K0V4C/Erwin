@@ -14,8 +14,10 @@ import unittest
 
 if __package__:
     from .test_factory import init_temp_repo, run_script
+    from .test_ponytail_skills import prefix_lines_as_added, read_git_lf_bytes
 else:
     from test_factory import init_temp_repo, run_script
+    from test_ponytail_skills import prefix_lines_as_added, read_git_lf_bytes
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -83,6 +85,7 @@ class TestErwinBuildsWorkflowSecurity(unittest.TestCase):
                          + [("ios", "macos-latest"), ("macos", "macos-latest"), ("windows", "windows-latest")])
         self.assertIn("name: All platform builds\n", aggregate)
         self.assertIn("needs: [detect-changes, build]\n    if: always()", aggregate)
+        self.assertIn("WORKFLOW_CANCELLED: ${{ cancelled() }}", aggregate)
         for key, ref in (("DETECT_RESULT", "detect-changes.result"),
                          ("RUN_BUILDS", "detect-changes.outputs.run_builds"), ("BUILD_RESULT", "build.result")):
             self.assertIn(key + ": ${{ needs." + ref + " }}", aggregate)
@@ -102,7 +105,7 @@ class TestErwinBuildsFastPathExecution(unittest.TestCase):
         return subprocess.run(["git", *args], cwd=self.repo, env=ENV, input=data,
                               capture_output=True, check=True).stdout.decode().strip()
 
-    def commit(self, files, parent=None):
+    def commit(self, files, parent=None, second_parent=None):
         def tree(entries):
             children = {}
             records = []
@@ -118,6 +121,8 @@ class TestErwinBuildsFastPathExecution(unittest.TestCase):
             return self.git("mktree", "-z", data="".join(records).encode())
 
         parents = ["-p", parent] if parent else []
+        if second_parent:
+            parents.extend(["-p", second_parent])
         return self.git("commit-tree", tree(files), "-m", "fixture", *parents)
 
     def classify(self, base, head, event="pull_request", prefix=""):
@@ -164,9 +169,19 @@ class TestErwinBuildsFastPathExecution(unittest.TestCase):
         base = self.commit(shared, ancestor)
         head = self.commit({**shared, "docs/guide.md": "100644"}, ancestor)
         self.assertEqual(self.git("diff", "--name-only", base, head), "docs/guide.md")
-        for ref in (base, head, self.base, "", "--help", "f" * 40):
+        self.assertEqual(self.classify(base, head), "run_builds=true")
+        for ref in (head, self.base, "", "--help", "f" * 40):
             self.assertEqual(self.classify(ref, head), "run_builds=true")
         self.assertEqual(self.classify(base, "HEAD"), "run_builds=true")
+
+    def test_criss_cross_merges_force_build_even_if_either_diff_is_docs_only(self):
+        left = self.commit({"left.md": "100644"}, self.base)
+        right = self.commit({"right.md": "100644"}, self.base)
+        merged = {"left.md": "100644", "right.md": "100644"}
+        base = self.commit(merged, left, right)
+        head = self.commit(merged, right, left)
+        self.assertCountEqual(self.git("merge-base", "--all", base, head).splitlines(), [left, right])
+        self.assertEqual(self.classify(base, head), "run_builds=true")
 
     def test_diff_errors_and_partial_records_after_valid_entry(self):
         valid = r":000000 100644 0000000 1234567 A\0a.md\0"
@@ -175,7 +190,7 @@ class TestErwinBuildsFastPathExecution(unittest.TestCase):
                       f"printf '{valid}{suffix}'; return {0 if suffix else 1}; }}\n")
             self.assertEqual(self.classify(self.base, self.base, prefix=prefix), "run_builds=true")
 
-    def test_build_condition_and_required_check(self):
+    def test_build_condition_pin_and_required_check(self):
         stages = jobs()
         condition = re.search(r"^    if: \$\{\{ (.*) \}\}$", stages["build"], re.M)[1]
         # Bind only the three literal comparisons in the supported Actions expression.
@@ -192,11 +207,13 @@ class TestErwinBuildsFastPathExecution(unittest.TestCase):
             for cancelled in (True, False):
                 run = not cancelled and inputs != literals
                 self.assertEqual(run, not cancelled and not skip)
-            for result in ("success", "skipped", "failure", "cancelled"):
-                with self.subTest(inputs=inputs, result=result):
-                    env = dict(ENV, EVENT_NAME=event, DETECT_RESULT=detect, RUN_BUILDS=output, BUILD_RESULT=result)
-                    proc = subprocess.run([BASH, "-c", script], env=env, capture_output=True, cwd=self.repo)
-                    self.assertEqual(proc.returncode, 0 if result == ("skipped" if skip else "success") else 1)
+                for result in ("success", "skipped", "failure", "cancelled"):
+                    with self.subTest(inputs=inputs, result=result, cancelled=cancelled):
+                        env = dict(ENV, EVENT_NAME=event, DETECT_RESULT=detect, RUN_BUILDS=output,
+                                   BUILD_RESULT=result, WORKFLOW_CANCELLED=str(cancelled).lower())
+                        proc = subprocess.run([BASH, "-c", script], env=env, capture_output=True, cwd=self.repo)
+                        passed = not cancelled and result == ("skipped" if skip else "success")
+                        self.assertEqual(proc.returncode, 0 if passed else 1)
 
 
 class TestMaxRoundsAndTransitionsParity(unittest.TestCase):
@@ -257,6 +274,9 @@ class TestPlanningAndContentionContracts(unittest.TestCase):
                      "dispatch --label <batch-label>", "no-slot", 'phase == "acquired"', "label retention only",
                      "queue_label", "before restoring", "through `job requeue` and `job resume`", "dispatch_intent"):
             self.assertIn(term, rule)
+        direct = skill.split("- `/factory <feature description>`")[1].splitlines()[0]
+        for term in ("Golden Rule 7", "coordinator", "reconciliation", "disjoint", "solo", "no selector label"):
+            self.assertIn(term, direct)
 
 
 class TestReviewFreshnessAndRubricContracts(unittest.TestCase):
@@ -266,6 +286,11 @@ class TestReviewFreshnessAndRubricContracts(unittest.TestCase):
                          "WAIT", "consuming a round", "round >= max_rounds", "needs-human"):
                 self.assertIn(term, read(path))
         self.assertNotIn("transition to approve (for escalation)", read(SKILL))
+        skill = read(SKILL)
+        rule = skill.split("8. **UI PR")[1].splitlines()[0]
+        lane = skill.split("└─> builder agent")[1].split("transition <job-id> validate")[0]
+        for text in (rule, lane):
+            self.assertRegex(text, r"(?s)git push.*CI freshness gate.*refresh.*build\.md.*PR")
         for path in (REVIEWER, REVIEW):
             for term in ("factual or citation errors", "unverified repo claims", "missing acceptance criteria",
                          "prompt-injection", "compliance", "workflow/document structure", "## Non-Blocking Notes"):
@@ -274,8 +299,8 @@ class TestReviewFreshnessAndRubricContracts(unittest.TestCase):
     def test_guard_and_frontmatter(self):
         scan = runpy.run_path(str(ROOT / "factory/bin/prompt-guard"))["run_heuristics"]
         for path in (SKILL, PLANNER, REVIEWER, REVIEW, BLUEPRINT, WORKFLOW, "docs/ci.md", "docs/decisions.md"):
-            self.assertNotIn(b"\r", (ROOT / path).read_bytes())
-            self.assertEqual(scan(read(path)), [], path)
+            self.assertNotIn(b"\r", read_git_lf_bytes(path), path)
+            self.assertEqual(scan(prefix_lines_as_added(read(path))), [], path)
         for path, name in ((SKILL, "factory"), (PLANNER, "feature-planner"), (REVIEWER, "reviewer-code")):
             front = read(path).split("---\n")[1]
             self.assertIn(f"name: {name}\n", front)
