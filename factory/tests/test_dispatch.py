@@ -8,7 +8,10 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from test_factory import BIN_DIR, clean_git_env, init_temp_repo
+if __package__:
+    from .test_factory import BIN_DIR, clean_git_env, init_temp_repo
+else:
+    from test_factory import BIN_DIR, clean_git_env, init_temp_repo
 
 
 SERVICE = """\
@@ -27,14 +30,26 @@ else:
 """
 
 WRAPPER = """\
-import os, runpy, sys, time
+import json, os, runpy, subprocess, sys, time
 from pathlib import Path
 bin_dir = Path.cwd()/'factory'/'bin'
 sys.path.insert(0, str(bin_dir))
 module = runpy.run_path(str(bin_dir/'dispatch'))
 namespace = module['main'].__globals__
 invoke = namespace['invoke']
+run = subprocess.run
+def offline(cmd, **kwargs):
+    if cmd[0] != 'gh':
+        return run(cmd, **kwargs)
+    number = cmd[-1].split('/')[-1]
+    assert cmd == ['gh', 'api', 'repos/K0V4C/Erwin/issues/' + number]
+    with Path('calls').open('a') as f: f.write('lookup ' + number + '\\n')
+    item = json.loads(Path('metadata').read_text())[number]
+    return subprocess.CompletedProcess(cmd, int(item is None), json.dumps(item), 'lookup failed')
+subprocess.run = offline
 def hooked(repo, script, *args):
+    if script == 'job':
+        with Path('calls').open('a') as f: f.write(' '.join(args[:2]) + '\\n')
     reply = invoke(repo, script, *args)
     if args[0] == 'queue' and 'RENDEZVOUS' in os.environ:
         barrier = Path(os.environ['RENDEZVOUS'])
@@ -51,7 +66,7 @@ module['main']()
 """
 
 
-class DispatchTests(unittest.TestCase):
+class DispatchFixture:
     def setUp(self):
         area = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
         self.addCleanup(area.cleanup)
@@ -77,21 +92,29 @@ class DispatchTests(unittest.TestCase):
                                        text=True, timeout=20).strip()
 
     def configure(self, repo, numbers):
+        self.metadata(repo, {n: "K0V4C" for n in numbers})
         (repo / "tickets.json").write_text(json.dumps([{"number": n, "title": f"task {n}"} for n in numbers]))
         (repo / "factory" / "config.local.json").write_text(json.dumps({"concurrency": 1,
                                                                          "worktree_root": str(repo.parent / "trees")}))
 
-    def run_dispatch(self, repo=None, *args, **env):
+    def metadata(self, repo, authors):
+        items = {n: {"number": n, "url": f"https://api.github.com/repos/K0V4C/Erwin/issues/{n}",
+                     "user": {"login": author}} for n, author in authors.items()}
+        (repo / "metadata").write_text(json.dumps(items))
+        return items
+
+    def run_dispatch(self, repo=None, *args, response="PASS\n", **env):
         repo = repo or self.repo
         proc = subprocess.run([sys.executable, "-c", WRAPPER, "--repo", str(repo), *args],
-                              cwd=repo, env={**self.env, **env}, capture_output=True, text=True, timeout=40)
+                              cwd=repo, env={**self.env, **env}, input=response,
+                              capture_output=True, text=True, timeout=40)
         events = [json.loads(line) for line in proc.stdout.splitlines()]
         return proc, events
 
     def ref(self, n):
         return self.git(self.origin, "show-ref", "--hash", f"refs/heads/factory-claims/issue-{n}")
 
-    def test_two_queue_dispatchers_scan_same_snapshot_authorize_intake_only_once(self):
+    def race(self, *args):
         barrier = self.root / "barrier"
         barrier.mkdir()
         workers = [self.root / w / "checkout" for w in ["alice", "bob"]]
@@ -101,7 +124,7 @@ class DispatchTests(unittest.TestCase):
             self.git(w, "remote", "set-url", "origin", self.remote)
             self.configure(w, [10])
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda w: self.run_dispatch(w, RENDEZVOUS=str(barrier)), workers))
+            results = list(pool.map(lambda w: self.run_dispatch(w, *args, RENDEZVOUS=str(barrier)), workers))
         intakes = []
         for w, (proc, events) in zip(workers, results):
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -117,6 +140,82 @@ class DispatchTests(unittest.TestCase):
             intakes.extend(handoffs)
         self.assertEqual(len(intakes), 1)
         self.assertEqual(intakes[0]["claim_sha"], self.ref(10))
+
+
+class DispatchTests(DispatchFixture, unittest.TestCase):
+    def test_two_queue_dispatchers_scan_same_snapshot_authorize_intake_only_once(self):
+        self.race()
+
+    def test_owner_race(self):
+        self.race("--owner-only", "--limit", "1")
+
+    def test_guard_eof_or_inexact_acknowledgment_cannot_start_job(self):
+        for response in ("", "PASS", "PASS \n", "FAIL\n"):
+            with self.subTest(response=response):
+                proc, events = self.run_dispatch(self.repo, "--owner-only", response=response)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual([e["event"] for e in events], ["guard", "error"])
+        self.assertNotIn("init", (self.repo / "calls").read_text())
+        self.assertFalse(self.git(self.origin, "for-each-ref", "refs/heads/factory-claims"))
+
+    def test_live_identity_before_job_skips_spoof_busy_stale_then_limits(self):
+        self.configure(self.repo, [10, 11, 12, 13, 14])
+        (self.repo / "factory/config.local.json").write_text('{"concurrency": 3}')
+        tickets = self.repo / "tickets.json"
+        rows = json.loads(tickets.read_text())
+        rows[0].update(author="TeodorDjelic", title="By @K0V4C")
+        rows[3].update(author="outsider")
+        tickets.write_text(json.dumps(rows))
+        self.metadata(self.repo, {10: "other", 11: "K0V4C", 12: "K0V4C", 13: "TeodorDjelic"})
+        self.git(self.origin, "update-ref", "refs/heads/factory-claims/issue-11", "HEAD")
+        (self.repo / "stale-12").touch()
+        proc, events = self.run_dispatch(self.repo, "--owner-only", "--limit", "1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(events[0], {"event": "external", "issue": 10})
+        self.assertEqual([e["event"] for e in events], ["external", "guard", "intake", "done"])
+        self.assertEqual((events[2]["issue"], events[2]["claim_sha"]), (13, self.ref(13)))
+        self.assertEqual([events[-1][k] for k in ("busy", "stale", "started")], [1, 1, 1])
+        self.assertEqual([line.split("-")[0] for line in (self.repo / "calls").read_text().splitlines()],
+                         ["lookup 10", "lookup 11", "lookup 11", "init issue", "lookup 12", "init issue",
+                          "lookup 13", "init issue", "resume issue"])
+        self.assertFalse(self.git(self.origin, "for-each-ref", "refs/heads/factory-claims/issue-10"))
+
+    def test_failed_metadata_never_reaches_init_manual_still_works(self):
+        item = self.metadata(self.repo, {10: "K0V4C"})[10]
+        for bad in [None, [], {}, dict(item, user=None), dict(item, user={"login": " "}),
+                    dict(item, number=11), dict(item, url="other"), dict(item, pull_request={})]:
+            with self.subTest(bad=bad):
+                (self.repo / "metadata").write_text(json.dumps({10: bad}))
+                proc, events = self.run_dispatch(self.repo, "--owner-only")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual([e["event"] for e in events], ["error"])
+        self.assertNotIn("init", (self.repo / "calls").read_text())
+        (self.repo / "metadata").unlink()
+        proc, events = self.run_dispatch()
+        self.assertEqual((proc.returncode, events[0]["event"]), (0, "intake"))
+
+    def test_recovery_rechecks_owner_without_replacing_claim(self):
+        (self.repo / "offline").touch()
+        proc, _ = self.run_dispatch(self.repo, "--owner-only")
+        self.assertNotEqual(proc.returncode, 0)
+        sha = self.ref(10)
+        marker = self.repo / "factory/jobs/.dispatch/10.json"
+        original = marker.read_bytes()
+        (self.repo / "offline").unlink()
+        self.configure(self.repo, [])
+        self.metadata(self.repo, {10: "other"})
+        (self.repo / "calls").unlink()
+        proc, events = self.run_dispatch(self.repo, "--owner-only")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([e["event"] for e in events], ["external", "done"])
+        self.assertEqual((self.repo / "calls").read_text().splitlines(), ["lookup 10"])
+        self.assertEqual(marker.read_bytes(), original)
+        self.assertEqual(self.ref(10), sha)
+        self.metadata(self.repo, {10: "K0V4C"})
+        proc, events = self.run_dispatch(self.repo, "--owner-only")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([e["event"] for e in events], ["guard", "intake", "done"])
+        self.assertEqual((events[1]["claim_sha"], events[1]["job_id"]), (sha, json.loads(original)["job"]))
 
     def test_single_slot_continues_after_busy_stale_and_duplicate_then_stops(self):
         self.git(self.origin, "update-ref", "refs/heads/factory-claims/issue-10", "HEAD")

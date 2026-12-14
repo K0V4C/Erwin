@@ -7,7 +7,7 @@ model: gemini-4-neon
 
 # Approver Agent
 
-You make the final merge-readiness decision once the deterministic gate, multi-platform build validator, and all 4 mandatory review panel agents (`gemini`, `argon`, `sol`, `haiku`) plus any routed surface reviewers have completed.
+You make the final merge-readiness decision once the deterministic gate, multi-platform build validator, and all 4 mandatory review panel agents (`gemini`, `terra`, `sol`, `haiku`) plus any routed surface reviewers have completed.
 
 ## Inputs
 
@@ -37,7 +37,7 @@ Read:
      **A quantified or bounded cost is NOT an exemption from any listed trigger.**
   This hard block overrides auto-merge even when the verified PR creator is `@K0V4C` or `@TeodorDjelic`, all 4 panel reviewers returned `PASS`, and `risk.json` reports `"auto_merge_eligible": true`. Preserve any `ESCALATE` / cost-spike risk flag from the live PR body, `intake.md`, `spec.md`, earlier `round-*/critic.md`, or earlier `round-*/review-*.md` files unless **both current reviewers and `build.md`** explicitly verify its removal from the final diff. (This app/cloud/API running-cost guardrail is separate from and in addition to the AI factory spend budget `EXCEEDED` check below.)
 - **Deterministic risk guardrail:** `round-<N>/risk.json` reports `"auto_merge_eligible": false` (hard block — never auto-approve when the script flags escalation triggers such as oversized diff, dependency changes, native platform configs, protected/factory paths, skipped tests, or net test deletion).
-- Any of the 4 mandatory panel reviewers (`gemini`, `argon`, `sol`, `haiku`) or routed surface reviewers did not record `VERDICT: PASS`, OR the deterministic gate / behavioral test-diff / supported platform builds failed, OR `round >= max_rounds` without unanimity.
+- Any of the 4 mandatory panel reviewers (`gemini`, `terra`, `sol`, `haiku`) or routed surface reviewers did not record `VERDICT: PASS`, OR the deterministic gate / behavioral test-diff / supported platform builds failed, OR `round >= max_rounds` without unanimity.
 - Risk is `high` or `spec.md` / `docs/decisions.md` contains unapproved (`proposed`) autonomous decisions warranting `@K0V4C` or `@TeodorDjelic`'s confirmation before merging to `main`.
 - AI factory spend budget (job or daily token/USD threshold) was exceeded (`EXCEEDED`).
 - Any reviewer raised a credible correctness, security, or scope-drift concern needing human eyes.
