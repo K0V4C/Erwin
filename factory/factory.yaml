@@ -158,7 +158,7 @@ x-erwin:
   concurrency: 6
   parallelWorktrees:
     enabled: true
-    maxConcurrent: 6
+    maxConcurrent: 12
     serializeMerges: true
     cleanupOnMerge: true
   maxRounds: 3
