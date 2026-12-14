@@ -10,7 +10,7 @@ Periodic PR and issue monitoring skill for `K0V4C/Erwin` (`factory/config.json -
 ## Invocation Modes
 
 - **`/pr-monitor`** (default): Check `manage_schedule(action="list")` first to avoid duplicates. If no `/pr-monitor` schedule is active, create one with `manage_schedule(action="create", interval="5m", prompt="/pr-monitor once")`, then immediately run one pass below.
-- **`/pr-monitor <interval>`** (e.g. `/pr-monitor 5m`, `/pr-monitor 10m`): **Reject** any interval below `5m` with an error (never allow sub-5m polling). If a `/pr-monitor` schedule already exists with a different interval, stop it and recreate with `<interval>`; otherwise reuse it and run one pass below.
+- **`/pr-monitor <interval>`** (e.g. `/pr-monitor 5m`, `/pr-monitor 10m`): **Reject** any interval below `5m` with an error (never allow sub-5m polling). Reuse a matching schedule; otherwise stop any mismatched schedule and create one with `<interval>` and prompt `/pr-monitor once`. In either case run one pass below.
 - **`/pr-monitor once`** (or when triggered by the scheduled timer): Run a single monitoring pass without creating another schedule.
 - **`/pr-monitor stop`**: List active schedules via `manage_schedule(action="list")` and stop any active `/pr-monitor` schedule via `manage_schedule(action="stop", id=...)`.
 
@@ -327,9 +327,8 @@ Enforce these bounds across every tick:
                    time.sleep(0.05)
            yield
 
-   def persist_snapshot_hash(state_file, digest):
-       if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-           raise SystemExit("invalid sha256 digest: expected 64 lowercase hex characters")
+   @contextmanager
+   def locked_state(state_file):
        path = Path(state_file)
        path.parent.mkdir(parents=True, exist_ok=True)
        lock_path = path.with_name("state.lock")
@@ -337,7 +336,7 @@ Enforce these bounds across every tick:
            state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
            if not isinstance(state, dict):
                raise SystemExit(f"invalid state JSON object in {path}")
-           state["last_snapshot_hash"] = digest
+           yield state
            fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
            try:
                with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -349,6 +348,12 @@ Enforce these bounds across every tick:
                if os.path.exists(tmp_name):
                    os.unlink(tmp_name)
                raise
+
+   def persist_snapshot_hash(state_file, digest):
+       if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+           raise SystemExit("invalid sha256 digest: expected 64 lowercase hex characters")
+       with locked_state(state_file) as state:
+           state["last_snapshot_hash"] = digest
 
    if __name__ == "__main__":
        args = sys.argv[1:]
@@ -363,7 +368,7 @@ Enforce these bounds across every tick:
    ```
 3. Follow the strict **two-phase capture-then-persist** flow so events arriving during triage/execution can never be swallowed:
    - **Phase 1 (Capture):** Run `python3 - <main_repo>` to capture `step0_digest` (pure read-only; never writes `state.json`). If Step 0 fails on any page/API call, **do NOT call `--write-digest`**, do NOT persist `last_snapshot_hash`, and do NOT silently exit as up-to-date — log the error and retry on the next tick.
-   - Reconcile any stale `in_flight` entries under `state.lock`, then compare `step0_digest` against `state.json -> last_snapshot_hash`. If `step0_digest` is unchanged **AND** `state.json -> deferred` is empty **AND** no active unfinished `comment_reply` journal (`status in {"in_flight", "failed"}`) or retry-eligible failed action (`status == "failed"`, `attempts < 2`, and `now >= next_retry_at`) is due, **exit silently immediately with zero LLM subagents launched**.
+   - Reconcile any stale `in_flight` entries under `state.lock`, then compare `step0_digest` against `state.json -> last_snapshot_hash`. If `step0_digest` is unchanged **AND** `state.json -> deferred` is empty **AND** no active unfinished `comment_reply` journal (`status in {"in_flight", "failed"}`) or retry-eligible failed action (`status == "failed"`, `attempts < 2`, and `now >= next_retry_at`) is due, **skip Steps 1–2 and digest persistence; go directly to Step 3**.
    - **Phase 2 (Persist exact captured digest):** Otherwise proceed to Step 1 (and revalidate/drain `state.json -> deferred` when capacity/budget is available). ONLY when Step 1 returns `NO_ACTION` OR after Step 2 completes with no actionable items remaining unscheduled, persist the **exact `step0_digest` captured in Phase 1** via `python3 - --state-file <main_repo>/factory/jobs/pr-monitor/state.json --write-digest <step0_digest>` (creates parent dir + `state.lock` on first use, updates `last_snapshot_hash` atomically under `state.lock`, and **never** re-fetches GitHub).
 
 ## Step 1: Read-Only Triage (`claude-haiku-5.5`)
@@ -423,7 +428,7 @@ Pass `ME`, `PEER`, `K0V4C/Erwin`, and the already-processed/deferred keys from `
 
 ### Triage Output & Silent Exit
 - If zero actionable items exist across (A)–(E) and `state.json -> deferred` is empty, Haiku MUST return literally: `NO_ACTION`.
-- **When Haiku returns `NO_ACTION`, persist the exact `step0_digest` captured in Step 0 Phase 1 via `--state-file <main_repo>/factory/jobs/pr-monitor/state.json --write-digest <step0_digest>` (without re-fetching GitHub), stop immediately, and exit silently.**
+- **When Haiku returns `NO_ACTION`, persist the exact `step0_digest` captured in Step 0 Phase 1 via `--state-file <main_repo>/factory/jobs/pr-monitor/state.json --write-digest <step0_digest>` (without re-fetching GitHub), skip Step 2 and go to Step 3.**
 
 ## Step 2: Execute Actionable Work (`gemini-4-neon`)
 
@@ -546,3 +551,192 @@ Execute actionable items in priority order:
   - **PRs requiring `PEER`'s GitHub approval and/or mandatory human sign-off:** `ME`-authored PRs (since GitHub forbids self-approval) and any PR gated on `Cost-Spike Risk: spike-risk`, `protected_paths` authorization, `risk-classify` (`auto_merge_eligible == false` / `RISK: high`), or `factory:needs-human` / `needs-human`.
   - **Factory-owned, paused, remotely claimed (`refs/heads/factory-claims/issue-*`), or unverifiable-claim PRs:** return strictly to their owning factory worker or human owner with **zero monitor edits/pushes**.
 - **Never** auto-approve or auto-merge any human-only gate, draft PR, or `ME`-authored PR.
+
+After all Step 2 actions finish or are durably deferred, apply Phase 2's persistence rule and continue to Step 3.
+
+## Step 3: One owner-only pickup
+
+Use this same pass for `once`, default and explicit intervals, and every timer tick. The Python below continues the Step 0 definitions. `monitor_pass` is the execution contract: `foreman` calls are **synchronous tool/agent work by you**, not another agent, shell command or a request to print a plan. Execute each boundary before continuing. Never hold `state.lock` across tools or agents.
+
+After Steps 0–2 run this exact command **once** from the trusted main checkout (Bash/Git Bash). This implements the `for ticket in pickup(repo)` boundary in `monitor_pass`, not an additional scan. Read stdout as JSONL; act on each event as specified below, including continuing the admitted factory job in this turn. Empty stdout with exit 0 is idle; a nonzero exit is never idle.
+
+```bash
+python -c 'import re, sys, textwrap
+from pathlib import Path
+repo = Path.cwd()
+sys.path.insert(0, str(repo / "factory/bin"))
+skill = (repo / ".github/skills/pr-monitor/SKILL.md").read_text(encoding="utf-8")
+scope = {"__name__": "monitor"}
+for name in ("snapshot", "pass"):
+    block = re.search(r"```python\n( *# pr-monitor-" + name + r":.*?)(?:```)", skill, re.S)
+    exec(textwrap.dedent(block[1]), scope)
+for ticket in scope["pickup"](repo):
+    print(scope["json"].dumps(ticket), flush=True)'
+```
+
+- `identity` returns verified `ME` per Identity above. `reconcile` performs Step 0's locked reconciliation and returns whether journals/retries are due. `triage` runs Step 1. `execute` finishes Step 2 (including budget rechecks), returning `True` only if nothing actionable remains unscheduled, `False` for deferral. Errors at any boundary **raise**, never count as deferral or idle. Apply the existing once-per-day alert on budget/telemetry failure and alert both owners on guard failure.
+- `guard` is a single pre-admission challenge from dispatch, not authorization. Only the first verified owner candidate triggers `prompt-guard --git-pull`; after it passes, recheck spend and telemetry before sending `PASS` on the private pipe. Dispatch rechecks live authorship before init. No paid guard on empty, external-only or no-slot scans. Do not pre-send consent, retry a scan, or run another guard for this handoff.
+- `external` is risk only: apply Step 2.1 `SUSPICIOUS_ISSUE` label and deduplicated owner escalation, updating flags under lock only on confirmation. Never reply to the outsider, start a job or remove a marker/claim. Handle these signals even if a later lookup fails. `done` ends the scan. Idle without alerts exits silently, with no new agents. Never cache admission by digest.
+- On the sole verified `intake`, **immediately act as factory Foreman** using `.github/skills/factory/SKILL.md` from `github fetch` (performed below). Never invoke `/factory run`, re-init, resume intake or poll. Pass trusted `author` separately from untrusted `request.md`. Execute `intake`, `route` (including `job set-routing` and verdict handling), `worktree` (transition to spec and create isolated worktree), `spec`, `spec_gate` (including required owner sign-off), `build` (include checks and required PR material; reserve initial publication for the single call below), then `validate` (factory gate), `critic`, `reviews`, `approval` and `finish` (only authorized disposition). Each boundary includes its normal transitions, spend checks, rework and escalation; return exactly `True` only to advance. Preserve all stops, review slots, claim checks, human gates and merge restrictions. This is factory work, never a monitor PR mutation.
+- `publish` uses only the factory's intent-recording `github create-pr`, which reconciles the exact existing claim, issue, head and base before creation. On lost delivery stop for human reconciliation; recovery only at the same publication boundary, never repeat intake or bypass an ambiguous intent. Any malformed stream, missing `done`, crash or uncertain handoff is an error: preserve evidence, alert both owners and **do not replay**.
+
+```python
+# pr-monitor-pass:
+import math, sqlite3
+from datetime import datetime, timezone
+
+OWNERS = {"K0V4C", "TeodorDjelic"}
+
+def factory(repo, tool, *args):
+    cmd = [sys.executable, repo / "factory/bin" / tool, *args]
+    return json.loads(subprocess.run(cmd, cwd=repo, check=True, capture_output=True,
+                                     text=True, encoding="utf-8").stdout)
+
+def budget(repo):
+    from factory_lib import load_config
+    usage = load_config(repo).get("usage", {})
+    db = Path(usage.get("session_db_path", "~/.copilot/session-store.db")).expanduser().resolve()
+    connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+    try:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"sessions", "assistant_usage_events"} <= tables:
+            raise RuntimeError("Missing usage telemetry")
+    finally:
+        connection.close()
+    report = factory(repo, "usage", "--repo", repo, "--db", db, "summary", "--format", "json")
+    days, alerts = report["by_day"], report["alerts"]
+    if not isinstance(days, list) or not isinstance(alerts, list):
+        raise RuntimeError("Invalid usage report")
+    today = datetime.now(timezone.utc).date().isoformat()
+    spent = next((r["estimated_usd"] for r in days if r["date"] == today), 0)
+    limit = report["budgets"]["daily_usd"]
+    if (not all(type(v) in (float, int) and math.isfinite(v) and v >= 0 for v in (spent, limit))
+            or spent >= limit or any(a["scope"] == "daily" and a["level"] == "EXCEEDED" for a in alerts)):
+        raise RuntimeError("Daily budget unavailable or exhausted")
+
+def scan(repo):
+    cmd = [sys.executable, repo / "factory/bin/dispatch", "--owner-only", "--limit", "1"]
+    guarded = done = False
+    with subprocess.Popen(cmd, cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        for line in proc.stdout:
+            event = json.loads(line)
+            kind = event["event"]
+            if done or kind == "error":
+                raise RuntimeError(event.get("reason", "Unexpected dispatch output"))
+            if kind == "guard":
+                if guarded:
+                    raise RuntimeError("Duplicate guard challenge")
+                try:
+                    check_prompt(repo)
+                    budget(repo)
+                except BaseException:
+                    # Let dispatch report the refused handoff before closing its output.
+                    proc.stdin.close()
+                    proc.stdout.read()
+                    raise
+                proc.stdin.write(b"PASS\n")
+                proc.stdin.close()
+                guarded = True
+                continue
+            if kind == "intake" and not guarded:
+                raise RuntimeError("Unguarded intake")
+            done = kind == "done"
+            yield event
+        proc.stdin.close()
+        if proc.wait() or not done:
+            raise RuntimeError("Incomplete dispatch; reconcile before continuing")
+
+def check_prompt(repo):
+    guard = factory(repo, "prompt-guard", "--git-pull", "--json")
+    audit = guard["llm"]
+    checked = audit["executed"] is True and audit["verdict"] in ("PASS", "WARN")
+    empty = audit["verdict"] == "SKIPPED" and guard["summary"] in (
+        "No new commit range detected in ORIG_HEAD..HEAD.", "No textual content to scan.")
+    if guard["verdict"] not in ("PASS", "WARN") or not (checked or empty):
+        raise RuntimeError("Prompt guard failed")
+
+def pickup(repo):
+    from factory_lib import load_config
+    from issue_claim import verify_job_claim
+    budget(repo)
+    jobs = repo / "factory/jobs"
+    ticket = None
+    for event in scan(repo):
+        kind = event["event"]
+        if kind == "done":
+            if event["started"] != int(ticket is not None) or event["status"] != ("started" if ticket else "idle"):
+                raise RuntimeError("Inconsistent dispatch result")
+            continue
+        n = event["issue"]
+        if type(n) is not int or n < 1 or ticket is not None:
+            raise RuntimeError("Invalid or duplicate handoff")
+        if kind == "external":
+            with locked_state(jobs / "pr-monitor/state.json") as state:
+                record = state.setdefault("issues", {}).setdefault(str(n), {})
+                record.update(external=True, risk="high", last_at=datetime.now(timezone.utc).isoformat())
+            yield event
+        elif kind == "intake":
+            ticket = event
+        else:
+            raise RuntimeError("Unexpected dispatch event")
+    if not ticket:
+        return
+    job = ticket["job_id"]
+    if not re.fullmatch(rf"issue-{n}-[a-f0-9]{{32}}", job):
+        raise RuntimeError("Unexpected job ID")
+    directory = jobs / job
+    data = json.loads((directory / "job.json").read_text(encoding="utf-8"))
+    claim = data["claim"]
+    if (not data.get("dispatch_intent") or data["stage"] != "intake"
+            or (data["id"], data["issue"], claim["job"], claim["issue"], claim["sha"], claim["run"])
+            != (job, n, job, n, ticket["claim_sha"], ticket["run"])):
+        raise RuntimeError("Unbound handoff")
+    verify_job_claim(repo, load_config(repo), data)
+    request = directory / "request.md"
+    issue = factory(repo, "github", "fetch", str(n), "--out", request)
+    if issue["number"] != n or issue["author"] not in OWNERS or not request.is_file():
+        raise RuntimeError("Unverified fetched issue; hold for human review")
+    yield dict(ticket, author=issue["author"], request=str(request))
+
+def publish(repo, ticket):
+    result = factory(repo, "github", "create-pr", ticket["job_id"])
+    if result["job_id"] != ticket["job_id"] or type(result["pr_number"]) is not int or result["pr_number"] <= 0:
+        raise RuntimeError("Unconfirmed publication")
+    return result["pr_number"]
+
+def monitor_pass(repo, mode, foreman):
+    if mode != "once":
+        interval = re.fullmatch(r"(\d+)([smhd])", mode)
+        if not interval or int(interval[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[interval[2]] < 300:
+            raise RuntimeError("Invalid monitor interval")
+    if foreman("identity") not in OWNERS:
+        raise RuntimeError("Unauthorized monitor pass")
+    budget(repo)
+    digest = compute_snapshot(repo)
+    path = repo / "factory/jobs/pr-monitor/state.json"
+    due = foreman("reconcile")
+    with locked_state(path) as state:
+        deferred = bool(state.get("deferred"))
+        changed = state.get("last_snapshot_hash") != digest
+    if changed or deferred or due:
+        actions = foreman("triage")
+        if actions == "NO_ACTION":
+            if deferred:
+                raise RuntimeError("Deferred work requires revalidation")
+            persist_snapshot_hash(path, digest)
+        else:
+            budget(repo)
+            if foreman("execute", actions) is True:
+                persist_snapshot_hash(path, digest)
+    for ticket in pickup(repo):
+        if ticket["event"] == "external":
+            foreman("external", ticket["issue"])
+            continue
+        for stage in ("intake", "route", "worktree", "spec", "spec_gate", "build"):
+            if foreman(stage, ticket) is not True:
+                return
+        ticket["pr_number"] = publish(repo, ticket)
+        for stage in ("validate", "critic", "reviews", "approval", "finish"):
+            if foreman(stage, ticket) is not True:
+                return
+```
