@@ -1,0 +1,319 @@
+"""Trusted main-checkout subprocess boundary. Never used by the receiver or shadow."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+from .config import normalize_owner
+from .gates import pin
+from .receiver import read_private_secret_file
+from .writer import WriteBlockedError, detached
+
+
+def require(ok, reason):
+    if not ok:
+        raise WriteBlockedError(reason)
+
+
+class OwnerHost:
+    def __init__(self, cfg, shared, reads):
+        self.root, self.me, self.shared, self.reads = cfg.repo_root, cfg.operator, shared, reads
+        self.bin = self.root / "factory/bin"
+        self.jobs, self.landings, self.reports = {}, {}, {}
+        require(self.root == Path(__file__).resolve().parents[2] and cfg.repo == "K0V4C/Erwin"
+                and cfg.mode == "live" and cfg.enabled is True, "owner adapter requires trusted checkout")
+        require(self.git("symbolic-ref", "--short", "HEAD") == "main"
+                and not self.git("status", "--porcelain", "--", "factory/bin", "factory/operator",
+                                 "factory/checks.sh", "factory/config.json"), "trusted main required")
+        for kind in ([], ["--push"]):
+            url = self.git("remote", "get-url", *kind, "--all", "origin")
+            require(re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)K0V4C/Erwin(?:\.git)?",
+                                 url), "unexpected origin")
+        require(not os.environ.get("GH_HOST") or os.environ["GH_HOST"] == "github.com", "wrong gh host")
+        try:
+            self.owner_only = "--owner-only" in self.run(self.command("dispatch", "--help"))
+        except (WriteBlockedError, OSError, subprocess.SubprocessError):
+            self.owner_only = False
+
+    def run(self, args, *, cwd=None, body=None, timeout=60):
+        result = subprocess.run(args, cwd=cwd or self.root, input=body, text=True, encoding="utf-8",
+                                capture_output=True, timeout=timeout, check=False,
+                                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"})
+        require(result.returncode == 0, "owner subprocess failed")
+        return result.stdout.strip()
+
+    def git(self, *args, cwd=None):
+        return self.run(["git", *args], cwd=cwd)
+
+    def command(self, name, *args):
+        return [sys.executable, str(self.bin / name), "--repo", str(self.root), *args]
+
+    def script(self, name, *args):
+        return json.loads(self.run(self.command(name, *args), timeout=900))
+
+    def api(self, path, method="GET", **payload):
+        self.reads._consume_request()
+        command = ["gh", "api", "--hostname", "github.com", "--method", method, "repos/K0V4C/Erwin/" + path]
+        if payload:
+            command.extend(["--input", "-"])
+        return json.loads(self.run(command, body=json.dumps(payload) if payload else None))
+
+    def scan(self, guard, intake):
+        """One JSONL scan. No issue number is selected or claimed by this host."""
+        require(self.owner_only, "guarded dispatcher unavailable")
+        args = self.command("dispatch", "--owner-only", "--limit", "1")
+        with subprocess.Popen(args, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, encoding="utf-8") as proc:
+            timer = threading.Timer(1200, proc.kill)
+            timer.start()
+            guarded = started = done = False
+            try:
+                for line in proc.stdout:
+                    event = json.loads(line)
+                    kind = event["event"]
+                    require(not done, "unexpected dispatch trailer")
+                    if kind == "external":
+                        continue
+                    if kind == "guard":
+                        require(not guarded and event == {"event": "guard"}, "unexpected guard")
+                        guard()
+                        report = self.script("prompt-guard", "--full", "--json")
+                        require(report["verdict"] == report["llm"]["verdict"] == "PASS", "prompt guard failed")
+                        guard(authorize=True)
+                        guarded = True
+                        proc.stdin.write("PASS\n")
+                        proc.stdin.flush()
+                    elif kind == "intake":
+                        require(guarded and not started, "unauthorized intake")
+                        started = True
+                        intake(event)
+                    elif kind == "done":
+                        require(event["started"] == int(started) and
+                                event["status"] == ("started" if started else "idle"), "dispatch mismatch")
+                        done = True
+                    else:
+                        raise WriteBlockedError("dispatch failed")
+                require(done and proc.wait(timeout=10) == 0, "incomplete dispatch")
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+
+    def admitted(self, event):
+        n, job = event["issue"], event["job_id"]
+        require(re.fullmatch(fr"issue-{n}-[a-f0-9]{{32}}", job), "invalid intake job")
+        status = self.script("job", "status", job)
+        claim = status["claim"]
+        return (status["id"] == job and status["issue"] == n and status["stage"] == "intake"
+                and bool(status.get("dispatch_intent")) and claim["job"] == job and claim["issue"] == n
+                and claim["sha"] == event["claim_sha"] and claim["run"] == event["run"]
+                and self.local_claim(n, claim["sha"], job))
+
+    def local_claim(self, issue, sha, job):
+        status = self.script("job", "claim-status", str(issue))
+        return (status["sha"] == sha and status["owner"]["job"] == job
+                and any(row["job"] == job and row["sha"] == sha and row["phase"] == "acquired"
+                        and row["owner"] == status["owner"]["owner"] for row in status["local"]))
+
+    def worker_status(self, token):
+        # A crashed prompt guard has no trustworthy exit receipt.
+        return "unknown"
+
+    def verify_claim(self, issue, sha, branch):
+        _, admission = self.shared.read(f"issue-{issue}")
+        if not admission or admission.get("claim_sha") != sha:
+            return None
+        job = admission["job"]
+        if branch != "factory/" + job:
+            return None
+        owner = normalize_owner(admission["writer_owner"])
+        if owner == self.me:
+            if not self.local_claim(issue, sha, job):
+                return None
+            self.jobs[branch] = job
+        else:
+            status = self.script("job", "claim-status", str(issue))
+            if (status["sha"] != sha or status["owner"]["job"] != job
+                    or status["owner"]["head"] != branch or status["owner"]["run"] != admission["run"]):
+                return None
+        return owner
+
+    def fetch(self, pr):
+        for branch, sha in ((pr.base_ref, pr.base_sha), (pr.head_ref, pr.head_sha)):
+            ref = "refs/heads/" + branch
+            self.git("check-ref-format", ref)
+            require(self.git("ls-remote", "--refs", "origin", ref).split() == [sha, ref], "remote ref drift")
+            self.git("fetch", "--no-write-fetch-head", "--no-tags", "--refmap=", "origin", ref)
+            require(self.git("rev-parse", "--verify", sha + "^{commit}") == sha, "missing pin")
+
+    def checks(self, pr):
+        key = (pr.number, *pin(pr))
+        if key in self.reports:
+            return self.reports[key]
+        with detached(self.root, pr) as path:
+            args = ("--target", str(path), "--base", pr.base_sha)
+            risk = self.script("risk-classify", *args)
+            require(risk["base_ref"] == pr.base_sha and type(risk["files_changed"]) is int
+                    and risk["files_changed"] == len(pr.changed_files) > 0
+                    and type(risk["auto_merge_eligible"]) is bool, "invalid risk report")
+            self.run(["bash", str(self.root / "factory/checks.sh"), str(path)], timeout=1800)
+            diff = self.script("verify-test-diff", *args)
+            require(diff.get("base_ref") == pr.base_sha and diff.get("verdict") == "PASS"
+                    and diff.get("results") and all(row["status"] == "VERIFIED_REGRESSION_GUARD"
+                                                    for row in diff["results"]), "test diff not proven")
+        self.reports[key] = risk
+        return risk
+
+    def proof(self, pr):
+        self.fetch(pr)
+        risk = self.checks(pr)
+        eligible = risk["auto_merge_eligible"] and risk["computed_risk"] in ("low", "medium") \
+            and risk["escalation_triggers"] == []
+        surfaces = set()
+        for n in pr.linked_issue_numbers:
+            _, admission = self.shared.read(f"issue-{n}")
+            if admission:
+                # Route the superset on both PCs: claim-status does not expose remote job routing.
+                surfaces.update(("security", "ui"))
+                if admission["writer_owner"] == self.me:
+                    job = self.script("job", "status", admission["job"])
+                    require(job["claim"]["sha"] == admission["claim_sha"], "job claim changed")
+                    surfaces.update(job["surfaces"])
+                    eligible = eligible and job["stage"] == "merging" and job.get("pr_number") == pr.number
+        self.landings[pr.number] = (pr.head_ref, pr.head_sha, self.jobs.get(pr.head_ref))
+        return dict(pin=pin(pr), surfaces=sorted(surfaces), risk_classify=True, checks=True, test_diff=True,
+                    auto_merge_eligible=eligible, human_gates=[] if eligible else ["risk"])
+
+    def flag(self, target, labels):
+        self.api(f"issues/{int(target.split('-')[1])}/labels", "POST", labels=labels)
+
+    def submit_pr_review(self, number, event, body, sha):
+        self.api(f"pulls/{number}/reviews", "POST", event=event, body=body, commit_id=sha)
+
+    def post_pr_comment(self, number, body):
+        self.api(f"issues/{number}/comments", "POST", body=body)
+
+    def reply_review_thread(self, number, root, body):
+        self.api(f"pulls/{number}/comments/{int(root)}/replies", "POST", body=body)
+
+    def existing_writer(self, pr, claim):
+        if not claim:
+            require(f"branch refs/heads/{pr.head_ref}" not in self.git("worktree", "list", "--porcelain").splitlines(),
+                    "branch already has a local writer")
+            return self.root.parent / "Erwin-pr-monitor-worktrees" / f"pr-{pr.number}-{pr.head_sha[:8]}-reply"
+        job = self.script("job", "status", self.jobs[pr.head_ref])
+        require(job["stage"] == "build" and job["claim"]["sha"] == claim
+                and job["branch"] == pr.head_ref and job["pr_number"] == pr.number, "not the current builder")
+        return Path(job["worktree"])
+
+    def prepare(self, token, pr, route):
+        self.fetch(pr)
+        claimed = pr.head_ref in self.jobs
+        if route and claimed:
+            require(self.git("symbolic-ref", "--short", "HEAD", cwd=route) == pr.head_ref,
+                    "wrong existing branch")
+            path = route
+        else:
+            path = route or (self.root.parent / "Erwin-pr-monitor-worktrees" /
+                             f"pr-{pr.number}-{pr.head_sha[:8]}-council-{token}")
+            require(not os.path.lexists(path), "checkout already reserved")
+            self.git("worktree", "add", "--detach", str(path), pr.head_sha)
+        require(self.git("rev-parse", "HEAD", cwd=path) == pr.head_sha
+                and not self.git("status", "--porcelain", cwd=path), "dirty or stale worker checkout")
+        return dict(path=str(path), temporary=not (route and claimed))
+
+    def completion(self, request):
+        result = json.loads(read_private_secret_file(Path(request["result_file"])))
+        require(isinstance(result, dict) and all(result.get(k) == request[k] for k in ("token", "actor", "pin", "number"))
+                and result.get("exited") is True, "unverified worker exit or wrong handoff")
+        path = Path(request["path"])
+        results = result["results"]
+        require(isinstance(results, dict) and set(results) == set(request["slots"]), "incomplete worker results")
+        expected = request["pin"][2]
+        if "rework" in results:
+            require(isinstance(results["rework"], dict), "invalid rework receipt")
+            expected = results["rework"].get("sha", expected)
+        require(self.git("rev-parse", "HEAD", cwd=path) == expected
+                and not self.git("status", "--porcelain", cwd=path), "worker checkout drift")
+        return results
+
+    def cleanup(self, request):
+        if request["temporary"]:
+            path = Path(request["path"])
+            if path.exists():
+                self.git("worktree", "remove", str(path))
+
+    def verify_fix(self, route, old, new):
+        self.git("merge-base", "--is-ancestor", old, new, cwd=route)
+        paths = self.git("diff", "--no-renames", "--name-only", "-z", old, new, cwd=route)
+        require(paths and not any(p.startswith(("factory/bin/", "factory/config.json", "factory/checks.sh",
+                                               ".githooks/", ".github/workflows/")) for p in paths.split("\0")),
+                "fix requires human approval")
+        return self.git("rev-parse", "HEAD", cwd=route) == new and not self.git("status", "--porcelain", cwd=route)
+
+    def push(self, route, branch, sha, expected):
+        ref = "refs/heads/" + branch
+        self.git("check-ref-format", ref)
+        self.git("push", "--no-follow-tags", "--no-mirror", "--recurse-submodules=no",
+                 f"--force-with-lease={ref}:{expected}", "origin", f"{sha}:{ref}")
+
+    def verify_push(self, pr, old, actor):
+        self.git("merge-base", "--is-ancestor", old, pr.head_sha)
+        ref = "refs/heads/" + pr.head_ref
+        if actor != self.me or self.git("ls-remote", "--refs", "origin", ref).split() != [pr.head_sha, ref]:
+            return False
+        # Commit attribution alone cannot identify who pushed the ref.
+        for page in range(1, 4):
+            rows = self.api(f"events?per_page=100&page={page}")
+            require(isinstance(rows, list), "invalid push history")
+            for event in rows:
+                if event["type"] != "PushEvent":
+                    continue
+                data = event["payload"]
+                if data.get("ref") == ref and data.get("head") == pr.head_sha:
+                    return (data.get("before") == old and event["actor"]["login"] == actor
+                            and event["repo"]["name"] == "K0V4C/Erwin")
+            if len(rows) < 100:
+                break
+        return False
+
+    def merge_pr(self, number, sha):
+        branch, head, job = self.landings[number]
+        require(head == sha, "stale landing")
+        if job:
+            status = self.script("job", "status", job)
+            require(status.get("pr_number") == number and status["stage"] == "merging"
+                    and status["branch"] == branch and self.git("rev-parse", f"refs/heads/{branch}") == sha,
+                    "factory landing not authorized")
+            self.script("github", "merge-pr", job, "--pr-number", str(number))
+            return
+        self.api(f"pulls/{number}/merge", "PUT", sha=sha, merge_method="merge")
+
+    def verify_merge(self, pr, actor):
+        row = self.api(f"pulls/{pr.number}")
+        return (row["number"] == pr.number and row["merged"] is True and row["head"]["sha"] == pr.head_sha
+                and row["merge_commit_sha"] == pr.merge_commit_sha and row["merged_by"]["login"] == actor == self.me)
+
+    def release_claim(self, issue, sha):
+        _, admission = self.shared.read(f"issue-{issue}")
+        require(admission and admission["claim_sha"] == sha and admission["writer_owner"] == self.me,
+                "unknown terminal claim")
+        job = admission["job"]
+        status = self.script("job", "status", job)
+        require(status["claim"]["sha"] == sha and status["issue"] == issue, "terminal job mismatch")
+        if status["stage"] == "merging":
+            if not status.get("merge_sha"):
+                # The bridge's already-merged branch records its missing receipt without another PUT.
+                require(self.script("github", "merge-status", job) == "merged", "unconfirmed bridge merge")
+                receipt = self.script("github", "merge-pr", job, "--pr-number", str(status["pr_number"]))
+                require(receipt["merged"] is True and receipt["pr_number"] == status["pr_number"],
+                        "invalid terminal receipt")
+            self.run(self.command("job", "transition", job, "merged"))
+        elif status["stage"] != "merged":
+            return False
+        self.run(self.command("job", "cleanup", job))
+        return self.script("job", "claim-status", str(issue))["sha"] is None

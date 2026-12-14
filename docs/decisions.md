@@ -62,3 +62,11 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Context:** An observer must not drop unflushed output under space pressure or leave a permanent stop. Closing a busy connection with unread bytes could reset the Windows response.
 - **Options:** Count only committed database bytes and close immediately; or reserve log headroom, recover flushed space, and allow bounded input draining.
 - **Choice:** Use SQLite auto_vacuum=FULL with pending WAL headroom and reclaim only flushed output. This can reject work early. A stop sentinel is next_run_only rather than persistent disablement. Windows busy responses allow a shared 20 ms input drain deadline, trading bounded delay for a complete response.
+
+## D-008: Keep operator worker handoffs and ambiguous effects recoverable
+- **Date:** 2026-12-14T10:48:33+00:00
+- **Job:** local-operator-coordination
+- **Status:** proposed
+- **Context:** The Foreman launches workers outside the finite coordinator process. A crash cannot imply that a worker exited or that a pending write failed.
+- **Options:** Launch workers directly and retry on timeout; or persist an owner-private intent, require a worker exit receipt, and reconcile remote state before releasing shared capacity.
+- **Choice:** Use the trusted Foreman as worker host, private completion receipts and shared Git leases. Keep unconfirmed effects reserved for reconciliation rather than repeating a write. Keep live mode disabled by default.

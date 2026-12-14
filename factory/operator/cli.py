@@ -1,4 +1,4 @@
-"""Minimal default-off read-only CLI for factory.operator (Slice 1)."""
+"""Default-off receiver, observer and finite coordination commands."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,7 @@ def _add_common_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool
     parser.add_argument(
         "--mode",
         default=d,
-        help="Explicit runtime mode: disabled (default) or shadow (--mode live is deferred).",
+        help="Explicit mode: disabled (default), shadow, or live (coordination only).",
     )
     parser.add_argument(
         "--allow-shadow",
@@ -54,7 +55,7 @@ def _add_common_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool
 def build_parser() -> argparse.ArgumentParser:
     parser = _JsonArgumentParser(
         prog="python3 -m factory.operator",
-        description="Disabled-by-default signed loopback receiver + read-only shadow observer (Slice 1).",
+        description="Disabled-by-default receiver, observer and finite operator coordination.",
     )
     _add_common_args(parser, suppress_defaults=False)
 
@@ -63,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     status_p = sub.add_parser("status", help="Print effective operator posture and exit.")
     _add_common_args(status_p, suppress_defaults=True)
 
-    obs_p = sub.add_parser("observe", help="Run one finite read-only shadow observation cycle.")
+    obs_p = argparse.ArgumentParser(add_help=False)
     _add_common_args(obs_p, suppress_defaults=True)
     obs_p.add_argument("--once", action="store_true", default=True, help="Run one finite cycle and exit.")
     obs_p.add_argument("--sweep", action="store_true", default=False, help="Run one finite recovery sweep if due.")
@@ -80,7 +81,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bounded wait seconds (0..30) for a matching wake event.",
     )
 
-    stop_p = sub.add_parser("stop", help="Write atomic cooperative stop sentinel (opt-in shadow only).")
+    sub.add_parser("observe", parents=[obs_p], help="Run one finite read-only shadow observation cycle.")
+    tick = sub.add_parser("tick", parents=[obs_p], help="Coordinate one finite cycle.")
+    tick.add_argument("--freed", action="store_true")
+    tick.add_argument("--extend-pr", type=int)
+    complete = sub.add_parser("complete-handoff", help="Reconcile a persisted reservation against canonical state.")
+    _add_common_args(complete, suppress_defaults=True)
+    complete.add_argument("--handoff-id")
+    stop_p = sub.add_parser("stop", help="Write atomic cooperative stop sentinel.")
+    stop_p.add_argument("--coordination", action="store_true")
     _add_common_args(stop_p, suppress_defaults=True)
     stop_p.add_argument("--reason", default="operator_stop", help="Stop reason.")
 
@@ -116,6 +125,7 @@ def main(argv: list[str] | None = None) -> int:
             mode_override=args.mode,
             allow_shadow=bool(args.allow_shadow),
             state_dir_override=state_dir,
+            coordination=cmd in ("tick", "complete-handoff") or getattr(args, "coordination", False),
         )
     except (ValueError, OSError) as exc:
         return _emit_error(str(exc))
@@ -150,7 +160,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "stop":
         try:
-            store = ObserverStore(cfg.state_dir, max_db_bytes=cfg.max_db_bytes)
+            directory = cfg.state_dir
+            if args.coordination:
+                directory /= "writer" if cfg.mode == "live" else "planner"
+            store = ObserverStore(directory, max_db_bytes=cfg.max_db_bytes)
             sentinel = store.write_stop_sentinel(reason=args.reason)
             print(json.dumps({"status": "stop_requested", "scope": "next_run_only", "sentinel": str(sentinel), "writes": 0}, sort_keys=True))
             return 0
@@ -213,7 +226,11 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             server.server_close()
 
-    if cmd == "observe":
+    if cmd == "complete-handoff":
+        if cfg.mode != "live" or not args.handoff_id:
+            return _emit_error("Completion requires live coordination and --handoff-id")
+        args.wait_seconds, args.receiver_url = 0, None
+    if cmd in ("observe", "tick", "complete-handoff"):
         if not math.isfinite(args.wait_seconds) or args.wait_seconds < 0 or args.wait_seconds > 30.0:
             return _emit_error(f"--wait-seconds must be finite and within [0, 30], got {args.wait_seconds!r}")
         try:
@@ -235,6 +252,29 @@ def main(argv: list[str] | None = None) -> int:
                 max_requests_per_pr=cfg.max_requests_per_pr,
                 max_requests_per_tick=cfg.max_requests_per_tick,
             )
+            if cmd != "observe":
+                from .coordinator import OperatorCoordinator
+                from .github_client import read_remote_claims
+                from .state import GitRefSharedStateStore
+
+                shared = None
+                owner_effects = None
+                if cfg.mode == "live":
+                    from .host import OwnerHost
+                    if (args.remote, args.git_bin, args.gh_bin) != ("origin", "git", "gh"):
+                        raise ValueError("live coordination requires canonical tools and origin")
+                    shared = GitRefSharedStateStore(cfg.repo_root)
+                    owner_effects = OwnerHost(cfg, shared, gh)
+                coordinator = OperatorCoordinator(
+                    cfg, gh, lambda: read_remote_claims(cfg.repo_root, remote=args.remote, git_executable=args.git_bin),
+                    shared=shared, effects=owner_effects)
+                result = coordinator.tick(pull_client=pull_client, wait_seconds=args.wait_seconds,
+                                          freed=getattr(args, "freed", False),
+                                          sweep=getattr(args, "sweep", False),
+                                          completion=getattr(args, "handoff_id", None),
+                                          extension=getattr(args, "extend_pr", None))
+                print(json.dumps(result, sort_keys=True))
+                return 0
             observer = ShadowObserver(
                 cfg,
                 github_client=gh,
@@ -251,6 +291,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.flush()
             observer.ack_flushed_runs()
             return 0
+        except (KeyError, TypeError, subprocess.SubprocessError):
+            return _emit_error("invalid or incomplete host response; reconcile pending effects")
         except (ValueError, OSError, CanonicalReadError, ReceiverClientError, sqlite3.Error, RuntimeError) as exc:
             return _emit_error(str(exc))
 

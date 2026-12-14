@@ -1,7 +1,8 @@
-"""Configuration loader and fail-closed defaults for factory.operator (Slice 1 read-only)."""
+"""Default-off configuration; only coordination commands can request live mode."""
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from dataclasses import dataclass, field
@@ -82,9 +83,9 @@ class OperatorConfig:
     state_dir: Path = field(default_factory=lambda: Path("factory/jobs/operator/K0V4C"))
 
     def __post_init__(self) -> None:
-        if self.mode == "live":
-            raise ValueError("Live mode is deferred to #100 follow-up; Slice 1 supports only disabled and shadow.")
-        if self.mode not in VALID_MODES:
+        if self.mode == "live" and self.enabled is not True:
+            raise ValueError("Live coordination requires operator.enabled=true")
+        if self.mode not in VALID_MODES and self.mode != "live":
             raise ValueError(f"Invalid operator mode: {self.mode!r}")
         assert_valid_interval(self.reconcile_interval_seconds)
         for name in (
@@ -119,8 +120,9 @@ def load_operator_config(
     mode_override: str | None = None,
     allow_shadow: bool = False,
     state_dir_override: Path | None = None,
+    coordination: bool = False,
 ) -> OperatorConfig:
-    """Load merged factory config with strict disabled-by-default read-only Slice 1 posture."""
+    """Never infer live mode from configuration or from --allow-shadow."""
     repo_root = Path(repo_root).resolve()
     raw = load_config(repo_root)
     op_raw = raw.get("operator", {}) if isinstance(raw.get("operator"), dict) else {}
@@ -134,9 +136,13 @@ def load_operator_config(
         mode = "disabled"
     else:
         mode = mode_override.strip().lower()
-        if mode == "live":
-            raise ValueError("Live mode is deferred to #100 follow-up; Slice 1 supports only disabled and shadow.")
-        if mode not in VALID_MODES:
+        if mode == "live" and coordination:
+            local = repo_root / "factory/config.local.json"
+            local_raw = json.loads(local.read_text(encoding="utf-8")) if local.is_file() else {}
+            local_op = local_raw.get("operator") if isinstance(local_raw, dict) else None
+            if not isinstance(local_op, dict) or local_op.get("enabled") is not True:
+                raise ValueError("Live coordination requires local operator.enabled=true")
+        elif mode not in VALID_MODES:
             raise ValueError(f"Invalid operator mode: {mode!r}")
 
     if mode == "shadow" and not (enabled is True or allow_shadow):

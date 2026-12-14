@@ -1,0 +1,690 @@
+"""One bounded coordination pass. Workers prepare results; only this owner applies effects."""
+
+import random
+import subprocess
+import uuid
+from pathlib import Path
+from dataclasses import asdict, replace
+from datetime import datetime, timezone
+
+from . import gates
+from .comments import reconcile_comment_targets
+from .config import file_lock, load_config, normalize_owner, resolve_me_and_peer
+from .github_client import CanonicalReadError, OID_RE, TickBudgetExhaustedError
+from .observer import (ObserverStore, ShadowObserver, evaluate_ci_terminal_pass,
+                       evaluate_issue_trust, evaluate_trust_and_holds)
+from .state import Conflict, Journal, SharedPrRecord
+from .writer import (BlockedEffects, LIGHT, NEON, OperatorComment, WriteBlockedError,
+                     budget_ok, council, panel, render_operator_comment)
+
+
+class OperatorCoordinator:
+    def __init__(self, config, reads, claims, *, shared=None, effects=None, clock=None,
+                 summary=None, rng=None, raw=None):
+        self.cfg, self.reads, self.claims = config, reads, claims
+        self.me = config.operator
+        self.live = config.mode == "live" and config.enabled is True
+        self.shared = shared
+        self.effects = effects if self.live and effects else BlockedEffects()
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.summary, self.rng = summary, rng or random.Random()
+        self.raw = raw
+
+    def now(self):
+        return int(self.clock().timestamp())
+
+    def authenticate(self):
+        if (normalize_owner(self.reads.get_authenticated_login()) != self.me
+                or resolve_me_and_peer(self.me)[1] != self.cfg.peer or self.cfg.repo != "K0V4C/Erwin"):
+            raise WriteBlockedError("owner mismatch")
+
+    def tick(self, *, pull_client=None, wait_seconds=0, wake_response=None, freed=False,
+             completion=None, extension=None, sweep=False):
+        if self.cfg.mode == "disabled":
+            return {"mode": "disabled", "enabled": False, "writes": 0, "actions": []}
+        if self.live and (not self.shared or isinstance(self.effects, BlockedEffects)):
+            raise WriteBlockedError("shared authority and owner effect adapter required")
+        if not self.live and (extension or completion):
+            raise WriteBlockedError("live coordination required")
+        directory = self.cfg.state_dir / ("writer" if self.live else "planner")
+        self.store = ObserverStore(directory, max_db_bytes=self.cfg.max_db_bytes)
+        self.actions = []
+        with file_lock(directory / "coordination.lock"):
+            self.store.ensure_identity(self.cfg.repo, self.me)
+            self.journal = Journal(directory)
+            if self.store.is_stop_requested():
+                self.store.clear_stop_sentinel()
+                return {"mode": self.cfg.mode, "stopped": True, "writes": 0}
+            if self.live and self.raw is None:
+                self.raw = load_config(self.cfg.repo_root)
+            result = {"mode": self.cfg.mode, "planned_actions": self.actions, "live_queue_acked": False}
+            if not self.live:
+                result["writes"] = 0
+            try:
+                if extension:
+                    self.reads.reset_tick_budget()
+                    self.authenticate()
+                    self.extend(extension)
+                else:
+                    self.run(result, pull_client, wait_seconds, wake_response, freed, completion, sweep)
+            except TickBudgetExhaustedError:
+                result["deferred"] = "read_budget"
+            result["api_requests_used"] = self.reads.requests_used
+            return result
+
+    def run(self, result, pull, wait, wake, freed, completion, sweep):
+        runs = self.store.get_unflushed_runs()
+        if not runs and not completion and not freed and not self.journal.get("queue"):
+            observer = ShadowObserver(replace(self.cfg, mode="shadow", state_dir=self.store.state_dir),
+                                      github_client=self.reads, store=self.store,
+                                      claims_reader=self.claims, clock=self.clock)
+            observed = observer.observe(pull_client=pull, wait_seconds=wait, wake_response=wake,
+                                        force_sweep=sweep or (pull is None and wake is None), auto_flush=False)
+            result["sweep_ran"] = observed["sweep_ran"]
+            if observed.get("stopped"):
+                result["stopped"] = True
+                return
+            runs = self.store.get_unflushed_runs()
+        else:
+            self.reads.reset_tick_budget()
+        pending = self.journal.pending() if self.live else []
+        if not (runs or pending or completion or freed or self.journal.get("queue")):
+            return
+        self.authenticate()
+        if self.live:
+            matched = False
+            for key, intent in pending:
+                if completion is None or completion == intent["token"]:
+                    matched = True
+                    self.recover(key, intent, complete=bool(completion))
+                    if completion and self.journal.get(key) is None:
+                        freed = True
+            if completion and not matched:
+                raise ValueError("unknown handoff")
+        if completion and not freed:
+            return
+        targets = [(row["target_kind"], row["number"]) for _, rows in runs for row in rows]
+        if freed:
+            targets.extend(("pr", n) for n in self.reads.list_open_prs())
+            targets.extend(("issue", i.number) for i in self.reads.list_open_issues())
+        # Persist only routing data. Never trust an observation as authority for an effect.
+        queue = self.journal.get("queue", [])
+        seen = {item["target"] for item in queue}
+        scan = freed or (result.get("sweep_ran") and self.store.get_pending_sweep() is None)
+        for kind, number in dict.fromkeys(targets):
+            key = f"{kind}-{number}"
+            if key in seen:
+                continue
+            if self.store.is_stop_requested():
+                return
+            try:
+                item = self.plan(kind, number, key)
+            except Conflict:
+                item = dict(target=key, number=number, lane="defer", priority=0, order=[number])
+            if item["lane"] == "build":
+                # A targeted wake cannot authorize the dispatcher's unrelated queue choice.
+                if not scan or "queue" in seen:
+                    continue
+                seen.add("queue")
+                item["scan"] = gates.digest(sorted(n for kind, n in targets if kind == "issue"))
+            queue.append(item)
+            self.journal.put("queue", queue)
+        self.store.mark_runs_flushed([rid for rid, _ in runs])
+        queue.sort(key=lambda item: (item["priority"], item["order"]))
+        counts = {"review": 1, "fix": 2, "build": 1, "merge": 1}
+        while queue and not self.store.is_stop_requested():
+            item = queue[0]
+            lane = item["lane"]
+            if lane != "skip" and counts.get(lane, 1):
+                self.actions.append(item)
+                if self.live and lane != "defer":
+                    try:
+                        self.execute(item)
+                    except Conflict:
+                        item["blocked"] = "stale authority"
+                if lane in counts and (lane == "build" or not item.get("blocked")):
+                    counts[lane] -= 1
+                if not counts["fix"]:
+                    counts["build"] = 0
+            queue.pop(0)
+            self.journal.put("queue", queue or None)
+
+    def identity(self, pr):
+        verifier = self.effects.verify_claim if self.live else lambda *_: None
+        return gates.ownership(pr, self.claims(), verifier)
+
+    def extend(self, number):
+        pr = self.reads.get_pr_bundle(number)
+        identity = self.identity(pr)
+        if not identity or identity[0] != self.cfg.peer:
+            raise WriteBlockedError("only the independent peer may grant an extension")
+        rev, record = self.record(pr, identity)
+        target = f"pr-{number}"
+        if record.peer_extension:
+            self.flag(target, ["factory:needs-human"])
+            return
+        updated = gates.extend(record, pr, self.me, self.now())
+        if self.reads.get_pr_bundle(number) != pr or self.identity(pr) != identity:
+            raise Conflict("extension inputs changed")
+        self.shared.cas(target, rev, asdict(updated))
+        self.actions.append({"lane": "extension", "deadline_at": updated.deadline_at})
+
+    def record(self, pr, identity):
+        key = f"pr-{pr.number}"
+        oid, data = self.shared.read(key) if self.shared else (None, None)
+        if data is not None:
+            record = SharedPrRecord(**data)
+            if (record.number != pr.number or
+                    (record.writer_owner, record.claim_sha, record.issue_number) != identity):
+                raise Conflict("ownership changed")
+            return oid, record
+        issue = identity[2]
+        clock = gates.admission(self.now(), "small")
+        if issue:
+            _, admitted = self.shared.read(f"issue-{issue}")
+            if (not admitted or admitted["writer_owner"] != identity[0]
+                    or admitted.get("claim_sha") != identity[1]):
+                raise Conflict("missing admission")
+            clock = admitted["clock"]
+        record = gates.bind(pr, identity, clock)
+        if self.live:
+            oid = self.shared.cas(key, None, asdict(record))
+        return oid, record
+
+    def plan(self, kind, number, key):
+        def item(lane, priority=9, order=None, **extra):
+            return dict(target=key, number=number, actor=self.me, lane=lane, priority=priority,
+                        order=order or [number], **extra)
+
+        if kind == "issue":
+            issue = self.reads.get_issue(number)
+            trust = evaluate_issue_trust(issue, active_claimed_issues=self.claims())
+            if trust.status == "SUSPICIOUS_ISSUE":
+                return item("hold", 0)
+            if trust.eligible:
+                return dict(target="queue", number=None, actor=self.me, lane="build", priority=4, order=[0])
+            return item("skip")
+        pr = self.reads.get_pr_bundle(number)
+        if pr.state != "OPEN":
+            return item("skip")
+        identity = self.identity(pr)
+        if not identity:
+            return item("hold", 0)
+        _, record = self.record(pr, identity)
+        owner = record.writer_owner
+        if record.stall or record.merge_intent:
+            if self.live and record.stall and "status:blocked" not in pr.labels:
+                self.flag(key, ["status:blocked"])
+            return item("skip")
+        if evaluate_trust_and_holds(pr).outsider_comment_ids:
+            if self.live:
+                self.flag(key, ["suspicious_comment"])
+            else:
+                self.actions.append({"lane": "suspicious_comment", "target": key})
+        if gates.HOLDS.intersection(pr.labels):
+            return item("skip")
+        pending, answers = gates.feedback(pr, owner)
+        common = dict(pin=gates.pin(pr), branch=pr.head_ref, owner=owner)
+        if owner == self.me and gates.clean_evidence(pr, record) and gates.green(pr) and not pending:
+            if not self.live or gates.can_land(pr, record, self.me, identity, self.effects.proof(pr)):
+                return item("merge", 1, **common)
+        if self.now() >= record.deadline_at:
+            if owner != self.me and self.live and gates.can_land(
+                    pr, record, owner, identity, self.effects.proof(pr)):
+                return item("skip")
+            return item("stall", 0, **common)
+        if owner == self.me:
+            return item("fix", 2, pending=pending, **common) if pending else item("skip")
+        if not gates.green(pr):
+            return item("skip")
+        evidence = record.council_evidence or {}
+        same = evidence.get("pin") == gates.pin(pr)
+        if same and (not gates.clean_evidence(pr, record) or pending or not answers
+                     or answers == evidence.get("accepted")):
+            return item("skip")
+        ci = evaluate_ci_terminal_pass(pr.checks, pr.head_sha, pr.required_check_names)
+        return item("review", 3, [ci.ci_green_at or pr.created_at, pr.created_at, number],
+                    answers=answers if same else None, **common)
+
+    def flag(self, target, labels):
+        key = "flag:" + target + str(labels)
+        if not self.journal.get(key):
+            self.authenticate()
+            self.effects.flag(target, labels)
+            self.journal.put(key, True)
+
+    def execute(self, item):
+        lane, target, n = item["lane"], item["target"], item["number"]
+        if lane == "hold":
+            if target.startswith("issue-"):
+                if evaluate_issue_trust(self.reads.get_issue(n)).status == "SUSPICIOUS_ISSUE":
+                    self.flag(target, ["suspicious", "factory:needs-human"])
+            else:
+                pr = self.reads.get_pr_bundle(n)
+                if pr.state == "OPEN" and not self.identity(pr):
+                    labels = ["factory:needs-human"]
+                    if not normalize_owner(pr.author):
+                        labels.insert(0, "suspicious")
+                    self.flag(target, labels)
+            return
+        if lane == "build" and getattr(self.effects, "owner_only", False) is not True:
+            item["blocked"] = "guarded dispatcher unavailable"
+            return
+        key = "action:" + gates.digest({k: v for k, v in item.items() if k not in ("order", "priority")})
+        state = self.journal.get(key, {})
+        if (state.get("status") in ("active", "escalated") or state.get("due", 0) > self.now()
+                or (lane != "build" and state.get("status") == "done")):
+            item["blocked"] = state["status"]
+            return
+        oid, slots = self.shared.read("capacity")
+        token = uuid.uuid4().hex
+        lease = dict(owner=self.me, target="queue" if lane == "build" else target,
+                     lane=lane, branch=item.get("branch"))
+        updated = gates.reserve(slots or {}, token, lease)
+        if updated is None:
+            item["blocked"] = "capacity"
+            return
+        intent = dict(token=token, lease=lease, key=key, number=None if lane == "build" else n, stage="reserved",
+                      attempts=state.get("attempts", 0), pin=item.get("pin"))
+        self.save(intent)
+        self.shared.cas("capacity", oid, updated)
+        try:
+            self.authenticate()
+            if lane == "build":
+                self.admit(intent)
+            else:
+                pr, rev, record = self.refresh(item)
+                if lane == "stall":
+                    if self.now() >= record.deadline_at:
+                        stall = dict(blocked_since=self.now(), reason="Admission deadline elapsed",
+                                     category="timebox_expired", next_action="Review remaining blockers and split the work",
+                                     responsible_party=record.writer_owner)
+                        self.shared.cas(target, rev, asdict(replace(record, stall=stall)))
+                        self.flag(target, ["status:blocked"])
+                elif lane == "merge":
+                    self.merge(intent, pr, rev, record)
+                elif self.now() < record.deadline_at:
+                    if lane == "review":
+                        self.review(intent, item, pr, record)
+                    else:
+                        self.fix(intent, item, pr, record)
+        except (TickBudgetExhaustedError, CanonicalReadError, Conflict):
+            raise
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+            item["blocked"] = type(exc).__name__
+        finally:
+            if intent["stage"] in ("reserved", "working"):
+                self.finish(intent, "failed" if intent["stage"] == "working" else "deferred")
+        if intent["stage"] == "effect":
+            self.recover("intent:" + token, intent)
+
+    def refresh(self, item):
+        pr = self.reads.get_pr_bundle(item["number"])
+        identity = self.identity(pr)
+        if (not identity or identity[0] != item["owner"] or gates.pin(pr) != item["pin"]
+                or pr.head_ref != item["branch"] or self.store.is_stop_requested()):
+            raise Conflict("stale PR")
+        rev, record = self.record(pr, identity)
+        if record.stall or record.merge_intent or gates.HOLDS.intersection(pr.labels):
+            raise Conflict("held PR")
+        return pr, rev, record
+
+    def save(self, intent):
+        self.journal.put("intent:" + intent["token"], intent)
+
+    def finish(self, intent, status):
+        attempts = intent["attempts"]
+        state = dict(status=status, attempts=attempts)
+        if status == "failed":
+            if attempts >= 2:
+                state["status"] = "escalated"
+            else:
+                state["due"] = self.now() + round(60 * 2 ** (attempts - 1) * self.rng.uniform(.8, 1.2))
+        intent.update(stage="finished", state=state)
+        self.save(intent)
+        self.recover("intent:" + intent["token"], intent)
+
+    def require_budget(self):
+        day = self.clock().astimezone(timezone.utc).date().isoformat()
+        if not budget_ok(self.cfg.repo_root, self.raw, day, self.summary):
+            if self.journal.get("budget_alert") != day:
+                self.actions.append({"lane": "budget_alert", "day": day})
+                self.journal.put("budget_alert", day)
+            raise WriteBlockedError("telemetry or spend")
+        if self.store.is_stop_requested():
+            raise WriteBlockedError("stop")
+
+    def worker(self, intent, slot, model, skill, **context):
+        if "request" in intent:
+            return self.results[slot]
+        self.require_budget()
+        if intent["stage"] == "reserved":
+            intent.update(stage="working", attempts=intent["attempts"] + 1)
+            self.save(intent)
+            self.journal.put(intent["key"], dict(status="active", attempts=intent["attempts"]))
+        return self.effects.worker(intent["token"], slot, model, skill, **context)
+
+    def handoff(self, intent, item, pr, record, slots, route=None):
+        if "request" in intent or not hasattr(self.effects, "prepare"):
+            return False
+        for _ in slots:
+            self.require_budget()
+        if self.now() >= record.deadline_at:
+            raise WriteBlockedError("expired handoff")
+        token = intent["token"]
+        checkout = self.effects.prepare(token, pr, route)
+        request = dict(token=token, actor=self.me, number=pr.number, pin=gates.pin(pr),
+                       branch=pr.head_ref, repo=self.cfg.repo, deadline_at=record.deadline_at,
+                       slots=slots, targets=item.get("pending") or item.get("answers") or {},
+                       skills={k: v for k, v in (("gemini", "/ponytail-review"), ("rework", "/ponytail")) if k in slots},
+                       result_file=str(self.store.state_dir / f"{token}.json"), **checkout)
+        intent.update(stage="waiting", request=request, item=item, snapshot=gates.digest(asdict(pr)),
+                      attempts=intent["attempts"] + 1)
+        self.save(intent)
+        self.journal.put(intent["key"], dict(status="active", attempts=intent["attempts"]))
+        self.actions.append(dict(lane="handoff", **request))
+        return True
+
+    def complete(self, intent):
+        request = intent["request"]
+        self.results = self.effects.completion(request)
+        try:
+            item = intent["item"]
+            pr, _, record = self.refresh(item)
+            if gates.digest(asdict(pr)) != intent["snapshot"] or self.now() >= record.deadline_at:
+                raise Conflict("stale completion")
+            if item["lane"] == "review":
+                self.review(intent, item, pr, record)
+            else:
+                self.fix(intent, item, pr, record)
+        except (TickBudgetExhaustedError, CanonicalReadError):
+            raise
+        except (Conflict, ValueError, KeyError, TypeError, WriteBlockedError):
+            if intent["stage"] == "waiting":
+                self.finish(intent, "failed")
+            raise
+        if intent["stage"] == "waiting":
+            self.finish(intent, "failed")
+        elif intent["stage"] == "effect":
+            self.recover("intent:" + intent["token"], intent)
+
+    def effect(self, intent, kind, **data):
+        self.authenticate()
+        oid, slots = self.shared.read("capacity")
+        if not oid or not slots or slots.get(intent["token"]) != intent["lease"] or self.store.is_stop_requested():
+            raise Conflict("lost reservation")
+        intent.update(stage="effect", effect=kind, **data)
+        self.save(intent)
+
+    def admit(self, intent):
+        def guard(*, authorize=False):
+            self.authenticate()
+            self.require_budget()
+            if authorize:
+                if intent["stage"] != "working":
+                    raise WriteBlockedError("unexpected guard acknowledgment")
+                self.effect(intent, "admit", started=self.now())
+            elif intent["stage"] == "reserved":
+                intent.update(stage="working", attempts=intent["attempts"] + 1)
+                self.save(intent)
+            else:
+                raise WriteBlockedError("duplicate guard")
+
+        def intake(event):
+            if intent["stage"] != "effect" or "intake" in intent:
+                raise WriteBlockedError("unexpected intake")
+            n = event["issue"]
+            if type(n) is not int or n <= 0 or not OID_RE.fullmatch(event["claim_sha"]):
+                raise WriteBlockedError("invalid intake")
+            intent.update(number=n, intake=event)
+            self.save(intent)
+
+        self.effects.scan(guard, intake)
+        if "intake" not in intent:
+            self.finish(intent, "done")
+
+    def review(self, intent, item, pr, record):
+        if record.writer_owner == self.me or not gates.green(pr):
+            return
+        proof = self.effects.proof(pr)
+        if proof["pin"] != gates.pin(pr) or not isinstance(proof["surfaces"], (list, tuple)):
+            return
+        slots = panel(self.raw, pr, proof["surfaces"])
+        pending, answers = gates.feedback(pr, record.writer_owner)
+        if item["answers"] is not None:
+            if (not gates.clean_evidence(pr, record) or pending or answers != item["answers"]
+                    or not self.matches_panel(record, slots)
+                    or not set(record.council_evidence["open_required_question_ids"]) <= answers.keys()
+                    or not gates.deterministic(pr, proof)):
+                return
+            if self.handoff(intent, item, pr, record, {"questions": LIGHT}):
+                return
+            accepted = self.worker(intent, "questions", LIGHT, None, pr=pr, answers=answers)
+            if accepted is not True:
+                self.finish(intent, "done")
+                return
+            evidence = dict(record.council_evidence, accepted=answers, open_required_question_ids=[])
+        else:
+            if (record.council_evidence or {}).get("pin") == gates.pin(pr):
+                return
+            if self.handoff(intent, item, pr, record, slots):
+                return
+            evidence = council(self.cfg.repo_root, pr, slots,
+                               lambda *a, **kw: self.worker(intent, *a, **kw),
+                               path=Path(intent["request"]["path"]) if "request" in intent else None)
+            evidence.update(reviewer=self.me, recorded_at=self.now())
+        if self.effects.proof(pr) != proof:
+            raise Conflict("review proof changed")
+        self.authenticate()
+        fresh, rev, current = self.refresh(item)
+        if (fresh != pr or current != record or not gates.green(fresh)
+                or self.now() >= current.deadline_at):
+            raise Conflict("review inputs changed")
+        if not gates.deterministic(fresh, proof):
+            evidence["human_gates"].append("landing checks")
+        edits = evidence["required_edits"]
+        event, lead = "APPROVE", "Review passed."
+        decision = gates.active_review(pr, self.me)
+        if evidence["human_gates"]:
+            event, lead = "COMMENT", "Owner review required before landing."
+        elif edits:
+            event, lead = "REQUEST_CHANGES", "Please address these edits."
+        elif evidence["questions"] and not evidence["accepted"]:
+            event, lead = "COMMENT", "Required question: " + " ".join(evidence["questions"])
+        elif (pending or answers != evidence["accepted"] or
+              (decision and decision.state == "CHANGES_REQUESTED" and decision.commit_id == pr.head_sha)
+              or gates.unresolved(pr)):
+            event, lead = "COMMENT", "Feedback remains open."
+        body = render_operator_comment(OperatorComment(lead, self.me, required_edits=tuple(edits)))
+        self.effect(intent, "review", event=event, body=body, evidence=evidence, rev=rev,
+                    previous=[r.id for r in pr.reviews])
+        self.effects.submit_pr_review(pr.number, event, body, sha=pr.head_sha)
+
+    def fix(self, intent, item, pr, record):
+        if (record.writer_owner != self.me or gates.feedback(pr, self.me)[0] != item["pending"]
+                or not item["pending"]):
+            return
+        route = self.effects.existing_writer(pr, record.claim_sha)
+        if not route:
+            return
+        if self.handoff(intent, item, pr, record, {"rework": NEON}, route):
+            return
+        if "request" in intent and str(route) != intent["request"]["path"]:
+            raise Conflict("writer moved")
+        change = self.worker(intent, "rework", NEON, "/ponytail", pr=pr, route=route, targets=item["pending"])
+        self.authenticate()
+        fresh, _, current = self.refresh(item)
+        if (fresh != pr or current != record or self.now() >= current.deadline_at
+                or self.effects.existing_writer(fresh, current.claim_sha) != route):
+            raise Conflict("fix inputs changed")
+        if "sha" in change:
+            sha = change["sha"]
+            if (not OID_RE.fullmatch(sha) or sha == pr.head_sha
+                    or self.effects.verify_fix(route, pr.head_sha, sha) is not True):
+                raise ValueError("unverified push")
+            self.effect(intent, "push", sha=sha)
+            self.effects.push(route, pr.head_ref, sha, expected=pr.head_sha)
+            return
+        target = change["target"]
+        if target not in item["pending"]:
+            raise ValueError("unrequested reply")
+        row = next(t for t in reconcile_comment_targets(pr, self.me).targets if t.target_id == target)
+        inline = row.kind == "thread"
+        if inline and not row.root_comment_database_id:
+            raise ValueError("missing root database ID")
+        body = render_operator_comment(OperatorComment(change["answer"], self.me, () if inline else (target,)))
+        self.effect(intent, "reply", target=target, body=body, root=row.root_comment_database_id)
+        if inline:
+            self.effects.reply_review_thread(pr.number, row.root_comment_database_id, body)
+        else:
+            self.effects.post_pr_comment(pr.number, body)
+
+    @staticmethod
+    def matches_panel(record, slots):
+        results = record.council_evidence["slots"]
+        return {key: value["model"] for key, value in results.items()} == slots
+
+    def merge(self, intent, pr, rev, record):
+        target = intent["lease"]["target"]
+        proof = self.effects.proof(pr)
+        if (not gates.can_land(pr, record, self.me, self.identity(pr), proof)
+                or not self.matches_panel(record, panel(self.raw, pr, proof["surfaces"]))):
+            return
+        marker = dict(token=intent["token"], pin=gates.pin(pr), operator=self.me, recorded_at=self.now())
+        locked = replace(record, merge_intent=marker)
+        # A crash before the 'effect' transition cannot have invoked merge_pr.
+        intent.update(stage="locking", marker=marker)
+        self.save(intent)
+        locked_rev = self.shared.cas(target, rev, asdict(locked))
+        try:
+            if self.effects.proof(pr) != proof:
+                return
+            self.authenticate()
+            fresh = self.reads.get_pr_bundle(pr.number)
+            if (fresh != pr or self.shared.read(target)[0] != locked_rev
+                    or not gates.can_land(fresh, locked, self.me, self.identity(fresh), proof)):
+                return
+            self.effect(intent, "merge", issues=list(pr.linked_issue_numbers))
+        finally:
+            if intent["stage"] == "locking":
+                self.recover("intent:" + intent["token"], intent)
+        self.effects.merge_pr(pr.number, sha=pr.head_sha)
+
+    def recover(self, key, intent, *, complete=False):
+        token, lease = intent["token"], intent["lease"]
+        oid, slots = self.shared.read("capacity")
+        if token not in (slots or {}):
+            if intent["stage"] in ("reserved", "finished"):
+                self.journal.put(key, None)
+                return
+            raise Conflict("missing reservation")
+        if slots[token] != lease or lease["owner"] != self.me:
+            raise Conflict("reservation mismatch")
+        stage = intent["stage"]
+        if stage == "finished":
+            if "request" in intent:
+                self.effects.cleanup(intent["request"])
+            self.journal.put(intent["key"], intent["state"])
+            del slots[token]
+            self.shared.cas("capacity", oid, slots)
+            self.journal.put(key, None)
+        elif stage == "reserved":
+            self.finish(intent, "deferred")
+        elif stage == "locking":
+            rev, data = self.shared.read(lease["target"])
+            if data and data["merge_intent"] == intent["marker"]:
+                self.shared.cas(lease["target"], rev, dict(data, merge_intent=None))
+            self.finish(intent, "deferred")
+        elif stage == "working":
+            if self.effects.worker_status(token) == "abandoned":
+                self.finish(intent, "failed")
+        elif stage == "waiting":
+            if complete:
+                self.complete(intent)
+            else:
+                self.actions.append(dict(lane="awaiting_completion", **intent["request"]))
+        elif self.confirm(intent):
+            self.finish(intent, "done")
+        else:
+            self.actions.append({"lane": "pending", "token": token, "target": lease["target"]})
+
+    def confirm(self, intent):
+        kind, n = intent["effect"], intent["number"]
+        target = intent["lease"]["target"]
+        if kind == "admit":
+            event = intent.get("intake")
+            if not event or self.claims().get(n) != event["claim_sha"] or not self.effects.admitted(event):
+                return False
+            issue = self.reads.get_issue(n)
+            if issue.number != n or issue.is_pull_request or not normalize_owner(issue.author):
+                return False
+            key = f"issue-{n}"
+            _, admitted = self.shared.read(key)
+            size = next((s for s in gates.MINUTES if f"size:{s}" in issue.labels), "medium")
+            data = dict(writer_owner=self.me, claim_sha=event["claim_sha"], token=intent["token"],
+                        job=event["job_id"], run=event["run"], clock=gates.admission(intent["started"], size),
+                        surfaces=[])
+            if admitted and admitted != data:
+                return False
+            if not admitted:
+                self.shared.cas(key, None, data)
+                self.actions.append(dict(lane="intake", **event, author=issue.author,
+                                         spec=dict(model=NEON, skill="/ponytail"),
+                                         build=dict(model=NEON, skill="/ponytail")))
+            return True
+        pr = self.reads.get_pr_bundle(n)
+        if pr.number != n or pr.head_ref != intent["lease"]["branch"]:
+            return False
+        if kind == "push":
+            return (pr.head_sha == intent["sha"] and gates.pin(pr)[:2] == intent["pin"][:2]
+                    and (self.identity(pr) or (None,))[0] == self.me
+                    and pr.commits and normalize_owner(pr.commits[-1].author_login) == self.me
+                    and self.effects.verify_push(pr, intent["pin"][2], self.me) is True)
+        if kind == "merge":
+            if [pr.base_ref, pr.head_sha] != [intent["pin"][0], intent["pin"][2]]:
+                return False
+        elif gates.pin(pr) != intent["pin"]:
+            return False
+        if kind == "reply":
+            rows = reconcile_comment_targets(pr, self.me).targets
+            for row in rows:
+                if (row.target_id == intent["target"] and row.answered
+                        and row.root_comment_database_id == intent["root"]):
+                    messages = [*pr.comments, *(c for t in pr.review_threads for c in t.comments)]
+                    return any(c.id == row.answered_by_id and c.body == intent["body"]
+                               and normalize_owner(c.author) == self.me for c in messages)
+            return False
+        rev, data = self.shared.read(target)
+        if kind == "merge":
+            if (not pr.merged or not OID_RE.fullmatch(pr.merge_commit_sha or "")
+                    or self.effects.verify_merge(pr, self.me) is not True
+                    or any(self.reads.get_issue(i).state != "CLOSED" for i in intent["issues"])):
+                return False
+            if data:
+                if data["merge_intent"] != intent["marker"]:
+                    return False
+                if data["claim_sha"] and self.effects.release_claim(
+                        data["issue_number"], data["claim_sha"]) is not True:
+                    return False
+                if data["issue_number"]:
+                    deadline = f"issue-{data['issue_number']}"
+                    deadline_rev, admitted = self.shared.read(deadline)
+                    if (admitted and admitted["writer_owner"] == self.me
+                            and admitted.get("claim_sha") == data["claim_sha"]):
+                        self.shared.cas(deadline, deadline_rev, None)
+                self.shared.cas(target, rev, None)
+            return True
+        expected = {"COMMENT": "COMMENTED", "REQUEST_CHANGES": "CHANGES_REQUESTED", "APPROVE": "APPROVED"}
+        matches = [r for r in pr.reviews if r.id not in intent["previous"]
+                   and normalize_owner(r.author) == self.me and r.commit_id == pr.head_sha
+                   and r.state == expected[intent["event"]] and r.body == intent["body"]]
+        if len(matches) != 1 or not data:
+            return False
+        evidence = intent["evidence"]
+        if intent["event"] == "APPROVE":
+            evidence["approval_id"] = matches[0].id
+        elif evidence["questions"]:
+            evidence["open_required_question_ids"] = [matches[0].id]
+        if data["council_evidence"] != evidence:
+            self.shared.cas(target, intent["rev"], dict(data, council_evidence=evidence))
+        return True
