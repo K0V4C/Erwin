@@ -237,6 +237,8 @@ class LocalWebhookWakeupTests(unittest.TestCase):
         proc, ready = start_wait(
             operator="K0V4C",
             state_dir=state_dir,
+            # This listener spans 13 separate CLI startups, not a single delivery.
+            timeout=45.0,
             max_requests=20,
             max_body_bytes=2048,
         )
@@ -285,6 +287,7 @@ class LocalWebhookWakeupTests(unittest.TestCase):
 
             for extra_args, expected_status in rejected_cases:
                 res = run_cli("send-fixture", "--ready-file", ready_file, *extra_args)
+                self.assertTrue(res.stdout, f"args={extra_args}, stderr={res.stderr}")
                 data = json.loads(res.stdout)
                 self.assertEqual(data["http_status"], expected_status, f"args={extra_args}, data={data}")
 
