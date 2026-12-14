@@ -55,7 +55,11 @@ class CoordinatorTests(unittest.TestCase):
         git(self.root, "config", "user.email", "fixture@localhost")
         git(self.root, "commit", "--allow-empty", "-m", "base")
         base = git(self.root, "rev-parse", "HEAD")
-        git(self.root, "commit", "--allow-empty", "-m", "head")
+        source = self.root / "factory/operator/coordinator.py"
+        source.parent.mkdir(parents=True)
+        source.write_text("enabled = False\n", encoding="utf-8")
+        git(self.root, "add", "factory/operator/coordinator.py")
+        git(self.root, "commit", "-m", "head")
         head = git(self.root, "rev-parse", "HEAD")
         pr = _make_pr()
         self.pr = replace(pr, head_sha=head, base_sha=base, linked_issue_numbers=(),
@@ -156,7 +160,9 @@ class CoordinatorTests(unittest.TestCase):
     def admitted(self, event):
         return self.claims[event["issue"]] == event["claim_sha"] and self.gh.auth_login == self.pr.author
 
-    def release_claim(self, issue, sha):
+    def release_claim(self, issue, sha, number, reviewed):
+        self.assertEqual(number, self.pr.number)
+        self.assertEqual(reviewed, gates.pin(self.pr))
         self.assertEqual(self.claims.pop(issue), sha)
         return True
 

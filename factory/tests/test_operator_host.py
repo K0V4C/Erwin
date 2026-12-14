@@ -76,7 +76,7 @@ class HostTests(unittest.TestCase):
         self.root, self.gh = self.fx.root, self.fx.gh
         self.calls = []
         self.gh._consume_request = lambda: None
-        self.gh.prs[104] = replace(self.fx.pr, linked_issue_numbers=(), linked_issue_authors={})
+        self.gh.prs[104] = replace(self.fx.pr, linked_issue_numbers=(), linked_issue_authors={}, changed_files=())
         self.original = subprocess.run
         self.enterContext(patch("subprocess.run", side_effect=self.offline))
 
@@ -117,8 +117,8 @@ class HostTests(unittest.TestCase):
             else:
                 self.fail(f"unexpected gh endpoint {endpoint}")
             return ok({})
-        if args[0] == "bash":
-            self.assertEqual(Path(args[1]), self.root / "factory/checks.sh")
+        if Path(args[0]).name in ("bash", "bash.exe"):
+            self.assertEqual(Path(args[-2]), self.root / "factory/checks.sh")
             return ok({})
         self.assertEqual(args[0], sys.executable)
         self.assertEqual(Path(args[1]).parent, self.root / "factory/bin")
@@ -136,7 +136,7 @@ class HostTests(unittest.TestCase):
 
     def test_cli_constructs_real_host_and_emits_only_a_pinned_handoff(self):
         factory = self.root / "factory"
-        factory.mkdir()
+        factory.mkdir(exist_ok=True)
         raw = dict(self.fx.raw, escalation={"owners": ["K0V4C", "TeodorDjelic"]})
         (factory / "config.json").write_text(json.dumps(raw))
         (factory / "config.local.json").write_text('{"operator":{"enabled":true}}')
@@ -209,9 +209,14 @@ class HostTests(unittest.TestCase):
         self.fx.shared.cas("issue-16", None, dict(claim_sha=sha, writer_owner=self.fx.pr.author, job=job))
         adapter = owner(self.root, self.fx.shared, self.gh)
         calls = []
+        reviewed = ["main", self.fx.pr.base_sha, self.fx.pr.head_sha]
 
         def bridge(args, **kwargs):
             name, command = Path(args[1]).name, args[4]
+            if args[-1] == "--help":
+                return subprocess.CompletedProcess(args, 0, "--reviewed BASE_REF BASE_SHA HEAD_SHA", "")
+            if command == "merge-pr":
+                self.assertEqual(args[5:], [job, "--pr-number", "104", "--reviewed", *reviewed])
             calls.append((name, command))
             replies = {"status": dict(stage="merging", issue=16, pr_number=104, claim={"sha": sha}),
                        "merge-status": "merged", "merge-pr": dict(merged=True, pr_number=104),
@@ -219,7 +224,7 @@ class HostTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, json.dumps(replies[command]), "")
 
         with patch("subprocess.run", side_effect=bridge):
-            self.assertTrue(adapter.release_claim(16, sha))
+            self.assertTrue(adapter.release_claim(16, sha, 104, reviewed))
         self.assertEqual(calls, [("job", "status"), ("github", "merge-status"), ("github", "merge-pr"),
                                  ("job", "transition"), ("job", "cleanup"), ("job", "claim-status")])
 
@@ -234,6 +239,9 @@ class HostTests(unittest.TestCase):
         def boundary(args, **kwargs):
             commands.append(args)
             if args[:2] == ["git", "push"]:
+                self.assertEqual(kwargs["cwd"], self.root / "writer")
+                self.assertGreaterEqual(kwargs["timeout"], 1800)
+                self.assertNotIn("--no-verify", args)
                 return subprocess.CompletedProcess(args, 0, "", "")
             if args[:2] == ["gh", "api"]:
                 self.assertEqual(args[-1], "repos/K0V4C/Erwin/events?per_page=100&page=1")
@@ -241,7 +249,7 @@ class HostTests(unittest.TestCase):
             return self.offline(args, **kwargs)
 
         with patch("subprocess.run", side_effect=boundary):
-            adapter.push(self.root, pr.head_ref, pr.head_sha, pr.base_sha)
+            adapter.push(self.root / "writer", pr.head_ref, pr.head_sha, pr.base_sha)
             self.assertIn(f"--force-with-lease={ref}:{pr.base_sha}", commands[1])
             self.assertEqual(commands[1][-1], f"{pr.head_sha}:{ref}")
             self.assertFalse(adapter.verify_push(pr, pr.base_sha, pr.author))

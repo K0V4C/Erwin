@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, replace
+from datetime import datetime
 
 from .comments import reconcile_comment_targets, strip_non_authoritative_markdown
 from .config import normalize_owner, resolve_me_and_peer
@@ -53,6 +54,10 @@ def admission(now, size):
     return dict(admitted_at=now, size_class=size, deadline_at=now + MINUTES[size] * 60)
 
 
+def size_class(labels, default):
+    return next((s for s in MINUTES if f"size:{s}" in labels), default)
+
+
 def bind(pr, identity, clock):
     owner, sha, issue = identity
     return SharedPrRecord(pr.number, owner, sha, issue, initial_head=pr.head_sha, **clock)
@@ -60,13 +65,28 @@ def bind(pr, identity, clock):
 
 def extend(record, pr, actor, now):
     peer = resolve_me_and_peer(record.writer_owner)[1]
+    progress = None
+    if record.initial_head != pr.head_sha and any(c.sha == record.initial_head for c in pr.commits):
+        progress = "commit"
+    for check in pr.checks:
+        if (check.head_sha == pr.head_sha and check.conclusion == "SUCCESS" and check.completed_at
+                and evaluate_ci_terminal_pass([check], pr.head_sha).passed):
+            completed = datetime.fromisoformat(check.completed_at.replace("Z", "+00:00"))
+            if completed.tzinfo and record.admitted_at < completed.timestamp() <= now:
+                progress = "check"
+    evidence = record.council_evidence or {}
+    if (evidence.get("pin") == pin(pr) and evidence.get("reviewer") == peer
+            and record.admitted_at <= evidence.get("recorded_at", -1) <= now
+            and any(r.id == evidence.get("review_id") and r.commit_id == pr.head_sha
+                    and normalize_owner(r.author) == peer and r.state != "DISMISSED" for r in pr.reviews)):
+        progress = "review"
     if (actor != peer or record.peer_extension or record.stall or now >= record.deadline_at
-            or pr.number != record.number or record.initial_head == pr.head_sha
-            or not any(c.sha == record.initial_head for c in pr.commits)):
+            or pr.number != record.number or not progress):
         raise ValueError("requires independent peer, verified progress and unused extension")
     minutes = EXTENSION[record.size_class]
     return replace(record, deadline_at=record.deadline_at + minutes * 60,
-                   peer_extension=dict(granted_by=actor, granted_at=now, minutes=minutes, head=pr.head_sha))
+                   peer_extension=dict(granted_by=actor, granted_at=now, minutes=minutes,
+                                       head=pr.head_sha, progress=progress))
 
 
 def green(pr):
@@ -74,9 +94,23 @@ def green(pr):
             and evaluate_ci_terminal_pass(pr.checks, pr.head_sha, pr.required_check_names).passed)
 
 
-def unresolved(pr):
-    return any(not t.is_resolved and any(normalize_owner(c.author) for c in t.comments)
-               for t in pr.review_threads)
+def blocking_threads(pr, writer):
+    peer = resolve_me_and_peer(writer)[1]
+    blocking = {}
+    for thread in pr.review_threads:
+        if thread.is_resolved:
+            continue
+        for comment in thread.comments:
+            if normalize_owner(comment.author) != peer:
+                continue
+            text = strip_non_authoritative_markdown(comment.body).strip().strip("*").lower()
+            if (re.match(r"^(optional|nit|non-blocking)\b", text)
+                    and not re.search(r"\brequired (question|edit)|\bmust fix\b", text)):
+                continue
+            if re.fullmatch(r"(thanks|thank you|ack|lgtm|looks good)[.! ]*", text):
+                continue
+            blocking[thread.id] = thread.comments[0].database_id
+    return blocking
 
 
 def feedback(pr, writer):
@@ -86,7 +120,10 @@ def feedback(pr, writer):
         items.update((c.id, c) for c in thread.comments)
     pending, answers = {}, {}
     decision = active_review(pr, resolve_me_and_peer(writer)[1])
+    threads = blocking_threads(pr, writer)
     for target in reconcile_comment_targets(pr, writer).targets:
+        if target.kind == "thread" and target.target_id not in threads:
+            continue
         question = items[target.latest_peer_comment_id]
         if target.kind == "review" and (question.state == "DISMISSED" or
                 (question.state == "CHANGES_REQUESTED" and question != decision)):
@@ -129,14 +166,14 @@ def deterministic(pr, proof):
             and proof.get("human_gates") == [] and parse_cost_impact(pr.body).auto_merge_allowed)
 
 
-def can_land(pr, record, actor, identity, proof):
+def landing_candidate(pr, record, actor, identity):
     if (actor != record.writer_owner or identity != (actor, record.claim_sha, record.issue_number)
             or record.number != pr.number or record.stall or pr.base_ref != "main"
             or pr.state != "OPEN" or pr.merged or evaluate_trust_and_holds(pr).hard_hold
             or HOLDS.intersection(pr.labels)
             or pr.mergeable != "MERGEABLE" or pr.merge_state_status != "CLEAN"
             or pr.review_decision != "APPROVED" or not green(pr)
-            or not deterministic(pr, proof) or not clean_evidence(pr, record)):
+            or not parse_cost_impact(pr.body).auto_merge_allowed or not clean_evidence(pr, record)):
         return False
     review = active_review(pr, resolve_me_and_peer(actor)[1])
     evidence = record.council_evidence
@@ -144,7 +181,11 @@ def can_land(pr, record, actor, identity, proof):
     return bool(review and review.state == "APPROVED" and review.commit_id == pr.head_sha
                 and review.id == evidence.get("approval_id") and not pending
                 and evidence.get("open_required_question_ids") == []
-                and answers == evidence.get("accepted") and not unresolved(pr))
+                and answers == evidence.get("accepted") and not blocking_threads(pr, actor))
+
+
+def can_land(pr, record, actor, identity, proof):
+    return landing_candidate(pr, record, actor, identity) and deterministic(pr, proof)
 
 
 def reserve(slots, token, lease):

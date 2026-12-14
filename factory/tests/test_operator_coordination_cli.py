@@ -27,7 +27,7 @@ class CoordinationCliTests(unittest.TestCase):
             state = Path(tmp) / "untouched"
             with patch("sys.stdin", None), patch("subprocess.run", side_effect=AssertionError), \
                     patch("socket.socket", side_effect=AssertionError), patch("sqlite3.connect", side_effect=AssertionError):
-                for args in (["tick", "--once"], ["complete-handoff"], ["stop", "--coordination"]):
+                for args in (["tick", "--once"], ["complete-handoff"], ["ack-handoff"], ["stop", "--coordination"]):
                     with self.subTest(command=args[0]):
                         result = self.run_command([*args, "--state-dir", str(state)], 0)
                         self.assertEqual(result["mode"], "disabled")

@@ -19,10 +19,24 @@ def require(ok, reason):
         raise WriteBlockedError(reason)
 
 
+class WorkerFailed(RuntimeError):
+    """The trusted host confirmed exit, but the result cannot authorize work."""
+
+
+def checks_command(script, path):
+    if sys.platform != "win32":
+        return ["bash", str(script), str(path)]
+    exec_path = subprocess.check_output(["git", "--exec-path"], text=True, timeout=30).strip()
+    bash = (Path(exec_path) / "../../.." / "bin" / "bash.exe").resolve()
+    require(bash.is_file(), "Git for Windows Bash unavailable")
+    return [str(bash), "--", script.as_posix(), path.as_posix()]
+
+
 class OwnerHost:
     def __init__(self, cfg, shared, reads):
         self.root, self.me, self.shared, self.reads = cfg.repo_root, cfg.operator, shared, reads
         self.bin = self.root / "factory/bin"
+        self.writer_dir = cfg.state_dir / "writer"
         self.jobs, self.landings, self.reports = {}, {}, {}
         require(self.root == Path(__file__).resolve().parents[2] and cfg.repo == "K0V4C/Erwin"
                 and cfg.mode == "live" and cfg.enabled is True, "owner adapter requires trusted checkout")
@@ -44,10 +58,10 @@ class OwnerHost:
                                 capture_output=True, timeout=timeout, check=False,
                                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"})
         require(result.returncode == 0, "owner subprocess failed")
-        return result.stdout.strip()
+        return result.stdout.rstrip("\r\n")
 
-    def git(self, *args, cwd=None):
-        return self.run(["git", *args], cwd=cwd)
+    def git(self, *args, cwd=None, timeout=60):
+        return self.run(["git", *args], cwd=cwd, timeout=timeout)
 
     def command(self, name, *args):
         return [sys.executable, str(self.bin / name), "--repo", str(self.root), *args]
@@ -120,8 +134,14 @@ class OwnerHost:
                         and row["owner"] == status["owner"]["owner"] for row in status["local"]))
 
     def worker_status(self, token):
-        # A crashed prompt guard has no trustworthy exit receipt.
-        return "unknown"
+        path = self.writer_dir / f"{token}.abandoned.json"
+        if not path.exists():
+            return "unknown"
+        receipt = json.loads(read_private_secret_file(path))
+        require(receipt == dict(token=token, actor=self.me, state="abandoned", exited=True,
+                                guard_acknowledged=False) and receipt["exited"] is True
+                and receipt["guard_acknowledged"] is False, "unverified abandoned worker")
+        return "abandoned"
 
     def verify_claim(self, issue, sha, branch):
         _, admission = self.shared.read(f"issue-{issue}")
@@ -155,16 +175,28 @@ class OwnerHost:
         if key in self.reports:
             return self.reports[key]
         with detached(self.root, pr) as path:
+            names = self.git("diff", "--no-renames", "--name-only", "-z",
+                             f"{pr.base_sha}...{pr.head_sha}", cwd=path)
+            paths = names.removesuffix("\0").split("\0")
+            require(names.endswith("\0") and all(paths) and len(paths) == len(set(paths)), "invalid pinned diff")
             args = ("--target", str(path), "--base", pr.base_sha)
             risk = self.script("risk-classify", *args)
             require(risk["base_ref"] == pr.base_sha and type(risk["files_changed"]) is int
-                    and risk["files_changed"] == len(pr.changed_files) > 0
+                    and risk["files_changed"] == len(paths)
                     and type(risk["auto_merge_eligible"]) is bool, "invalid risk report")
-            self.run(["bash", str(self.root / "factory/checks.sh"), str(path)], timeout=1800)
-            diff = self.script("verify-test-diff", *args)
-            require(diff.get("base_ref") == pr.base_sha and diff.get("verdict") == "PASS"
-                    and diff.get("results") and all(row["status"] == "VERIFIED_REGRESSION_GUARD"
-                                                    for row in diff["results"]), "test diff not proven")
+            risk.update(paths=paths, checks=False, test_diff=False)
+            try:
+                self.run(checks_command(self.root / "factory/checks.sh", path), timeout=1800)
+                risk["checks"] = True
+                diff = self.script("verify-test-diff", *args)
+                results = diff.get("results") if isinstance(diff, dict) else None
+                risk["test_diff"] = bool(isinstance(results, list) and results
+                                         and diff.get("base_ref") == pr.base_sha and diff.get("verdict") == "PASS"
+                                         and all(isinstance(row, dict) and row.get("status") == "VERIFIED_REGRESSION_GUARD"
+                                                 for row in results))
+            except (WriteBlockedError, OSError, ValueError, subprocess.SubprocessError):
+                # An unsuccessful gate is a human hold, never an automatic approval.
+                pass
         self.reports[key] = risk
         return risk
 
@@ -184,9 +216,15 @@ class OwnerHost:
                     require(job["claim"]["sha"] == admission["claim_sha"], "job claim changed")
                     surfaces.update(job["surfaces"])
                     eligible = eligible and job["stage"] == "merging" and job.get("pr_number") == pr.number
-        self.landings[pr.number] = (pr.head_ref, pr.head_sha, self.jobs.get(pr.head_ref))
-        return dict(pin=pin(pr), surfaces=sorted(surfaces), risk_classify=True, checks=True, test_diff=True,
-                    auto_merge_eligible=eligible, human_gates=[] if eligible else ["risk"])
+        job_id = self.jobs.get(pr.head_ref)
+        if job_id and eligible and not self.reviewed_bridge():
+            eligible = False
+        self.landings[pr.number] = (pr.head_ref, pin(pr), job_id)
+        holds = [] if eligible else ["risk"]
+        holds.extend(name for name in ("checks", "test_diff") if not risk[name])
+        return dict(pin=pin(pr), surfaces=sorted(surfaces), paths=risk["paths"], risk_classify=True,
+                    checks=risk["checks"], test_diff=risk["test_diff"],
+                    auto_merge_eligible=not holds, human_gates=holds)
 
     def flag(self, target, labels):
         self.api(f"issues/{int(target.split('-')[1])}/labels", "POST", labels=labels)
@@ -231,21 +269,30 @@ class OwnerHost:
         require(isinstance(result, dict) and all(result.get(k) == request[k] for k in ("token", "actor", "pin", "number"))
                 and result.get("exited") is True, "unverified worker exit or wrong handoff")
         path = Path(request["path"])
-        results = result["results"]
-        require(isinstance(results, dict) and set(results) == set(request["slots"]), "incomplete worker results")
+        results = result.get("results")
+        if result.get("failed") or not isinstance(results, dict) or set(results) != set(request["slots"]):
+            raise WorkerFailed("incomplete worker results")
         expected = request["pin"][2]
         if "rework" in results:
-            require(isinstance(results["rework"], dict), "invalid rework receipt")
+            if not isinstance(results["rework"], dict):
+                raise WorkerFailed("invalid rework receipt")
             expected = results["rework"].get("sha", expected)
-        require(self.git("rev-parse", "HEAD", cwd=path) == expected
-                and not self.git("status", "--porcelain", cwd=path), "worker checkout drift")
+        if (self.git("rev-parse", "HEAD", cwd=path) != expected
+                or self.git("status", "--porcelain", cwd=path)):
+            raise WorkerFailed("worker checkout drift")
         return results
 
     def cleanup(self, request):
         if request["temporary"]:
             path = Path(request["path"])
             if path.exists():
-                self.git("worktree", "remove", str(path))
+                # Discard only the isolated read-only council, not unpushed writer work.
+                if "rework" in request["slots"]:
+                    if self.git("status", "--porcelain", cwd=path):
+                        return
+                    self.git("worktree", "remove", str(path))
+                else:
+                    self.git("worktree", "remove", "--force", str(path))
 
     def verify_fix(self, route, old, new):
         self.git("merge-base", "--is-ancestor", old, new, cwd=route)
@@ -259,7 +306,7 @@ class OwnerHost:
         ref = "refs/heads/" + branch
         self.git("check-ref-format", ref)
         self.git("push", "--no-follow-tags", "--no-mirror", "--recurse-submodules=no",
-                 f"--force-with-lease={ref}:{expected}", "origin", f"{sha}:{ref}")
+                 f"--force-with-lease={ref}:{expected}", "origin", f"{sha}:{ref}", cwd=route, timeout=1800)
 
     def verify_push(self, pr, old, actor):
         self.git("merge-base", "--is-ancestor", old, pr.head_sha)
@@ -281,15 +328,22 @@ class OwnerHost:
                 break
         return False
 
+    def reviewed_bridge(self):
+        return "--reviewed" in self.run(self.command("github", "merge-pr", "--help")).split()
+
+    def reviewed_merge(self, job, number, reviewed):
+        require(self.reviewed_bridge(), "reviewed merge bridge required")
+        return self.script("github", "merge-pr", job, "--pr-number", str(number), "--reviewed", *reviewed)
+
     def merge_pr(self, number, sha):
-        branch, head, job = self.landings[number]
-        require(head == sha, "stale landing")
+        branch, reviewed, job = self.landings[number]
+        require(reviewed[2] == sha, "stale landing")
         if job:
             status = self.script("job", "status", job)
             require(status.get("pr_number") == number and status["stage"] == "merging"
                     and status["branch"] == branch and self.git("rev-parse", f"refs/heads/{branch}") == sha,
                     "factory landing not authorized")
-            self.script("github", "merge-pr", job, "--pr-number", str(number))
+            self.reviewed_merge(job, number, reviewed)
             return
         self.api(f"pulls/{number}/merge", "PUT", sha=sha, merge_method="merge")
 
@@ -298,18 +352,19 @@ class OwnerHost:
         return (row["number"] == pr.number and row["merged"] is True and row["head"]["sha"] == pr.head_sha
                 and row["merge_commit_sha"] == pr.merge_commit_sha and row["merged_by"]["login"] == actor == self.me)
 
-    def release_claim(self, issue, sha):
+    def release_claim(self, issue, sha, number, reviewed):
         _, admission = self.shared.read(f"issue-{issue}")
         require(admission and admission["claim_sha"] == sha and admission["writer_owner"] == self.me,
                 "unknown terminal claim")
         job = admission["job"]
         status = self.script("job", "status", job)
-        require(status["claim"]["sha"] == sha and status["issue"] == issue, "terminal job mismatch")
+        require(status["claim"]["sha"] == sha and status["issue"] == issue
+                and status["pr_number"] == number, "terminal job mismatch")
         if status["stage"] == "merging":
             if not status.get("merge_sha"):
                 # The bridge's already-merged branch records its missing receipt without another PUT.
                 require(self.script("github", "merge-status", job) == "merged", "unconfirmed bridge merge")
-                receipt = self.script("github", "merge-pr", job, "--pr-number", str(status["pr_number"]))
+                receipt = self.reviewed_merge(job, number, reviewed)
                 require(receipt["merged"] is True and receipt["pr_number"] == status["pr_number"],
                         "invalid terminal receipt")
             self.run(self.command("job", "transition", job, "merged"))

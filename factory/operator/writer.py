@@ -95,14 +95,14 @@ TERRA = "gpt-6.1-terra"
 CORE = {"gemini": NEON, "sol": "gpt-6.2-sol", "haiku": LIGHT, "terra": TERRA}
 
 
-def panel(raw, pr, surfaces):
+def panel(raw, pr, surfaces, paths=None):
     slots = dict(CORE)
     if any(raw["review_panel"][k]["model"] != model for k, model in slots.items()):
         raise ValueError("required core panel unavailable")
     required = set(surfaces)
     if not required <= {"security", "ui"}:
         raise ValueError("unknown specialist")
-    for path in pr.changed_files:
+    for path in pr.changed_files if paths is None else paths:
         if path.startswith(("factory/", ".github/", ".githooks/")) or re.search("auth|crypto|secret", path, re.I):
             required.add("security")
         if path.startswith(("app/lib/", "app/test/golden/")):

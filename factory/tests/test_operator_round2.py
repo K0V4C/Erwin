@@ -1,0 +1,477 @@
+"""Round-two behavioral controls; use the same tests against the pre-rework checkout."""
+
+import json
+import subprocess
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+from factory.operator import gates, host, state
+from factory.operator.github_client import (CommentRecord, IssueRecord, ReviewThreadComment, ReviewThreadRecord,
+                                            SubprocessGitHubReadClient, TickBudgetExhaustedError)
+from factory.operator.receiver import ensure_private_file
+from factory.operator.writer import WriteBlockedError
+from factory.tests import test_operator_coordinator as coordinator_tests
+from factory.tests import test_operator_host as host_tests
+from factory.tests.test_operator_claims_and_gates import git
+from factory.tests.test_operator_observer import _write_readonly_stub_gh
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.fx = coordinator_tests.CoordinatorTests()
+        self.fx.setUp()
+        self.addCleanup(self.fx.doCleanups)
+        self.gh, self.shared, self.pr = self.fx.gh, self.fx.shared, self.fx.pr
+
+    def test_sweep_waits_for_oldest_green_on_last_page(self):
+        older = replace(self.pr.checks[0], completed_at="2026-12-09T01:00:00Z")
+        self.gh.prs[105] = replace(self.pr, number=105, head_ref="older", checks=(older,))
+        original = self.gh.get_pr_bundle
+
+        def partial(number):
+            if number == 105:
+                raise TickBudgetExhaustedError("page limit")
+            return original(number)
+
+        with patch.object(self.gh, "get_pr_bundle", side_effect=partial):
+            self.fx.coordinator().tick()
+        self.assertFalse(self.fx.calls)
+        self.fx.coordinator().tick()
+        self.assertTrue(self.gh.prs[105].reviews)
+        self.assertFalse(self.gh.prs[104].reviews)
+
+    def test_scan_permission_survives_planning_budget_and_intake_replays_until_ack(self):
+        self.gh.prs.clear()
+        self.gh.issues[16] = IssueRecord(16, "Report", self.pr.author, "OPEN", (), self.fx.time.isoformat())
+        with patch.object(self.gh, "get_issue", side_effect=TickBudgetExhaustedError("planning")):
+            first = self.fx.coordinator(self.pr.author).tick()
+        self.assertEqual(first.get("deferred"), "read_budget")
+        with patch.object(self.fx, "scan", wraps=self.fx.scan) as scan:
+            second = self.fx.coordinator(self.pr.author).tick()
+            deliveries = [a for a in second["planned_actions"] if a["lane"] == "intake"]
+            self.assertEqual(len(deliveries), 1)
+            token = deliveries[0]["token"]
+            self.assertEqual(self.fx.coordinator(self.pr.author).tick()["planned_actions"], deliveries)
+            self.assertTrue(self.fx.coordinator(self.pr.author).tick(acknowledge=token)["accepted"])
+            self.assertFalse(self.fx.coordinator(self.pr.author).tick(acknowledge=token)["accepted"])
+            self.assertFalse(self.fx.coordinator(self.pr.author).tick()["planned_actions"])
+            self.assertEqual(scan.call_count, 1)
+
+    def test_crash_between_deadline_and_pr_deletion_releases_landing_once(self):
+        issue = IssueRecord(16, "Report", self.pr.author, "OPEN", (), self.fx.time.isoformat())
+        self.gh.prs.clear()
+        self.gh.issues[16] = issue
+        self.fx.coordinator(self.pr.author).tick()
+        self.gh.prs[104] = replace(self.pr, linked_issue_numbers=(16,), linked_issue_authors={16: issue.author},
+                                    body=self.pr.body + f"\n<!-- erwin-claim:{self.fx.claims[16]} -->")
+        self.fx.coordinator().tick()
+        self.gh.issues[16] = replace(issue, state="CLOSED")
+        cas = self.shared.cas
+
+        def crash(key, oid, data):
+            if key == "pr-104" and data is None:
+                raise InterruptedError("interrupted cleanup")
+            return cas(key, oid, data)
+
+        with patch.object(self.shared, "cas", side_effect=crash), self.assertRaises(InterruptedError):
+            self.fx.coordinator(self.pr.author).tick(freed=True)
+        self.assertIsNone(self.shared.read("issue-16")[1])
+        self.assertTrue(self.shared.read("capacity")[1])
+        with patch.object(self.fx, "release_claim", side_effect=AssertionError("claim released twice")):
+            self.fx.coordinator(self.pr.author).tick()
+        self.assertFalse(self.shared.read("capacity")[1])
+        self.assertIsNone(self.shared.read("pr-104")[1])
+        self.assertEqual(self.fx.events.count("merge"), 1)
+
+    def test_crash_after_issue_cas_recovers_intake_without_new_scan(self):
+        self.gh.prs.clear()
+        self.gh.issues[16] = IssueRecord(16, "Report", self.pr.author, "OPEN", (), self.fx.time.isoformat())
+        cas = self.shared.cas
+
+        def crash(key, rev, value):
+            result = cas(key, rev, value)
+            if key == "issue-16":
+                raise InterruptedError("after admission, before output")
+            return result
+
+        with patch.object(self.shared, "cas", side_effect=crash), self.assertRaises(InterruptedError):
+            self.fx.coordinator(self.pr.author).tick()
+        token = next(iter(self.shared.read("capacity")[1]))
+        with patch.object(self.fx, "scan", side_effect=AssertionError("duplicate intake scan")):
+            actions = self.fx.coordinator(self.pr.author).tick()["planned_actions"]
+        self.assertEqual([a["token"] for a in actions if a["lane"] == "intake"], [token])
+        self.assertFalse(self.shared.read("capacity")[1])
+
+    def test_root_change_after_worker_started_cannot_post(self):
+        root = ReviewThreadComment("PRRC_xxxx", 123, "K0V4C", "Required question: why?", "2026-12-12")
+        thread = ReviewThreadRecord("PRRT_note", False, False, "a.dart", 5, (root,))
+        self.gh.prs[104] = replace(self.pr, review_threads=(thread,))
+        self.fx.reply_review_thread = lambda *_: self.fail("stale root reply")
+
+        def drift(*args, **kwargs):
+            moved = replace(thread, comments=(replace(root, database_id=456),))
+            self.gh.prs[104] = replace(self.pr, review_threads=(moved,))
+            return dict(target=thread.id, answer="Fixed locally.")
+
+        with patch.object(self.fx, "worker", side_effect=drift) as worker:
+            self.fx.coordinator(self.pr.author).tick()
+        self.assertEqual(worker.call_count, 1)
+        self.assertFalse(self.fx.events)
+
+    def test_discovery_persists_sizes_and_check_or_review_progress(self):
+        self.gh.prs[104] = replace(self.pr, labels=("size:medium",), checks=())
+        self.gh.prs[105] = replace(self.pr, number=105, labels=("size:large",), head_ref="second")
+        self.fx.coordinator().tick()
+        self.fx.time += timedelta(minutes=5)
+        passed = replace(self.pr.checks[0], completed_at=self.fx.time.isoformat())
+        self.gh.prs[104] = replace(self.gh.prs[104], labels=(), checks=(passed,))
+        for number, base, extra, progress in ((104, 150, 30, "check"), (105, 240, 60, "review")):
+            with self.subTest(number=number):
+                before = self.shared.read(f"pr-{number}")[1]
+                self.assertEqual(before["deadline_at"] - before["admitted_at"], base * 60)
+                self.fx.coordinator().tick(extension=number)
+                after = self.shared.read(f"pr-{number}")[1]
+                self.assertEqual(after["deadline_at"] - before["deadline_at"], extra * 60)
+                self.assertEqual(after["peer_extension"]["progress"], progress)
+
+    def test_inline_optional_and_author_only_neither_dispatch_nor_veto(self):
+        root = ReviewThreadComment("PRRC_xxxx", 919, "K0V4C", "Optional suggestion: simplify?", "2026-12-12")
+        note = ReviewThreadRecord("PRRT_note", False, False, "a.dart", 5, (root,))
+        own = replace(note, id="PRRT_self", comments=(replace(root, id="PRRC_self", author=self.pr.author),))
+        self.gh.prs[104] = replace(self.pr, review_threads=(note, own))
+        self.fx.reply_review_thread = lambda *_: self.fail("optional reply should not be sent")
+        self.fx.coordinator(self.pr.author).tick()
+        self.assertFalse(self.fx.calls)
+        self.fx.coordinator().tick()
+        self.assertEqual(self.fx.events, ["APPROVE"])
+        self.fx.coordinator(self.pr.author).tick(freed=True)
+        self.assertEqual(self.fx.events[-1], "merge")
+
+    def test_missing_numeric_inline_root_blocks_before_spending(self):
+        root = ReviewThreadComment("PRRC_xxxx", None, "K0V4C", "Required edit: fix this", "2026-12-12")
+        note = ReviewThreadRecord("PRRT_note", False, False, "a.dart", 5, (root,))
+        self.gh.prs[104] = replace(self.pr, review_threads=(note,))
+        result = self.fx.coordinator(self.pr.author).tick()
+        self.assertFalse(self.fx.calls)
+        self.assertEqual(result["planned_actions"][0]["blocked"], "missing inline root")
+        self.assertIn(note.id, gates.feedback(self.gh.prs[104], self.pr.author)[0])
+
+    def test_proof_exception_backoff_and_expired_other_lane(self):
+        self.gh.prs[105] = replace(self.pr, number=105, checks=(), head_ref="another")
+        with patch.object(self.fx, "proof", side_effect=WriteBlockedError("bad risk")) as proof:
+            self.fx.coordinator().tick()
+            self.fx.coordinator().tick(freed=True)
+            self.assertEqual(proof.call_count, 1)
+            self.fx.time += timedelta(minutes=5)
+            self.fx.coordinator().tick()
+            self.fx.time += timedelta(minutes=5)
+            self.fx.coordinator().tick()
+            self.assertEqual(proof.call_count, 2)
+            self.fx.time += timedelta(hours=1)
+            self.fx.coordinator().tick()
+        self.assertTrue(self.shared.read("pr-105")[1]["stall"])
+        self.assertFalse(self.fx.calls)
+
+    def test_failed_landing_proof_is_bounded_and_parks_at_expiry(self):
+        self.fx.coordinator().tick()
+        with patch.object(self.fx, "proof", side_effect=WriteBlockedError("failed checks")) as proof:
+            for _ in range(3):
+                self.fx.coordinator(self.pr.author).tick(freed=True)
+                self.fx.time += timedelta(minutes=5)
+            self.assertEqual(proof.call_count, 2)
+            self.fx.time += timedelta(hours=1)
+            self.fx.coordinator(self.pr.author).tick()
+        self.assertTrue(self.shared.read("pr-104")[1]["stall"])
+        self.assertNotIn("merge", self.fx.events)
+
+    def test_proof_failure_after_global_lock_is_not_retried_on_every_wake(self):
+        self.fx.coordinator().tick()
+        approved = self.fx.proof(self.pr)
+        with patch.object(self.fx, "proof", side_effect=[approved, WriteBlockedError("lost proof")]) as proof:
+            self.fx.coordinator(self.pr.author).tick()
+            self.fx.coordinator(self.pr.author).tick(freed=True)
+        self.assertEqual(proof.call_count, 2)
+        self.assertFalse(self.shared.read("capacity")[1])
+        self.assertIsNone(self.shared.read("pr-104")[1]["merge_intent"])
+        self.assertNotIn("merge", self.fx.events)
+
+    def test_claimed_shadow_both_identities_no_fetch_or_writer_state(self):
+        sha, admission_sha = "c"*40, "d"*40
+        job = "issue-16-abc"
+        self.fx.claims[16] = sha
+        admission = dict(job=job, run="run", claim_sha=sha, writer_owner=self.pr.author,
+                         clock=gates.admission(int(self.fx.time.timestamp()), "medium"))
+        claim = dict(repo="K0V4C/Erwin", job=job, run="run", head="factory/"+job, issue=16)
+        question = CommentRecord("IC_1111", 2, "K0V4C", "Why?", "2026-12-13")
+        self.gh.prs[104] = replace(self.pr, linked_issue_numbers=(16,), linked_issue_authors={16: self.pr.author},
+                                    comments=(question,), head_ref=claim["head"],
+                                    body=self.pr.body + f"\n<!-- erwin-claim:{sha} -->")
+
+        def snapshot(cmd):
+            self.assertEqual(cmd[0], "api")
+            oid = cmd[1].split("/")[-1]
+            return dict(sha=oid, message=json.dumps({sha: claim, admission_sha: admission}[oid]))
+
+        def remote(cmd, **kwargs):
+            self.assertIn("ls-remote", cmd)
+            ref = cmd[-1]
+            out = f"{admission_sha}\t{ref}" if ref.endswith("issue-16") else ""
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        self.gh._run_gh_json = snapshot
+        with patch("subprocess.run", side_effect=remote):
+            for actor, lane in ((self.pr.author, "fix"), ("K0V4C", "review")):
+                c = self.fx.coordinator(actor, mode="shadow")
+                c.shared = state.SharedSnapshots(c.cfg, self.gh)
+                self.assertEqual(c.tick()["planned_actions"][0]["lane"], lane)
+                self.assertFalse((c.cfg.state_dir / "writer").exists())
+        self.assertFalse(self.fx.calls)
+
+
+class BoundaryTests(unittest.TestCase):
+    def test_metadata_hook_is_not_a_source_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "--bare", "origin")
+            git(root, "clone", str(root / "origin"), "clone")
+            checkout = root / "clone"
+            hook = checkout / ".git/hooks/pre-push"
+            hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+            hook.chmod(0o755)
+            git(checkout, "config", "core.hooksPath", str(hook.parent))
+            shared = state.GitRefSharedStateStore(checkout)
+            rev = shared.cas("capacity", None, {})
+            self.assertEqual(shared.read("capacity"), (rev, {}))
+            with self.assertRaises(subprocess.CalledProcessError):
+                git(checkout, "push", "origin", f"{rev}:refs/heads/source")
+            shared.cas("capacity", rev, None)
+            self.assertEqual(shared.read("capacity"), (None, None))
+
+    def test_git_for_windows_bash(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(host.sys, "platform", "win32"):
+            root = Path(tmp)
+            bash = root / "bin/bash.exe"
+            bash.parent.mkdir()
+            bash.touch()
+            script = root / "factory/checks.sh"
+            with patch.object(subprocess, "check_output", return_value=str(root / "mingw64/libexec/git-core")):
+                self.assertEqual(host.checks_command(script, root),
+                                 [str(bash), "--", script.as_posix(), root.as_posix()])
+
+
+class HostRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.h = host_tests.HostTests()
+        self.h.setUp()
+        self.addCleanup(self.h.doCleanups)
+        self.fx = self.h.fx
+        self.pr = self.h.gh.prs[104]
+
+    def adapter(self):
+        return host_tests.owner(self.h.root, self.fx.shared, self.h.gh, "K0V4C")
+
+    def request(self):
+        request, = [action for action in self.h.tick() if action["lane"] == "handoff"]
+        self.addCleanup(self.discard, request)
+        return request
+
+    def discard(self, request):
+        if Path(request["path"]).is_dir():
+            self.h.original(["git", "-C", str(self.h.root), "worktree", "remove", "--force", request["path"]],
+                            check=True, capture_output=True)
+
+    @staticmethod
+    def results(request):
+        return {name: dict(slot=name, pin=request["pin"], model=model, verdict="PASS", cost_risk="none")
+                for name, model in request["slots"].items()}
+
+    def test_real_reader_to_checkout_proof_and_specialist_routing(self):
+        pr = self.pr
+        state_file = self.h.root / "read.json"
+        fixture = dict(title=pr.title, body=pr.body, author=pr.author, base_sha=pr.base_sha,
+                       head_sha=pr.head_sha, commits=[dict(commit=dict(
+                           oid=pr.head_sha, message="change", author=dict(user=dict(login=pr.author)),
+                           committer=dict(user=dict(login="web-flow"))))])
+        check = dict(__typename="CheckRun", name="factory-checks", status="COMPLETED",
+                     conclusion="SUCCESS", completedAt="2026-12-13T10:05:00Z")
+        state_file.write_text(json.dumps(dict(prs={"104": fixture}, required_checks=["factory-checks"],
+                                              checks_by_oid={pr.head_sha: [check]})), encoding="utf-8")
+        stub = _write_readonly_stub_gh(self.h.root, state_file, self.h.root / "gh.log")
+        client = SubprocessGitHubReadClient("K0V4C/Erwin", gh_executable=str(stub))
+        with patch("subprocess.run", side_effect=self.h.original):
+            bundle = client.get_pr_bundle(104)
+        self.h.gh.prs[104] = bundle
+        request = self.request()
+        self.assertIn("security", request["slots"])
+        self.assertEqual(request["pin"], gates.pin(pr))
+        self.assertTrue((Path(request["path"]) / "factory/operator/coordinator.py").is_file())
+
+    def test_full_diff_routes_both_surfaces_even_when_bundle_has_no_paths(self):
+        path = self.h.root / "app/lib/home.dart"
+        path.parent.mkdir(parents=True)
+        path.write_text("class Home {}\n", encoding="utf-8")
+        git(self.h.root, "add", "app/lib/home.dart")
+        git(self.h.root, "commit", "-m", "UI fixture")
+        head = git(self.h.root, "rev-parse", "HEAD")
+        self.fx.pr = replace(self.pr, head_sha=head, commits=(replace(self.pr.commits[0], sha=head),),
+                             checks=(replace(self.pr.checks[0], head_sha=head),))
+        self.h.gh.prs[104] = self.fx.pr
+        self.fx.raw["surface_reviewers"]["ui"] = {"ui": "claude-haiku-5.5", "ux": "claude-sonnet-5.5"}
+        with self.assertRaises(WriteBlockedError):
+            self.adapter().proof(self.fx.pr)  # Stub reports just one file.
+
+        def report(args, **kwargs):
+            if Path(args[1]).name == "risk-classify":
+                return subprocess.CompletedProcess(args, 0, json.dumps(dict(
+                    base_ref=self.pr.base_sha, files_changed=2, computed_risk="low",
+                    auto_merge_eligible=True, escalation_triggers=[])), "")
+            return self.h.offline(args, **kwargs)
+
+        with patch("subprocess.run", side_effect=report):
+            request = self.request()
+        self.assertEqual(set(request["slots"]) - set(coordinator_tests.CORE),
+                         {"security", "ui", "ux"})
+
+    def test_host_posts_in_original_thread_and_reconciles_exact_reply_on_restart(self):
+        root = ReviewThreadComment("PRRC_origin", 9000000001, "K0V4C", "Why?", "2026-12-11")
+        thread = ReviewThreadRecord("PRRT_target", False, False, "a.dart", 8, (root,))
+        self.h.gh.prs[104] = replace(self.pr, review_threads=(thread,))
+        request, = [a for a in self.h.tick(self.pr.author) if a["lane"] == "handoff"]
+        self.addCleanup(self.discard, request)
+        calls = []
+
+        def post(args, **kwargs):
+            if args[0] != "gh":
+                return self.h.offline(args, **kwargs)
+            calls.append(args[5:])
+            body = json.loads(kwargs["input"])["body"]
+            self.assertNotIn("<!--", body)
+            answer = ReviewThreadComment("PRRC_reply", 9000000002, self.pr.author, body, "2026-12-14")
+            self.h.gh.prs[104] = replace(self.pr, review_threads=(replace(thread, comments=(root, answer)),))
+            raise TimeoutError("lost successful response")
+
+        with patch("subprocess.run", side_effect=post):
+            with self.assertRaises(TimeoutError):
+                self.h.complete(request, {"rework": dict(target=thread.id, answer="Only local data is used.")})
+            self.h.tick(self.pr.author, freed=True)
+        self.assertEqual(calls, [["POST", "repos/K0V4C/Erwin/pulls/104/comments/9000000001/replies", "--input", "-"]])
+        self.assertFalse(self.fx.shared.read("capacity")[1])
+
+    def test_failed_checks_and_skipped_diff_are_not_proof(self):
+        for stage in ("checks", "test_diff"):
+            with self.subTest(stage=stage):
+                def fail(args, **kwargs):
+                    if stage == "checks" and Path(args[0]).name in ("bash", "bash.exe"):
+                        return subprocess.CompletedProcess(args, 1, "", "failed")
+                    if stage == "test_diff" and Path(args[1]).name == "verify-test-diff":
+                        return subprocess.CompletedProcess(args, 0, '{"verdict":"SKIP","results":[]}', "")
+                    return self.h.offline(args, **kwargs)
+
+                with patch("subprocess.run", side_effect=fail):
+                    proof = self.adapter().proof(self.pr)
+                self.assertIs(proof[stage], False)
+                self.assertIs(proof["auto_merge_eligible"], False)
+                self.assertIn(stage, proof["human_gates"])
+
+    def test_human_hold_comment_has_owner_and_concrete_next_step(self):
+        request = self.request()
+        results = self.results(request)
+        results["security"]["cost_risk"] = "spike-risk"
+        self.h.complete(request, results)
+        payload = self.h.calls[0][2]
+        self.assertEqual(payload["event"], "COMMENT")
+        self.assertIn(f"**Next:** @{self.pr.author} decide", payload["body"])
+        self.assertIn("cost-spike", payload["body"])
+
+    def test_lost_handoff_is_replayed_only_until_ack_and_failed_exit_is_bounded(self):
+        request = self.request()
+        lost, = self.h.tick()
+        self.assertEqual(lost, request)
+        token = request["token"]
+        self.h.tick(acknowledge=token)
+        reminder, = self.h.tick()
+        self.assertEqual(reminder["lane"], "awaiting_completion")
+        self.assertEqual(reminder["token"], token)
+        with self.assertRaises(WriteBlockedError):
+            self.h.complete(request, {}, exited=False)
+        self.assertIn(token, self.fx.shared.read("capacity")[1])
+        (Path(request["path"]) / "scratch.txt").write_text("worker scratch", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            self.h.complete(request, {})
+        self.assertFalse(self.fx.shared.read("capacity")[1])
+        self.assertFalse(Path(request["path"]).exists())
+        self.assertFalse(self.h.calls)
+        self.assertEqual(self.h.tick(freed=True)[0]["blocked"], "failed")
+        self.fx.time += timedelta(minutes=5)
+        retry = self.request()
+        with self.assertRaises(RuntimeError):
+            self.h.complete(retry, {})
+        self.fx.time += timedelta(minutes=5)
+        self.assertEqual(self.h.tick()[0]["blocked"], "escalated")
+
+    def test_ambiguous_review_recovery_preserves_other_cas_updates(self):
+        request = self.request()
+        self.fx.interrupt = True
+        with self.assertRaises(TimeoutError):
+            self.h.complete(request, self.results(request))
+        rev, record = self.fx.shared.read("pr-104")
+        self.fx.shared.cas("pr-104", rev, dict(record, deadline_at=record["deadline_at"] + 900))
+        self.h.tick()
+        data = self.fx.shared.read("pr-104")[1]
+        self.assertEqual(data["deadline_at"], record["deadline_at"] + 900)
+        self.assertEqual(data["council_evidence"]["approval_id"], self.h.gh.prs[104].reviews[0].id)
+        self.assertFalse(self.fx.shared.read("capacity")[1])
+        self.assertEqual(len(self.h.calls), 1)
+
+    def test_abandonment_requires_private_owner_and_token_bound_receipt(self):
+        adapter = self.adapter()
+        adapter.writer_dir = self.h.root / "K0V4C/writer"
+        self.fx.coordinator().tick(freed=True)
+        token = "a"*32
+        self.assertEqual(adapter.worker_status(token), "unknown")
+        path = adapter.writer_dir / (token + ".abandoned.json")
+        receipt = dict(actor="K0V4C", token=token, state="abandoned", exited=True, guard_acknowledged=False)
+        for change in (dict(actor=self.pr.author), dict(token="b"*32), dict(exited=False), dict(guard_acknowledged=True)):
+            path.write_text(json.dumps(dict(receipt, **change)), encoding="utf-8")
+            ensure_private_file(path)
+            with self.assertRaises(WriteBlockedError):
+                adapter.worker_status(token)
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        self.assertEqual(adapter.worker_status(token), "abandoned")
+
+    def test_bridge_is_required_and_all_three_pins_reach_claimed_landing(self):
+        adapter = self.adapter()
+        pr = self.pr
+        job = "issue-16-" + "a"*32
+        adapter.jobs[pr.head_ref] = job
+        with patch.object(adapter, "run", wraps=adapter.run) as run:
+            def unsupported(args, **kwargs):
+                if args[-1] == "--help":
+                    return "--pr-number"
+                return host.OwnerHost.run(adapter, args, **kwargs)
+            run.side_effect = unsupported
+            self.assertFalse(adapter.proof(pr)["auto_merge_eligible"])
+        calls = []
+
+        def command(args, **kwargs):
+            if args[0] == "git":
+                return pr.head_sha
+            if args[-1] == "--help":
+                return "--reviewed BASE_REF BASE_SHA HEAD_SHA" if supported else "--pr-number"
+            if args[4] == "status":
+                return json.dumps(dict(pr_number=104, branch=pr.head_ref, stage="merging"))
+            calls.append(args[4:])
+            return "{}"
+
+        with patch.object(adapter, "run", side_effect=command):
+            supported = False
+            with self.assertRaises(WriteBlockedError):
+                adapter.merge_pr(104, pr.head_sha)
+            self.assertFalse(calls)
+            supported = True
+            adapter.merge_pr(104, pr.head_sha)
+        self.assertEqual(calls, [["merge-pr", job, "--pr-number", "104", "--reviewed", *gates.pin(pr)]])

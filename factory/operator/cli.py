@@ -88,6 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
     complete = sub.add_parser("complete-handoff", help="Reconcile a persisted reservation against canonical state.")
     _add_common_args(complete, suppress_defaults=True)
     complete.add_argument("--handoff-id")
+    ack = sub.add_parser("ack-handoff", help="Acknowledge durable Foreman custody of a delivery token.")
+    _add_common_args(ack, suppress_defaults=True)
+    ack.add_argument("--handoff-id")
     stop_p = sub.add_parser("stop", help="Write atomic cooperative stop sentinel.")
     stop_p.add_argument("--coordination", action="store_true")
     _add_common_args(stop_p, suppress_defaults=True)
@@ -125,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
             mode_override=args.mode,
             allow_shadow=bool(args.allow_shadow),
             state_dir_override=state_dir,
-            coordination=cmd in ("tick", "complete-handoff") or getattr(args, "coordination", False),
+            coordination=cmd in ("tick", "complete-handoff", "ack-handoff") or getattr(args, "coordination", False),
         )
     except (ValueError, OSError) as exc:
         return _emit_error(str(exc))
@@ -228,11 +231,11 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             server.server_close()
 
-    if cmd == "complete-handoff":
+    if cmd in ("complete-handoff", "ack-handoff"):
         if cfg.mode != "live" or not args.handoff_id:
             return _emit_error("Completion requires live coordination and --handoff-id")
         args.wait_seconds, args.receiver_url = 0, None
-    if cmd in ("observe", "tick", "complete-handoff"):
+    if cmd in ("observe", "tick", "complete-handoff", "ack-handoff"):
         if not math.isfinite(args.wait_seconds) or args.wait_seconds < 0 or args.wait_seconds > 30.0:
             return _emit_error(f"--wait-seconds must be finite and within [0, 30], got {args.wait_seconds!r}")
         try:
@@ -257,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
             if cmd != "observe":
                 from .coordinator import OperatorCoordinator
                 from .github_client import read_remote_claims
-                from .state import GitRefSharedStateStore
+                from .state import GitRefSharedStateStore, SharedSnapshots
 
                 shared = None
                 owner_effects = None
@@ -267,13 +270,16 @@ def main(argv: list[str] | None = None) -> int:
                         raise ValueError("live coordination requires canonical tools and origin")
                     shared = GitRefSharedStateStore(cfg.repo_root)
                     owner_effects = OwnerHost(cfg, shared, gh)
+                else:
+                    shared = SharedSnapshots(cfg, gh, args.remote, args.git_bin)
                 coordinator = OperatorCoordinator(
                     cfg, gh, lambda: read_remote_claims(cfg.repo_root, remote=args.remote, git_executable=args.git_bin),
                     shared=shared, effects=owner_effects)
                 result = coordinator.tick(pull_client=pull_client, wait_seconds=args.wait_seconds,
                                           freed=getattr(args, "freed", False),
                                           sweep=getattr(args, "sweep", False),
-                                          completion=getattr(args, "handoff_id", None),
+                                          completion=args.handoff_id if cmd == "complete-handoff" else None,
+                                          acknowledge=args.handoff_id if cmd == "ack-handoff" else None,
                                           extension=getattr(args, "extend_pr", None))
                 print(json.dumps(result, sort_keys=True))
                 return 0

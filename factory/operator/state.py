@@ -9,7 +9,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
-from .github_client import OID_RE
+from .github_client import CanonicalReadError, OID_RE
 from .receiver import ensure_private_file, prepare_private_dir, validate_private_file, validate_private_sidecar_if_present
 
 
@@ -82,11 +82,52 @@ class GitRefSharedStateStore:
                            "commit-tree", tree, *parent, "-m", json.dumps(value),
                            "-m", uuid.uuid4().hex)
         try:
-            self.git("push", "--no-mirror", "--no-follow-tags", "--recurse-submodules=no",
+            # Like issue_claim: only empty-tree metadata leases, never a source branch.
+            self.git("push", "--no-verify", "--no-mirror", "--no-follow-tags", "--recurse-submodules=no",
                      f"--force-with-lease={ref}:{expected or ''}", self.remote, f"{oid}:{ref}")
         except subprocess.CalledProcessError as exc:
             raise Conflict(key) from exc
         return oid
+
+
+class SharedSnapshots:
+    """Shadow reads metadata commits by exact OID, without fetching into the writer's Git store."""
+
+    def __init__(self, cfg, reads, remote="origin", git="git"):
+        self.cfg, self.reads, self.remote, self.git = cfg, reads, remote, git
+
+    def commit(self, oid):
+        if not OID_RE.fullmatch(oid):
+            raise CanonicalReadError("invalid metadata SHA")
+        row = self.reads._run_gh_json(["api", f"repos/{self.cfg.repo}/git/commits/{oid}"])
+        if not isinstance(row, dict) or row.get("sha") != oid or not isinstance(row.get("message"), str):
+            raise CanonicalReadError("metadata identity mismatch")
+        data = json.loads(row["message"].split("\n", 1)[0])
+        if not isinstance(data, dict):
+            raise CanonicalReadError("invalid metadata")
+        return data
+
+    def read(self, key):
+        ref = GitRefSharedStateStore.ref(key)
+        row = subprocess.run([self.git, "-C", str(self.cfg.repo_root), "ls-remote", "--refs", self.remote, ref],
+                             text=True, capture_output=True, check=True, timeout=60,
+                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}).stdout.split()
+        if not row:
+            return None, None
+        if len(row) != 2 or row[1] != ref:
+            raise CanonicalReadError("invalid snapshot ref")
+        return row[0], self.commit(row[0])
+
+    def verify_claim(self, issue, sha, branch):
+        _, admission = self.read(f"issue-{issue}")
+        if not admission or admission.get("claim_sha") != sha:
+            return None
+        claim = self.commit(sha)
+        if (claim.get("repo") == self.cfg.repo and claim.get("issue") == issue
+                and claim.get("head") == branch == "factory/" + admission["job"]
+                and claim.get("job") == admission["job"] and claim.get("run") == admission["run"]):
+            return admission["writer_owner"]
+        return None
 
 
 class Journal:
@@ -125,3 +166,8 @@ class Journal:
         with closing(self.connect()) as db:
             return [(k, json.loads(v)) for k, v in db.execute(
                 "SELECT key,value FROM entries WHERE key LIKE 'intent:%'")]
+
+    def deliveries(self):
+        with closing(self.connect()) as db:
+            return [json.loads(row[0]) for row in db.execute(
+                "SELECT value FROM entries WHERE key LIKE 'delivery:%' ORDER BY rowid")]
