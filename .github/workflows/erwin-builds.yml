@@ -14,7 +14,58 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  detect-changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run_builds: ${{ steps.classify.outputs.run_builds }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          full_build() {
+            echo "run_builds=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          }
+
+          [[ "${EVENT_NAME:-}" == pull_request ]] || full_build
+          sha_re='^[0-9a-fA-F]{40,64}$'
+          [[ "${BASE_SHA:-}" =~ $sha_re && "${HEAD_SHA:-}" =~ $sha_re ]] || full_build
+          merge_base="$(git merge-base -- "${BASE_SHA}" "${HEAD_SHA}")" || full_build
+          [[ "$merge_base" =~ $sha_re ]] || full_build
+
+          diff_file="$(mktemp)" || full_build
+          trap 'rm -f "$diff_file"' EXIT
+          git diff --raw --no-renames -z "${merge_base}" "${HEAD_SHA}" -- > "$diff_file" || full_build
+
+          meta_re='^:[0-7]{6} 100644 [0-9a-f]+ [0-9a-f]+ [AM]$'
+          docs_re='^docs/([^/.[:cntrl:]][^/[:cntrl:]]*/)*[^/.[:cntrl:]][^/[:cntrl:]]*\.md$'
+          root_re='^[^/.[:cntrl:]][^/[:cntrl:]]*\.md$'
+          path_count=0
+          while IFS= read -r -d '' meta; do
+            [[ "$meta" =~ $meta_re ]] || full_build
+            IFS= read -r -d '' path || full_build
+            [[ "$path" =~ $docs_re || "$path" =~ $root_re ]] || full_build
+            path_count=$((path_count + 1))
+          done < "$diff_file"
+          [[ -z "$meta" && "$path_count" -gt 0 ]] || full_build
+          echo "run_builds=false" >> "${GITHUB_OUTPUT}"
+
   build:
+    needs: [detect-changes]
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.detect-changes.result == 'success' && needs.detect-changes.outputs.run_builds == 'false') }}
     name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -137,17 +188,20 @@ jobs:
     name: All platform builds
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs:
-      - build
+    needs: [detect-changes, build]
     if: always()
     steps:
       - name: Verify all platform builds succeeded
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          DETECT_RESULT: ${{ needs.detect-changes.result }}
+          RUN_BUILDS: ${{ needs.detect-changes.outputs.run_builds }}
           BUILD_RESULT: ${{ needs.build.result }}
         run: |
-          echo "Matrix build job result: ${BUILD_RESULT}"
-          if [ "${BUILD_RESULT}" != "success" ]; then
-            echo "One or more platform builds did not succeed (result: ${BUILD_RESULT})." >&2
-            exit 1
+          expected=success
+          if [[ "$EVENT_NAME" == pull_request && "$DETECT_RESULT" == success && "$RUN_BUILDS" == false ]]; then
+            expected=skipped
           fi
+          echo "Expected matrix result: $expected; actual: $BUILD_RESULT"
+          [[ "$BUILD_RESULT" == "$expected" ]]

@@ -97,8 +97,8 @@ blueprint:
           when: Deterministic gate, platform builds, and behavioral test-diff passed.
         - stage: build
           when: Gate, build, or test-diff failed and round < max_rounds.
-        - stage: approve
-          when: Gate, build, or test-diff failed and round >= max_rounds (escalate to human owners).
+        - stage: end
+          when: Gate, build, or test-diff failed and round >= max_rounds (notify owners and transition directly to needs-human).
 
     critic:
       worker: critic
@@ -111,12 +111,15 @@ blueprint:
           when: Cheap pre-review critic (claude-haiku-5.5) returned PASS on all GOALS.md items.
         - stage: build
           when: Critic returned REVISE and round < max_rounds (fix trivial gaps before 4-model panel).
-        - stage: approve
-          when: Critic returned REVISE and round >= max_rounds (escalate to human owners).
+        - stage: end
+          when: Critic returned REVISE and round >= max_rounds (notify owners and transition directly to needs-human).
 
     review:
       worker: reviewer-code
-      inputs: spec.md, build.md, round-N/diff.patch, round-N/checks.md, round-N/builds.json, round-N/test-diff.json, round-N/critic.md.
+      inputs: >-
+        spec.md, build.md, round-N/diff.patch, round-N/checks.md, round-N/builds.json, round-N/test-diff.json, round-N/critic.md.
+        Before dispatch require headRefOid == local HEAD and fresh passing required CI checks on that exact SHA.
+        For mismatch or pending, missing or stale evidence, record WAIT without launching reviewers or consuming a round.
       outputs: >-
         Four fresh parallel review artifacts (review-gemini.md, review-terra.md, review-sol.md, review-haiku.md)
         plus optional surface reviews (ux, ui, security) and PR comments on CHANGES.
@@ -126,9 +129,9 @@ blueprint:
         - stage: approve
           when: All 4 mandatory panel reviewers (and any routed surface reviewers) returned PASS.
         - stage: build
-          when: Any reviewer returned CHANGES and round < max_rounds (comments posted back to builder).
-        - stage: approve
-          when: Any reviewer returned CHANGES and round >= max_rounds (escalate to human owners).
+          when: (Fresh CI failure or any CHANGES) and round < max_rounds (comments posted back to builder).
+        - stage: end
+          when: (Fresh CI failure or any CHANGES) and round >= max_rounds (notify owners and transition directly to needs-human).
 
     approve:
       worker: approver
