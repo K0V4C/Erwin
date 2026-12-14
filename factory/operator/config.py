@@ -148,7 +148,8 @@ def load_operator_config(
     if mode == "shadow" and not (enabled is True or allow_shadow):
         raise ValueError("Shadow mode requires boolean operator.enabled=true or --allow-shadow.")
 
-    raw_owners = raw.get("escalation", {}).get("owners")
+    escalation = raw.get("escalation")
+    raw_owners = escalation.get("owners") if isinstance(escalation, dict) else None
     if not isinstance(raw_owners, list):
         raise ValueError("escalation.owners must be a list of exactly two distinct trusted owners.")
     owners_list = [str(o).strip().lstrip("@") for o in raw_owners if isinstance(o, str) and o.strip()]

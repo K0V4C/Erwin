@@ -15,6 +15,7 @@ import socket
 import sqlite3
 import ssl
 import stat
+import sys
 import threading
 import time
 import urllib.error
@@ -359,6 +360,14 @@ def _reject_symlink_or_reparse(path: Path) -> os.stat_result:
 
 
 def _validate_ancestor(path: Path) -> None:
+    if sys.platform == "darwin" and str(path) in ("/tmp", "/var"):
+        link = os.lstat(path)
+        if stat.S_ISLNK(link.st_mode) and link.st_uid == 0:
+            target = Path("/private") / path.name
+            if os.readlink(path) in (str(target), f"private/{path.name}"):
+                _validate_ancestor(target.parent)
+                _validate_ancestor(target)
+                return
     st = _reject_symlink_or_reparse(path)
     if not stat.S_ISDIR(st.st_mode):
         raise ValueError(f"Not a directory: {path}")

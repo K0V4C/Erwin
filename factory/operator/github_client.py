@@ -486,8 +486,6 @@ class SubprocessGitHubReadClient:
             if not isinstance(lbl_name, str) or not lbl_name.strip():
                 raise CanonicalReadError(f"Malformed or nameless label node on PR #{pr_number}: {n!r}")
             names.append(lbl_name.strip())
-        if pr.get("body") is not None and not isinstance(pr.get("body"), str):
-            raise CanonicalReadError(f"Malformed PR body on PR #{pr_number}")
         return (pr, tuple(sorted(set(names))))
 
     def _fetch_required_checks(self, base_ref: str) -> tuple[tuple[str, ...], str]:
