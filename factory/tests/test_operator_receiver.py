@@ -810,9 +810,14 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                         self.assertTrue(reading.wait(2))
                         with closing(http.client.HTTPConnection(*srv.server_address, timeout=2)) as probe:
                             probe.request("GET", "/wakes/next")
-                            self.assertEqual(probe.getresponse().status, 503)
+                            with probe.getresponse() as response:
+                                self.assertEqual(response.status, 503)
+                                self.assertEqual(json.loads(response.read())["reason"], "preparse_admission_limited")
                         slow.sendall(b"}")
-                        self.assertIn(b"401", slow.recv(1024))
+                        with http.client.HTTPResponse(slow) as response:
+                            response.begin()
+                            self.assertEqual(response.status, 401)
+                            response.read()
                         self.assertEqual(slots, [1])
                 finally:
                     with srv._wake_cond:

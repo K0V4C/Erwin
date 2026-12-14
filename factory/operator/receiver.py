@@ -1423,7 +1423,17 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
                 + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
                 + body
             )
+            if os.name == "nt":
+                # Accept can beat the GET. Drain incoming headers before closing so
+                # Windows does not reset the response. Bound both reads by one deadline.
+                drain = _DeadlineBufferedStream(request.recv, request.settimeout, time.monotonic() + 0.02)
+                try:
+                    drain.read1(8192)
+                except TimeoutError:
+                    pass
             request.sendall(resp)
+            if os.name == "nt":
+                drain.read(8192)
         except OSError:
             pass
         finally:
