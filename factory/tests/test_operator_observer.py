@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from factory.operator.comments import reconcile_comment_targets
 from factory.operator.config import OperatorConfig, assert_valid_interval, load_operator_config
 from factory.operator.github_client import (
     CanonicalReadError,
@@ -107,6 +108,14 @@ def out(obj):
 if args == ["api", "user"]:
     out({"login": state["auth_login"]})
 
+if args[0] == "api" and "/rules/branches/" in args[1]:
+    if state.get("rules_error"):
+        sys.stderr.write(state["rules_error"])
+        sys.exit(1)
+    page = int(next(a[5:] for a in args if a.startswith("page=")))
+    rules = state.get("rules", [])
+    out(rules[(page-1)*100:page*100])
+
 if args[0] == "api" and "/protection/required_status_checks" in args[1]:
     req_err = state.get("required_checks_error")
     if req_err is not None:
@@ -150,6 +159,14 @@ if args[:2] == ["api", "graphql"]:
     cursor = next((a.split("=", 1)[1] for a in args if a.startswith("c=")), None)
     pr = state["prs"][str(n)] if n is not None else None
 
+    def feedback(nodes):
+        for node in nodes:
+            if "lastEditedAt" not in q:
+                node.pop("lastEditedAt", None)
+            if "databaseId:fullDatabaseId" not in q:
+                node.pop("databaseId", None)
+        return nodes
+
     if "mergeStateStatus" in q:
         if pr.get("return_null_pr"):
             out({"data": {"repository": {"pullRequest": None}}})
@@ -191,18 +208,26 @@ if args[:2] == ["api", "graphql"]:
             "nodes": [{"name": l} for l in chunk],
         }}}}})
 
+    if "on PullRequestReviewThread" in q:
+        out({"data": {"node": {"comments": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": feedback(state["thread_page"]),
+        }}}})
+
     if "comments(" in q and "reviewThreads" not in q:
         out({"data": {"repository": {"pullRequest": {"comments": {
             "pageInfo": {"hasNextPage": pr.get("bad_has_next", False), "endCursor": None},
-            "nodes": pr.get("comments", []),
+            "nodes": feedback(pr.get("comments", [])),
         }}}}})
 
     if "reviews(" in q:
         out({"data": {"repository": {"pullRequest": {"reviews": {
-            "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": pr.get("reviews", []),
+            "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": feedback(pr.get("reviews", [])),
         }}}}})
 
     if "reviewThreads(" in q:
+        for thread in pr.get("review_threads", []):
+            feedback(thread["comments"]["nodes"])
         out({"data": {"repository": {"pullRequest": {"reviewThreads": {
             "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": pr.get("review_threads", []),
         }}}}})
@@ -332,6 +357,210 @@ class _FakeReadClient:
     def get_issue(self, issue_number: int) -> IssueRecord:
         self._req += 1
         return self.issues[issue_number]
+
+
+class TestCanonicalShadowReads(unittest.TestCase):
+    """Restart the observer against the real read client and hermetic gh/git executables."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(dir=Path.home() if os.name == "nt" else None)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.cfg = OperatorConfig(
+            mode="shadow", state_dir=root / "observer", repo_root=REPO_ROOT, min_target_read_interval_seconds=0,
+        )
+        self.now = dt.datetime(2026, 12, 14, tzinfo=dt.timezone.utc)
+        self.sha = "b" * 40
+        self.pr = {
+            "title": "Offline PR", "author": self.cfg.peer, "body": BOLD_COST_BODY,
+            "base_sha": "a" * 40, "head_sha": self.sha,
+            "commits": [{"commit": {
+                "oid": self.sha, "message": "change", "author": {"user": {"login": self.cfg.peer}},
+                "committer": {"user": {"login": "web-flow"}},
+            }}],
+        }
+        self.checks = [{"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        self.state = {
+            "auth_login": self.cfg.operator, "prs": {"104": self.pr},
+            "required_checks": ["build"], "checks_by_oid": {self.sha: self.checks},
+        }
+        self.state_file = root / "state.json"
+        self.log = root / "calls.jsonl"
+        self.git = _write_readonly_stub_git(root, self.log)
+        self.client = SubprocessGitHubReadClient(
+            self.cfg.repo, gh_executable=str(_write_readonly_stub_gh(root, self.state_file, self.log)),
+        )
+
+    def tick(self, seq, *, wait=0):
+        self.state_file.write_text(json.dumps(self.state), encoding="utf-8")
+        observer = ShadowObserver(self.cfg, github_client=self.client, git_executable=str(self.git), clock=lambda: self.now)
+
+        def poll(**kwargs):
+            self.now += dt.timedelta(seconds=wait)
+            return {
+                "operator": self.cfg.operator, "receiver_generation": "test", "cursor_gap": False,
+                "latest_seq": seq, "min_available_seq": 1 if seq else 0,
+                "wake": None if not seq else {
+                    "operator": self.cfg.operator, "repo": self.cfg.repo, "dedup_key": f"{self.cfg.repo}:pr:104",
+                    "seq": seq, "revision": seq, "target_kind": "pr", "target_number": 104, "head_sha": self.sha,
+                },
+            }
+
+        pull = mock.Mock(spec=ReceiverPullClient)
+        pull.poll_next.side_effect = poll
+        return observer.observe(pull_client=pull, wait_seconds=wait)
+
+    def comment(self, cid, minute, body, *, mine=False):
+        return {
+            "id": cid, "body": body, "author": {"login": self.cfg.operator if mine else self.cfg.peer},
+            "createdAt": f"2026-12-14T00:{minute:02}:00Z", "lastEditedAt": None,
+        }
+
+    def thread(self, nodes, *, more=False):
+        self.pr["author"] = self.cfg.operator
+        self.pr["review_threads"] = [{
+            "id": "PRRT_thread", "isResolved": False, "isOutdated": False, "path": "a.py", "line": 1,
+            "comments": {"nodes": nodes, "pageInfo": {"hasNextPage": more, "endCursor": "next" if more else None}},
+        }]
+
+    def test_answered_top_level_edit_reopens_until_a_later_reply(self):
+        self.pr["author"] = self.cfg.operator
+        peer = self.comment("IC_peer", 1, "Question?")
+        self.pr["comments"] = [peer, self.comment("IC_reply", 2, "<!-- erwin: Re: IC_peer -->", mine=True)]
+        self.assertEqual(self.tick(1)["observations"][0]["unanswered_peer_count"], 0)
+        peer.update(body="Additional question?", lastEditedAt="2026-12-14T00:03:00Z")
+        edited = self.tick(2)["observations"][0]
+        self.assertEqual(edited["classification"], "own_pr_feedback_pending")
+        self.assertIn("new feedback", edited["summary"])
+        self.pr["comments"].append(self.comment("IC_reply2", 4, "Re: IC_peer", mine=True))
+        self.assertEqual(self.tick(3)["observations"][0]["unanswered_peer_count"], 0)
+        del peer["lastEditedAt"]
+        with self.assertRaises(CanonicalReadError):
+            self.tick(4)
+        self.assertEqual(ObserverStore(self.cfg.state_dir).get_after_seq(), 3)
+
+    def test_answered_inline_edit_reopens_and_retains_numeric_root_across_pages(self):
+        root = dict(self.comment("PRRC_root", 1, "Question?"), databaseId="4294967301")
+        self.thread([root], more=True)
+        self.state["thread_page"] = [dict(self.comment("PRRC_answer", 2, "Done", mine=True), databaseId=4294967302)]
+        self.assertEqual(self.tick(1)["observations"][0]["unanswered_peer_count"], 0)
+        root.update(body="What about Windows?", lastEditedAt="2026-12-14T00:03:00Z")
+        edited = self.tick(2)["observations"][0]
+        self.assertEqual(edited["classification"], "own_pr_feedback_pending")
+        self.assertIn("new feedback", edited["summary"])
+        self.assertNotIn("4294967301", json.dumps(edited))
+        bundle = self.client.get_pr_bundle(104)
+        target = reconcile_comment_targets(bundle, self.cfg.operator).targets[0]
+        self.assertEqual(target.root_comment_database_id, 4294967301)
+        self.assertEqual(target.latest_peer_comment_id, "PRRC_root")
+        self.assertEqual(bundle.review_threads[0].comments[1].database_id, 4294967302)
+        self.state["thread_page"].append(dict(self.comment("PRRC_done", 4, "Covered", mine=True), databaseId=22))
+        self.assertEqual(self.tick(3)["observations"][0]["unanswered_peer_count"], 0)
+        root["databaseId"] = True
+        with self.assertRaises(CanonicalReadError):
+            self.tick(4)
+
+    def test_deleting_inline_followup_is_material_but_only_edits_and_additions_alert(self):
+        root = dict(self.comment("PRRC_root", 1, "First?"), databaseId=10)
+        nodes = [root, dict(self.comment("PRRC_second", 2, "Second?"), databaseId=11)]
+        self.thread(nodes)
+        self.assertEqual(self.tick(1)["observations"][0]["unanswered_peer_count"], 1)
+        nodes.pop()
+        removed = self.tick(2)["observations"][0]
+        self.assertEqual(removed["classification"], "own_pr_feedback_pending")
+        self.assertNotIn("new feedback", removed["summary"])
+        root.update(body="Revised?", lastEditedAt="2026-12-14T00:03:00Z")
+        self.assertIn("new feedback", self.tick(3)["observations"][0]["summary"])
+        nodes.append(dict(self.comment("PRRC_third", 4, "Revised?"), databaseId=12))
+        self.assertIn("new feedback", self.tick(4)["observations"][0]["summary"])
+        self.assertEqual(self.tick(5)["observations"][0]["classification"], "no_change")
+
+    def test_effective_required_checks_union_and_inaccessible_rules(self):
+        required = {"context": "policy"}
+        rule = {"type": "required_status_checks", "parameters": {"required_status_checks": [required]}}
+        self.state["rules"] = [{"type": "deletion"}] * 100 + [rule]
+        missing = self.tick(1)
+        self.assertFalse(missing["observations"][0]["ci_passed"])
+        self.assertNotEqual(missing["observations"][0]["classification"], "peer_pr_ready_for_review")
+        self.assertEqual(missing["api_requests_used"], 12)  # login, full PR, second rules page
+        self.checks.append(dict(self.checks[0], name="policy"))
+        self.assertEqual(self.tick(2)["observations"][0]["classification"], "peer_pr_ready_for_review")
+        build = self.checks.pop(0)
+        self.assertFalse(self.tick(3)["observations"][0]["ci_passed"])
+        self.checks[:] = [build]
+        del self.state["required_checks"]  # No classic protection; the active rules still apply.
+        self.assertFalse(self.tick(4)["observations"][0]["ci_passed"])
+        self.checks.append(dict(build, name="policy"))
+        required["integration_id"] = 123
+        pinned = self.tick(5)["observations"][0]
+        self.assertFalse(pinned["ci_passed"])
+        self.assertIn("required_checks_unverified_rules", pinned["holds"])
+        del required["integration_id"]
+        self.assertTrue(self.tick(6)["observations"][0]["ci_passed"])
+        self.state["rules_error"] = "HTTP 403: Forbidden"
+        denied = self.tick(7)["observations"][0]
+        self.assertFalse(denied["ci_passed"])
+        self.assertIn("required_checks_unverified_rules", denied["holds"])
+        self.state["rules_error"] = "HTTP 403: API rate limit exceeded"
+        with self.assertRaises(CanonicalReadError):
+            self.tick(8)
+        self.assertEqual(ObserverStore(self.cfg.state_dir).get_after_seq(), 7)
+
+    def test_rules_lookup_cannot_bypass_pr_tick_or_page_limits(self):
+        self.client.max_requests_per_pr = 9
+        with self.assertRaisesRegex(CanonicalReadError, "max_requests_per_pr"):
+            self.tick(1)
+        self.assertEqual(self.client.requests_used, 10)  # login + 9 PR reads
+        self.client.max_requests_per_pr = 30
+        self.client.max_requests_per_tick = 10
+        with self.assertRaises(TickBudgetExhaustedError):
+            self.tick(1)
+        self.assertEqual(self.client.requests_used, 10)
+        self.client.max_requests_per_tick = 120
+        self.client.max_pages_per_query = 1
+        self.state["rules"] = [{"type": "deletion"}] * 100
+        with self.assertRaisesRegex(CanonicalReadError, "max_pages_per_query"):
+            self.tick(1)
+        self.state["rules"] = [{"type": "required_status_checks", "parameters": {}}]
+        with self.assertRaisesRegex(CanonicalReadError, "branch rules"):
+            self.tick(1)
+        self.assertEqual(ObserverStore(self.cfg.state_dir).get_after_seq(), 0)
+
+    def test_slow_success_debounces_from_completion_and_rechecks_after_poll(self):
+        self.cfg = replace(self.cfg, min_target_read_interval_seconds=15)
+        read = self.client.get_pr_bundle
+
+        def slow_read(number):
+            bundle = read(number)
+            self.now += dt.timedelta(seconds=301)
+            return bundle
+
+        for sweep, interval in ((False, 15), (True, 300)):
+            with self.subTest(sweep=sweep):
+                self.cfg = replace(self.cfg, state_dir=self.cfg.state_dir.parent / str(sweep))
+                with mock.patch.object(self.client, "get_pr_bundle", slow_read):
+                    first = self.tick(0 if sweep else 1)
+                self.assertEqual(first["sweep_ran"], sweep)
+                before = self.log.read_bytes()
+                seq = 0 if sweep else 2
+                self.now += dt.timedelta(seconds=interval - 1)
+                self.assertEqual(self.tick(seq)["api_requests_used"], 0)
+                self.assertEqual(self.log.read_bytes(), before)
+                after = self.tick(seq, wait=1)
+                self.assertGreater(after["api_requests_used"], 0)
+                self.assertEqual(after["sweep_ran"], sweep)
+                self.assertEqual(after["observer_cursor"]["after_seq"], seq)
+
+    def test_multiline_code_cost_example_is_not_a_disclosure(self):
+        heading, entries = PLAIN_COST_BODY.split("\n", 1)
+        self.pr["body"] = f"{heading}\nExample: ``\n{entries}``"
+        example = self.tick(1)["observations"][0]
+        self.assertEqual(example["classification"], "hold_cost_impact_invalid")
+        self.assertFalse(example["cost_impact"]["valid"])
+        self.pr["body"] = PLAIN_COST_BODY.replace("none", "`none`").replace("None", "`None`")
+        actual = self.tick(2)["observations"][0]
+        self.assertTrue(actual["cost_impact"]["valid"])
+        self.assertEqual(actual["classification"], "peer_pr_ready_for_review")
 
 
 class TestOperatorObserverSlice1(unittest.TestCase):
@@ -495,6 +724,7 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                                 "databaseId": 1001,
                                 "body": "Required question: does this reject Windows `..` path traversal?",
                                 "createdAt": "2026-12-13T10:01:00Z",
+                                "lastEditedAt": None,
                                 "author": {"login": "K0V4C"},
                             }
                         ],
@@ -1040,7 +1270,7 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             # 4. Null feedback author (deleted account) + opaque node IDs (no 32-bit databaseId) succeed!
             null_author = json.loads(json.dumps(base_state))
             null_author["prs"]["104"]["comments"] = [
-                {"id": "IC_kwDO64BitOk", "body": "deleted user note", "createdAt": "2026-12-13T10:01:00Z", "author": None}
+                {"id": "IC_kwDO64BitOk", "body": "deleted user note", "createdAt": "2026-12-13T10:01:00Z", "lastEditedAt": None, "author": None}
             ]
             null_author["prs"]["104"]["review_threads"] = [
                 {
@@ -1051,7 +1281,7 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                     "line": 1,
                     "comments": {
                         "pageInfo": {"hasNextPage": False, "endCursor": None},
-                        "nodes": [{"id": "PRRC_64", "body": "hi", "createdAt": "2026-12-13T10:01:00Z", "author": None}],
+                        "nodes": [{"id": "PRRC_64", "body": "hi", "createdAt": "2026-12-13T10:01:00Z", "lastEditedAt": None, "author": None}],
                     },
                 }
             ]
@@ -1248,8 +1478,8 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 gh.prs[104] = _make_pr(review_threads=(t2, thread), comments=comments)
                 fresh = restarted.observe(wake_response=dict(w3, latest_seq=seq, wake=dict(w3["wake"], seq=seq, revision=seq)))
                 self.assertIn("new feedback", fresh["observations"][0]["summary"])
-            for corrupt in ("[", "[{}]"):
-                result, _, _ = restarted._classify_pr(gh.prs[104], {}, prev_feedback_fp=corrupt)
+            for unusable in ("[", "[{}]", '{"items":[{}]}', json.dumps(["a" * 64])):
+                result, _, _ = restarted._classify_pr(gh.prs[104], {}, prev_feedback_fp=unusable)
                 self.assertNotIn("new feedback", result["summary"])
 
         # Indented closing `-->` on HTML-commented Cost Impact section must still be rejected!
@@ -1734,7 +1964,7 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 "protection": {"required_status_checks": {"checks": [], "contexts": [], "enforcement_level": "off"}},
             }
             generic_404["prs"]["104"]["comments"] = [
-                {"id": "IC_kwDOFeedback", "body": "Required question: check this?", "createdAt": "2026-12-13T10:01:00Z", "author": {"login": "K0V4C"}}
+                {"id": "IC_kwDOFeedback", "body": "Required question: check this?", "createdAt": "2026-12-13T10:01:00Z", "lastEditedAt": None, "author": {"login": "K0V4C"}}
             ]
             state_file.write_text(json.dumps(generic_404), encoding="utf-8")
             client.reset_tick_budget()

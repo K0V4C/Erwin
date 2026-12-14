@@ -31,7 +31,7 @@ _RAW_HTML_OPEN = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[\s>]|$)", r
 _CODE_SPAN_SENTINEL = "\x00"
 
 
-def _strip_paragraph_code_spans(para: str) -> str:
+def _strip_paragraph_code_spans(para: str, *, keep_single_line: bool = False) -> str:
     """Linear-time O(n) CommonMark code-span stripper replacing spans with non-whitespace sentinel."""
     runs = [(m.start(), m.end(), m.end() - m.start()) for m in _BACKTICK_RUN_RE.finditer(para)]
     if len(runs) < 2:
@@ -57,7 +57,8 @@ def _strip_paragraph_code_spans(para: str) -> str:
         ptrs[length] = p
         if p < len(indices):
             close_idx = indices[p]
-            out.append(_CODE_SPAN_SENTINEL)
+            span = para[start:runs[close_idx][1]]
+            out.append(span if keep_single_line and "\n" not in span else _CODE_SPAN_SENTINEL)
             pos = runs[close_idx][1]
             idx = close_idx + 1
         else:
@@ -73,6 +74,7 @@ def strip_non_authoritative_markdown(
     body: str,
     *,
     strip_code_spans: bool = True,
+    keep_single_line: bool = False,
     strip_html_comments: bool = False,
 ) -> str:
     """Normalize CRLF and strip fences (incl. list-item fences), HTML comments, blockquotes, indented code, and code spans."""
@@ -148,7 +150,7 @@ def strip_non_authoritative_markdown(
         return joined
     parts = _PARA_BREAK_RE.split(joined)
     return "".join(
-        part if i % 2 == 1 else _strip_paragraph_code_spans(part)
+        part if i % 2 == 1 else _strip_paragraph_code_spans(part, keep_single_line=keep_single_line)
         for i, part in enumerate(parts)
     )
 
@@ -193,6 +195,7 @@ class ReconciledTarget:
     blocker_status: str = "none"  # "none" | "open_blocker" | "awaiting_peer_acceptance"
     latest_peer_comment_id: str | None = None
     content_digest: str = ""
+    peer_versions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -241,7 +244,7 @@ def reconcile_comment_targets(
             continue
         matched_reply_id: str | None = None
         for reply_id, reply_ts, reply_targets in responder_top_replies:
-            if reply_id != c.id and reply_ts > c.created_at and c.id in reply_targets:
+            if reply_id != c.id and reply_ts > max(c.created_at, c.last_edited_at or "") and c.id in reply_targets:
                 matched_reply_id = reply_id
                 break
         is_blocker = _is_required_question(c.body)
@@ -272,7 +275,7 @@ def reconcile_comment_targets(
             continue
         matched_reply_id = None
         for reply_id, reply_ts, reply_targets in responder_top_replies:
-            if reply_id != r.id and reply_ts > r.submitted_at and r.id in reply_targets:
+            if reply_id != r.id and reply_ts > max(r.submitted_at, r.last_edited_at or "") and r.id in reply_targets:
                 matched_reply_id = reply_id
                 break
         is_blocker = r.state == "CHANGES_REQUESTED" or _is_required_question(r.body)
@@ -302,21 +305,27 @@ def reconcile_comment_targets(
         latest_peer_idx = -1
         latest_peer_ts = ""
         latest_peer_owner: str | None = None
-        peer_bodies = []
+        peer_versions = []
         for idx, tc in enumerate(thread.comments):
             tc_owner = normalize_owner(tc.author, owners)
             if tc_owner is not None and tc_owner != responder:
-                latest_peer_idx = idx
-                latest_peer_ts = tc.created_at
-                latest_peer_owner = tc_owner
-                peer_bodies.append(tc.body)
+                activity = max(tc.created_at, tc.last_edited_at or "")
+                if activity >= latest_peer_ts:
+                    latest_peer_idx = idx
+                    latest_peer_ts = activity
+                    latest_peer_owner = tc_owner
+                peer_versions.append(f"{tc.id}:{material_status_fingerprint({'body': tc.body})}")
         if latest_peer_idx < 0 or latest_peer_owner is None:
             continue
 
         matched_reply_id = None
         for idx, tc in enumerate(thread.comments):
             if normalize_owner(tc.author, owners) == responder:
-                if idx > latest_peer_idx or tc.created_at > latest_peer_ts:
+                # List order breaks a creation-time tie, but cannot order a later edit.
+                if tc.created_at > latest_peer_ts or (
+                    tc.created_at == latest_peer_ts and idx > latest_peer_idx
+                    and not thread.comments[latest_peer_idx].last_edited_at
+                ):
                     matched_reply_id = tc.id
                     break
 
@@ -331,13 +340,14 @@ def reconcile_comment_targets(
                 target_id=thread.id,
                 kind="thread",
                 author=latest_peer_owner,
-                created_at=latest_peer_ts,
+                created_at=thread.comments[latest_peer_idx].created_at,
                 answered=matched_reply_id is not None,
                 answered_by_id=matched_reply_id,
                 root_comment_database_id=root_db_id,
                 blocker_status=blocker_status,
                 latest_peer_comment_id=thread.comments[latest_peer_idx].id,
-                content_digest=material_status_fingerprint({"bodies": peer_bodies}),
+                content_digest=material_status_fingerprint({"comments": peer_versions}),
+                peer_versions=tuple(peer_versions),
             )
         )
 

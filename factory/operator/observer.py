@@ -92,7 +92,11 @@ def _has_new_feedback(stored: str | None, current: set[str]) -> bool:
         previous = json.loads(stored) if stored else None
     except (ValueError, TypeError, RecursionError):
         return False
-    # ID-only fingerprints from older stores cannot establish an edit baseline.
+    # A nonempty legacy list may contain whole-thread hashes, not individual items.
+    if isinstance(previous, dict):
+        previous = previous.get("items")
+    elif previous:
+        return False
     if not isinstance(previous, list) or not all(
         isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item) for item in previous
     ):
@@ -298,10 +302,10 @@ def _strip_single_backticks(raw: str) -> str:
 
 def parse_cost_impact(pr_body: str) -> CostImpactCheck:
     """Strictly parse only the visible ## Cost Impact section (plain or bold labels, exact risk value, 6 dims + AI Factory Spend)."""
-    # Strip fences, blockquotes (+ lazy continuations), indented code, and hidden HTML comments while keeping inline backticks.
+    # Keep backticked field values, never declarations quoted across multiple lines.
     structural = strip_non_authoritative_markdown(
         pr_body or "",
-        strip_code_spans=False,
+        keep_single_line=True,
         strip_html_comments=True,
     )
 
@@ -349,7 +353,7 @@ def parse_cost_impact(pr_body: str) -> CostImpactCheck:
             reasons.append(f"missing Cost Impact dimension: {dim}")
         elif len(vals) > 1:
             reasons.append(f"duplicate Cost Impact dimension: {dim}")
-        elif not _strip_single_backticks(vals[0]).strip():
+        elif not _strip_single_backticks(vals[0].replace("\x00", "")).strip():
             reasons.append(f"blank Cost Impact dimension: {dim}")
 
     if reasons:
@@ -945,7 +949,7 @@ class ShadowObserver:
         ci = evaluate_ci_terminal_pass(
             pr.checks, pr.head_sha, required_names=pr.required_check_names or None
         )
-        unverified = pr.required_checks_status == "unverified_non_admin"
+        unverified = pr.required_checks_status not in ("verified", "unprotected")
         ci_passed = ci.passed and not unverified
         cost = parse_cost_impact(pr.body)
         rec_me = reconcile_comment_targets(pr, self.config.operator, self.config.trusted_owners)
@@ -967,7 +971,7 @@ class ShadowObserver:
         elif cost.risk_level == "spike-risk":
             holds.append("cost_spike_risk_human_review")
         if unverified:
-            holds.append("required_checks_unverified_non_admin")
+            holds.append(f"required_checks_{pr.required_checks_status}")
         if body_claim and body_claim not in claims.values():
             holds.append("claim_marker_missing_remote_lease")
 
@@ -994,9 +998,13 @@ class ShadowObserver:
             for t in rec_me.targets
             if not t.answered
         )
-        # Store bounded per-comment fingerprints; a legacy aggregate hash has no comparable baseline.
-        identities = {hashlib.sha256(key.encode()).hexdigest() for key in unanswered_identities}
-        feedback_fp = json.dumps(sorted(identities)) if len(identities) <= 3000 else None
+        # Removals change the material fingerprint, but only new or edited items warrant an alert.
+        identities = {
+            hashlib.sha256(f"{target.target_id}:{version}".encode()).hexdigest()
+            for target in rec_me.targets if not target.answered
+            for version in target.peer_versions or (f"{target.target_id}:{target.content_digest}",)
+        }
+        feedback_fp = json.dumps({"items": sorted(identities)}) if len(identities) <= 3000 else None
 
         fp = material_status_fingerprint(
             {
@@ -1373,8 +1381,6 @@ class ShadowObserver:
                 return _finalize(stopped_res)
 
             self.github.reset_tick_budget()
-            now = self._now()
-            now_iso = _format_iso_utc(now)
 
             # 1. Poll receiver feed (non-mutating GET, owner-bound) if configured.
             poll_data: dict[str, Any] | None = wake_response
@@ -1408,6 +1414,7 @@ class ShadowObserver:
                 cursor_gap = True
 
             # Determine whether a sweep should start or resume.
+            now = self._now()
             effective_last = max(
                 (t for t in (last_sweep_at, last_attempt_at) if t is not None),
                 key=_parse_iso_utc,
@@ -1534,6 +1541,7 @@ class ShadowObserver:
                 processed_this_tick = 0
 
                 def _checkpoint_partial_sweep() -> dict[str, Any]:
+                    now_iso = _format_iso_utc(self._now())
                     checkpoint = {
                         "pr_nums": pr_nums,
                         "pr_index": pr_index,
@@ -1617,7 +1625,7 @@ class ShadowObserver:
                             "dedup_key": dkey,
                             "last_revision": prev["last_revision"] if prev else 0,
                             "last_head_sha": pr.head_sha,
-                            "last_read_at": now_iso,
+                            "last_read_at": _format_iso_utc(self._now()),
                             "canonical_fingerprint": fp,
                             "last_feedback_fingerprint": fb_fp,
                         }
@@ -1639,6 +1647,7 @@ class ShadowObserver:
                 except CanonicalReadError:
                     store.record_sweep_attempt(_format_iso_utc(self._now()))
                     raise
+                now_iso = _format_iso_utc(self._now())
                 for issue in open_issues:
                     if issue.is_pull_request:
                         continue
@@ -1659,16 +1668,17 @@ class ShadowObserver:
                     )
 
                 # Atomically check stop + commit sweep progress under stop_commit.lock!
+                completed_at = _format_iso_utc(self._now())
                 run_id = store.commit_progress(
                     expected_after_seq=before_seq,
                     after_seq=target_after_seq,
                     receiver_generation=target_rx_gen if isinstance(target_rx_gen, str) and target_rx_gen else None,
-                    last_sweep_at=now_iso,
+                    last_sweep_at=completed_at,
                     target_updates=target_updates,
                     pending_sweep=None,
                     pending_commit=None if sweep_cursor_gap else _UNSET,
                     observations_to_persist=observations,
-                    committed_at=now_iso,
+                    committed_at=completed_at,
                     abort_if_stop_requested=True,
                 )
                 if run_id is _STOP_ABORTED_SENTINEL:
@@ -1729,7 +1739,7 @@ class ShadowObserver:
                             "dedup_key": effective_dkey,
                             "last_revision": wrev,
                             "last_head_sha": pr.head_sha,
-                            "last_read_at": now_iso,
+                            "last_read_at": _format_iso_utc(self._now()),
                             "canonical_fingerprint": fp,
                             "last_feedback_fingerprint": fb_fp,
                         }
@@ -1752,6 +1762,7 @@ class ShadowObserver:
                     processed_this_tick = 0
 
                     def _checkpoint_partial_commit() -> dict[str, Any]:
+                        now_iso = _format_iso_utc(self._now())
                         checkpoint = {
                             "dedup_key": effective_dkey,
                             "head_sha": tsha,
@@ -1828,7 +1839,7 @@ class ShadowObserver:
                                 "dedup_key": pr_dkey,
                                 "last_revision": wrev,
                                 "last_head_sha": pr.head_sha,
-                                "last_read_at": now_iso,
+                                "last_read_at": _format_iso_utc(self._now()),
                                 "canonical_fingerprint": fp,
                                 "last_feedback_fingerprint": fb_fp,
                             }
@@ -1844,7 +1855,7 @@ class ShadowObserver:
                             "dedup_key": effective_dkey,
                             "last_revision": wrev,
                             "last_head_sha": tsha,
-                            "last_read_at": now_iso,
+                            "last_read_at": _format_iso_utc(self._now()),
                             "canonical_fingerprint": hashlib.sha256(",".join(sorted(pr_fps)).encode()).hexdigest()[:24],
                         })
                 elif tkind == "issue":
@@ -1860,7 +1871,7 @@ class ShadowObserver:
                             "dedup_key": effective_dkey,
                             "last_revision": wrev,
                             "last_head_sha": None,
-                            "last_read_at": now_iso,
+                            "last_read_at": _format_iso_utc(self._now()),
                             "canonical_fingerprint": fp,
                         }
                     )
@@ -1878,7 +1889,7 @@ class ShadowObserver:
                 pending_commit=effective_dkey if tkind == "commit" else _UNSET,
                 clear_failure_keys=(effective_dkey,),
                 observations_to_persist=observations,
-                committed_at=now_iso,
+                committed_at=_format_iso_utc(self._now()),
                 abort_if_stop_requested=True,
             )
             if run_id is _STOP_ABORTED_SENTINEL:

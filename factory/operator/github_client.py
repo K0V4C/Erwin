@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -34,6 +35,42 @@ class TickBudgetExhaustedError(CanonicalReadError):
     """Raised specifically when max_requests_per_tick is reached so sweeps can checkpoint completed progress."""
 
 
+class _ReadAccessDenied(CanonicalReadError):
+    """An authenticated read could not establish visibility of a resource."""
+
+
+def _rate_limited(message: str) -> bool:
+    return any(token in message for token in (
+        "rate limit", "secondary rate", "abuse detection", "retry-after", "too many requests", "http 429",
+    ))
+
+
+def _inline_database_id(value: Any) -> int | None:
+    if value is None:
+        return None
+    # GraphQL BigInt may be serialized as a decimal string, beyond the legacy Int range.
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,19}", value):
+        value = int(value)
+    if type(value) is not int or value <= 0:
+        raise CanonicalReadError("Invalid review comment database ID")
+    return value
+
+
+def _feedback_time(row: dict[str, Any], key: str) -> str:
+    """Normalize GitHub DateTime values before comparing reply and edit order."""
+    value = row.get(key)
+    if key in row and value is None and key in ("lastEditedAt", "submittedAt"):
+        return ""
+    if isinstance(value, str):
+        try:
+            stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo is not None:
+                return stamp.astimezone(dt.timezone.utc).isoformat(timespec="microseconds")
+        except (ValueError, OverflowError):
+            pass
+    raise CanonicalReadError(f"Missing or malformed feedback {key}")
+
+
 @dataclass(frozen=True)
 class CommentRecord:
     id: str
@@ -41,6 +78,7 @@ class CommentRecord:
     author: str | None
     body: str
     created_at: str
+    last_edited_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +89,7 @@ class ReviewRecord:
     body: str
     commit_id: str | None
     submitted_at: str
+    last_edited_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +99,7 @@ class ReviewThreadComment:
     author: str | None
     body: str
     created_at: str
+    last_edited_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,7 +170,7 @@ class PrBundle:
     changed_files: tuple[str, ...] = ()
     review_decision: str | None = None
     required_check_names: tuple[str, ...] = ()
-    required_checks_status: str = "verified"  # "verified" | "unprotected" | "unverified_non_admin"
+    required_checks_status: str = "verified"  # verified, unprotected, unverified_non_admin, unverified_rules
     merged: bool = False
     merge_commit_sha: str | None = None
 
@@ -248,6 +288,9 @@ class SubprocessGitHubReadClient:
     def _run_gh_json(self, args: list[str]) -> Any:
         code, stdout, stderr = self._run_gh_read(args)
         if code != 0:
+            message = f"{stderr}\n{stdout}".lower()
+            if not _rate_limited(message) and ("http 403" in message or "http 404" in message):
+                raise _ReadAccessDenied(f"gh read access denied (exit {code})")
             raise CanonicalReadError(f"gh read command failed (exit {code})")
         try:
             return json.loads(stdout) if stdout.strip() else {}
@@ -489,6 +532,41 @@ class SubprocessGitHubReadClient:
         return (pr, tuple(sorted(set(names))))
 
     def _fetch_required_checks(self, base_ref: str) -> tuple[tuple[str, ...], str]:
+        classic, status = self._fetch_classic_checks(base_ref)
+        if status not in ("verified", "unprotected"):
+            return classic, status
+
+        # Active branch rules include applicable repository and organization rulesets.
+        encoded_ref = urllib.parse.quote(base_ref, safe="")
+        try:
+            rules = self._paginate_rest_list(f"repos/{self.repo}/rules/branches/{encoded_ref}")
+        except _ReadAccessDenied:
+            return classic, "unverified_rules"
+        names = set(classic)
+        for rule in rules:
+            kind = rule.get("type")
+            if not isinstance(kind, str) or not kind:
+                raise CanonicalReadError("Missing branch rule type")
+            if kind == "workflows":
+                status = "unverified_rules"
+            if kind != "required_status_checks":
+                continue
+            checks = _nested_get(rule, "parameters", "required_status_checks")
+            if not isinstance(checks, list) or not checks:
+                raise CanonicalReadError("Malformed required status checks in branch rules")
+            for check in checks:
+                context = _nested_get(check, "context")
+                if not isinstance(context, str) or not context.strip():
+                    raise CanonicalReadError("Missing required check context in branch rules")
+                names.add(context.strip())
+                # A matching name alone does not prove the required GitHub App ran it.
+                if check.get("integration_id") not in (None, -1):
+                    status = "unverified_rules"
+        if names and status == "unprotected":
+            status = "verified"
+        return tuple(sorted(names)), status
+
+    def _fetch_classic_checks(self, base_ref: str) -> tuple[tuple[str, ...], str]:
         encoded_ref = urllib.parse.quote(base_ref, safe="")
         code, stdout, stderr = self._run_gh_read(
             ["api", f"repos/{self.repo}/branches/{encoded_ref}/protection/required_status_checks"]
@@ -496,10 +574,7 @@ class SubprocessGitHubReadClient:
         if code != 0:
             err_low = ((stderr or "") + "\n" + (stdout or "")).lower()
             # Distinguish throttling / rate-limit 403s from confirmed non-admin permission denials!
-            if any(
-                tok in err_low
-                for tok in ("rate limit", "secondary rate", "abuse detection", "retry-after", "too many requests", "http 429")
-            ):
+            if _rate_limited(err_low):
                 raise CanonicalReadError(f"Rate-limited reading required status checks for {base_ref!r}")
             if "branch not protected" in err_low or "branch protection not enabled" in err_low:
                 return ((), "unprotected")
@@ -548,6 +623,7 @@ class SubprocessGitHubReadClient:
                 if not isinstance(c, str) or not c.strip():
                     raise CanonicalReadError(f"Malformed required status check context: {c!r}")
                 names.append(c.strip())
+        status = "verified"
         if "checks" in payload:
             raw_checks = payload["checks"]
             if not isinstance(raw_checks, list):
@@ -556,7 +632,9 @@ class SubprocessGitHubReadClient:
                 if not isinstance(ch, dict) or not isinstance(ch.get("context"), str) or not ch["context"].strip():
                     raise CanonicalReadError(f"Malformed required status check entry: {ch!r}")
                 names.append(ch["context"].strip())
-        return (tuple(sorted(set(names))), "verified")
+                if ch.get("app_id") not in (None, -1):
+                    status = "unverified_rules"
+        return (tuple(sorted(set(names))), status)
 
     @staticmethod
     def _safety_snapshot(meta: dict[str, Any], labels: tuple[str, ...]) -> tuple[Any, ...]:
@@ -647,7 +725,7 @@ class SubprocessGitHubReadClient:
             comments_query = (
                 "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
                 "pullRequest(number:$n){comments(first:100,after:$c){pageInfo{hasNextPage endCursor}"
-                "nodes{id body createdAt author{login}}}}}}"
+                "nodes{id body createdAt lastEditedAt author{login}}}}}}"
             )
             raw_comments = self._paginate_graphql(
                 comments_query,
@@ -668,14 +746,15 @@ class SubprocessGitHubReadClient:
                         database_id=None,
                         author=author,
                         body=str(c.get("body") or ""),
-                        created_at=str(c.get("createdAt") or ""),
+                        created_at=_feedback_time(c, "createdAt"),
+                        last_edited_at=_feedback_time(c, "lastEditedAt") or None,
                     )
                 )
 
             reviews_query = (
                 "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
                 "pullRequest(number:$n){reviews(first:100,after:$c){pageInfo{hasNextPage endCursor}"
-                "nodes{id state body submittedAt commit{oid} author{login}}}}}}"
+                "nodes{id state body submittedAt lastEditedAt commit{oid} author{login}}}}}}"
             )
             raw_reviews = self._paginate_graphql(
                 reviews_query,
@@ -697,7 +776,8 @@ class SubprocessGitHubReadClient:
                         state=str(r.get("state") or ""),
                         body=str(r.get("body") or ""),
                         commit_id=_nested_get(r, "commit", "oid"),
-                        submitted_at=str(r.get("submittedAt") or ""),
+                        submitted_at=_feedback_time(r, "submittedAt"),
+                        last_edited_at=_feedback_time(r, "lastEditedAt") or None,
                     )
                 )
 
@@ -705,12 +785,12 @@ class SubprocessGitHubReadClient:
                 "query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
                 "pullRequest(number:$n){reviewThreads(first:100,after:$c){pageInfo{hasNextPage endCursor}"
                 "nodes{id isResolved isOutdated path line comments(first:100){pageInfo{hasNextPage endCursor}"
-                "nodes{id body createdAt author{login}}}}}}}}"
+                "nodes{id databaseId:fullDatabaseId body createdAt lastEditedAt author{login}}}}}}}}"
             )
             thread_comments_query = (
                 "query($tid:ID!,$c:String){node(id:$tid){... on PullRequestReviewThread{"
                 "comments(first:100,after:$c){pageInfo{hasNextPage endCursor}"
-                "nodes{id body createdAt author{login}}}}}}"
+                "nodes{id databaseId:fullDatabaseId body createdAt lastEditedAt author{login}}}}}}"
             )
             raw_threads = self._paginate_graphql(
                 threads_query,
@@ -761,10 +841,11 @@ class SubprocessGitHubReadClient:
                     parsed_tc.append(
                         ReviewThreadComment(
                             id=tc_id,
-                            database_id=None,
+                            database_id=_inline_database_id(tc.get("databaseId")),
                             author=tc_author,
                             body=str(tc.get("body") or ""),
-                            created_at=str(tc.get("createdAt") or ""),
+                            created_at=_feedback_time(tc, "createdAt"),
+                            last_edited_at=_feedback_time(tc, "lastEditedAt") or None,
                         )
                     )
                 review_threads.append(
