@@ -46,3 +46,11 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Context:** Owner-directed recovery on draft #101 (head f7d498c) after round-3 critic flagged inline-code marker spoofing, factory-mandated Copilot Co-authored-by hard holds, substring coauthor matching, and missing per-slot cost-spike validation.
 - **Options:** A) Strip only fenced/blockquote markdown, reject all non-owner Co-authored-by trailers, and check only PR-level cost risk; B) Strip CommonMark variable-backtick inline/multiline code spans + require standalone hidden markers while preserving legacy Re:, allow only the exact official Copilot trailer alongside independent verified owner author/committer checks with noreply-only human trailers (zero substring trust), and require every core and inferred specialist slot to report cost_spike_risk with spike-risk propagating to human-only COMMENT.
 - **Choice:** B: prevents quoted/inline examples from spoofing markers without losing genuine markers after backticked prose, allows standard factory commits with verified owner identity while holding lookalikes/outsiders, and blocks auto-approval on incomplete or spike-risk per-slot cost evidence.
+
+## D-006: Bound local observer state and resume unfinished PR reads
+- **Date:** 2026-12-14T02:08:10+00:00
+- **Job:** local-webhook-wakeup-prototype
+- **Status:** accepted
+- **Context:** Two maintainers need progress to survive restarts without unbounded local metadata or repeated GitHub reads. A single event can refer to more PRs than one invocation can verify.
+- **Options:** Restart from the first PR or increase the call budget; keep all observer history; or checkpoint completed PRs and retain bounded, replayable local state.
+- **Choice:** Keep the default 120-request budget. Save the next unfinished PR and leave the delivery cursor unchanged until the whole event is observed. Apply the 300-second minimum recovery-sweep interval to failed explicit and gap sweeps as well. Limit the separate observer store to 16 MiB and 1,024 rows each for target and failure history; refuse additional work rather than evict unflushed observations. This policy does not enable polling, hosting or GitHub writes.
