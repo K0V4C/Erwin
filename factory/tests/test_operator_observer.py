@@ -439,6 +439,57 @@ class TestCanonicalShadowReads(unittest.TestCase):
             self.tick(4)
         self.assertEqual(ObserverStore(self.cfg.state_dir).get_after_seq(), 3)
 
+    def test_removing_our_answers_reopens_without_new_peer_activity(self):
+        peer = self.comment("IC_peer", 1, "Question?")
+        self.pr["comments"] = [peer, self.comment("IC_reply", 2, "<!-- erwin: Re: IC_peer -->", mine=True)]
+        nodes = [dict(self.comment("PRRC_root", 1, "Inline?"), databaseId=123),
+                 dict(self.comment("PRRC_reply", 2, "Done", mine=True), databaseId=124)]
+        self.thread(nodes)
+        self.assertEqual(self.tick(1)["observations"][0]["unanswered_peer_count"], 0)
+        self.pr["comments"].pop()
+        nodes.pop()
+        reopened = self.tick(2)["observations"][0]
+        self.assertEqual(reopened["classification"], "own_pr_feedback_pending")
+        self.assertEqual(reopened["unanswered_peer_count"], 2)
+        self.assertNotIn("new feedback", reopened["summary"])
+        peer.update(body="A new question?", lastEditedAt="2026-12-14T00:03:00Z")
+        self.assertIn("new feedback", self.tick(3)["observations"][0]["summary"])
+
+    def test_embedded_first_pages_count_against_query_limit(self):
+        self.client.max_pages_per_query = 1
+        for connection, expected_reads in (("labels", 1), ("thread", 5)):
+            with self.subTest(connection=connection):
+                if connection == "labels":
+                    self.pr["labels"] = [f"label{i}" for i in range(50)] + ["later-label"]
+                else:
+                    self.pr["labels"] = []
+                    self.thread([dict(self.comment("PRRC_root", 1, "Question?"), databaseId=123)], more=True)
+                    self.state["thread_page"] = [dict(self.comment("PRRC_reply", 2, "Done", mine=True), databaseId=124)]
+                self.state_file.write_text(json.dumps(self.state), encoding="utf-8")
+                self.client.reset_tick_budget()
+                start = len(self.log.read_text().splitlines()) if self.log.exists() else 0
+                with self.assertRaisesRegex(CanonicalReadError, "max_pages_per_query"):
+                    self.client.get_pr_bundle(104)
+                calls = self.log.read_text().splitlines()[start:]
+                self.assertEqual(len(calls), expected_reads)
+                self.assertEqual(self.client.requests_used, expected_reads)
+                self.assertFalse(any('"c=' in call for call in calls))
+
+    def test_cap_two_reads_later_label_and_inline_comment(self):
+        self.client.max_pages_per_query = 2
+        self.pr["labels"] = [f"label{i}" for i in range(50)] + ["later-label"]
+        self.thread([dict(self.comment("PRRC_root", 1, "Question?"), databaseId=123)], more=True)
+        self.state["thread_page"] = [dict(self.comment("PRRC_reply", 2, "Done", mine=True), databaseId=124)]
+        self.state_file.write_text(json.dumps(self.state), encoding="utf-8")
+        bundle = self.client.get_pr_bundle(104)
+        self.assertIn("later-label", bundle.labels)
+        self.assertEqual(len(bundle.labels), 51)
+        self.assertEqual([c.database_id for c in bundle.review_threads[0].comments], [123, 124])
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual(sum("c=50" in call for call in calls), 2)  # Both metadata snapshots.
+        self.assertEqual(sum("c=next" in call for call in calls), 1)
+        self.assertEqual(self.client.requests_used, len(calls))
+
     def test_answered_inline_edit_reopens_and_retains_numeric_root_across_pages(self):
         root = dict(self.comment("PRRC_root", 1, "Question?"), databaseId="4294967301")
         self.thread([root], more=True)
@@ -1343,6 +1394,31 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             with self.assertRaises(CanonicalReadError):
                 read_remote_claims(REPO_ROOT, git_executable=str(stub_git_fail))
 
+    def test_raw_html_blocks_cannot_supply_a_cost_disclosure(self):
+        for opening, closing in (
+            ("<div>", "</div>"), ("<DETAILS open>", "</DETAILS>"), ("  <table>", "</table>"),
+            ("<custom-element>", "</custom-element>"), ("<?example", "?>"),
+            ("<![CDATA[", "]]>"), ("<!DOCTYPE", ">"),
+        ):
+            with self.subTest(opening=opening):
+                example = f"{opening}\n{PLAIN_COST_BODY}{closing}\n"
+                self.assertFalse(parse_cost_impact(example).valid)
+                visible = parse_cost_impact(example + "\n" + BOLD_COST_BODY)
+                self.assertTrue(visible.valid)
+                self.assertEqual(visible.risk_level, "low")
+        self.assertFalse(parse_cost_impact("<div>\n</div>\n" + PLAIN_COST_BODY).valid)
+        self.assertTrue(parse_cost_impact("<div>\n\n" + PLAIN_COST_BODY + "\n</div>").valid)
+
+    def test_quoted_comment_syntax_preserves_real_disclosures_and_conflicts(self):
+        for quote in ("Use `<!--` for comments.", "Use ``a ` <!-- example``.", "Literal ``\n<!--\n``."):
+            with self.subTest(quote=quote):
+                self.assertTrue(parse_cost_impact(quote + "\n\n" + BOLD_COST_BODY).valid)
+                duplicate = BOLD_COST_BODY + quote + "\n- Cost-Spike Risk: spike-risk\n"
+                self.assertFalse(parse_cost_impact(duplicate).valid)
+                actual = quote + " <!-- real comment\n- Cost-Spike Risk: spike-risk\n    -->"
+                self.assertTrue(parse_cost_impact(BOLD_COST_BODY + actual).valid)
+        self.assertFalse(parse_cost_impact("Use `<!--` here. <!-- actual\n" + PLAIN_COST_BODY + "-->").valid)
+
     def test_trust_d005_copilot_and_fixed_cost_impact_parser(self) -> None:
         copilot = "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>"
         # Exact Copilot trailer with verified owner author/committer -> TRUSTED
@@ -2100,6 +2176,86 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 )
             self.assertEqual(gh_fake.requests_used, 0)
             self.assertEqual(ObserverStore(cfg_feed.state_dir).get_after_seq(), 0)
+
+    def test_peer_versions_above_3000_still_detect_new_comments_without_storing_text(self):
+        cfg = OperatorConfig(mode="shadow", operator="TeodorDjelic", peer="K0V4C")
+        observer = ShadowObserver(cfg, github_client=_FakeReadClient(auth_login=cfg.operator))
+        threads = tuple(
+            ReviewThreadRecord(
+                f"PRRT_{i}", False, False, "a.py", 1,
+                tuple(ReviewThreadComment(f"PRRC_{i}_{j}", None, cfg.peer, "private text", "2026-12-13T01:00:00Z")
+                      for j in range(100)),
+            )
+            for i in range(31)
+        )
+        pr = _make_pr(review_threads=threads)
+        _, _, baseline = observer._classify_pr(pr, {})
+        self.assertIsNotNone(baseline)
+        self.assertNotIn("private text", baseline)
+        self.assertNotIn("PRRC_", baseline)
+        new = CommentRecord("IC_extra", 55, cfg.peer, "Question?", "2026-12-13T01:05:00Z")
+        obs, _, _ = observer._classify_pr(replace(pr, comments=(new,)), {}, prev_feedback_fp=baseline)
+        self.assertIn("new feedback", obs["summary"])
+
+    def test_canonical_error_checkpoints_completed_prefix_with_cooldown_and_replay(self):
+        for phase in ("fanout", "sweep", "issues"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                cfg = OperatorConfig(mode="shadow", state_dir=Path(tmp) / "state")
+                gh = _FakeReadClient(auth_login=cfg.operator, prs={n: _make_pr(number=n) for n in (1, 2)})
+                store = ObserverStore(cfg.state_dir)
+                now = dt.datetime(2026, 12, 14, tzinfo=dt.timezone.utc)
+                claims = mock.Mock(return_value={})
+                key = f"{cfg.repo}:commit:{'b' * 40}"
+                sweep = phase != "fanout"
+                feed = {"receiver_generation": "g", "cursor_gap": sweep, "latest_seq": 1, "wake": None if sweep else {
+                    "target_kind": "commit", "head_sha": "b" * 40, "revision": 1, "seq": 1, "dedup_key": key,
+                }}
+
+                def tick():
+                    return ShadowObserver(cfg, github_client=gh, claims_reader=claims, clock=lambda: now).observe(wake_response=feed)
+
+                reads = []
+                read = gh.get_pr_bundle
+
+                def read_pr(number):
+                    reads.append(number)
+                    if phase != "issues" and reads == [1, 2]:
+                        fail()
+                    return read(number)
+
+                def fail():
+                    nonlocal now
+                    now += dt.timedelta(seconds=301)
+                    raise CanonicalReadError("transient fixture failure")
+
+                gh.get_pr_bundle = read_pr
+                with mock.patch.object(gh, "list_open_issues", fail), self.assertRaisesRegex(CanonicalReadError, "transient"):
+                    tick()
+                completed = [1, 2] if phase == "issues" else [1]
+                pending = store.get_pending_sweep() if sweep else store.get_pending_commit(key)
+                self.assertIsNotNone(pending)
+                self.assertEqual(pending["pr_index"], len(completed))
+                self.assertEqual(store.get_after_seq(), 0)
+                self.assertIsNone(store.get_last_sweep_at())
+                self.assertEqual([o["number"] for o in store.get_unflushed_runs()[0][1]], completed)
+                claims.reset_mock()
+                now += dt.timedelta(seconds=(300 if sweep else 15) - 1)
+                paused = tick()
+                self.assertEqual(paused["api_requests_used"], 0)
+                claims.assert_not_called()
+                self.assertEqual([o["number"] for o in paused["replayed_observations"]], completed)
+                self.assertEqual(store.get_unflushed_runs(), [])
+                self.assertEqual(store.get_after_seq(), 0)
+                self.assertIsNone(store.get_last_sweep_at())
+                now += dt.timedelta(seconds=1)
+                resumed = tick()
+                self.assertEqual(reads, [1, 2] if phase == "issues" else [1, 2, 2])
+                self.assertEqual([o["number"] for o in resumed["observations"]], [] if phase == "issues" else [2])
+                self.assertEqual(store.get_after_seq(), 1)
+                self.assertIsNone(store.get_pending_sweep())
+                self.assertIsNone(store.get_pending_commit(key))
+                self.assertIsNone(store.get_last_sweep_attempt_at())
+                self.assertIsNone(store.get_target_failure(key))
 
     def test_partial_failure_cooldown_survives_restart(self) -> None:
         for sweep in (True, False):

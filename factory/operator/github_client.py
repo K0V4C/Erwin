@@ -321,7 +321,6 @@ class SubprocessGitHubReadClient:
         extractor,
         *,
         initial_cursor: str | None = None,
-        max_pages: int | None = None,
         **base_vars: Any,
     ) -> list[dict[str, Any]]:
         nodes: list[dict[str, Any]] = []
@@ -329,8 +328,8 @@ class SubprocessGitHubReadClient:
         cursor: str | None = initial_cursor
         if cursor is not None:
             seen_cursors.add(cursor)
-        limit = self.max_pages_per_query if max_pages is None else max_pages
-        for _ in range(limit):
+        # A continuation cursor means the parent query already fetched page one.
+        for _ in range(1 if initial_cursor is not None else 0, self.max_pages_per_query):
             data = self._graphql(query, c=cursor, **base_vars)
             conn = extractor(data)
             if not isinstance(conn, dict):
@@ -517,7 +516,6 @@ class SubprocessGitHubReadClient:
                     labels_query,
                     lambda d: _nested_get(d, "repository", "pullRequest", "labels"),
                     initial_cursor=next_cursor,
-                    max_pages=max(1, self.max_pages_per_query - 1),
                     o=self.owner,
                     r=self.name,
                     n=pr_number,
@@ -826,7 +824,6 @@ class SubprocessGitHubReadClient:
                             thread_comments_query,
                             lambda d: _nested_get(d, "node", "comments"),
                             initial_cursor=next_cursor,
-                            max_pages=max(1, self.max_pages_per_query - 1),
                             tid=tid,
                         )
                     )

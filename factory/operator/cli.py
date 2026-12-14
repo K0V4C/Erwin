@@ -14,6 +14,8 @@ from factory.operator.config import atomic_write_json, load_operator_config
 from factory.operator.github_client import CanonicalReadError, SubprocessGitHubReadClient
 from factory.operator.observer import ObserverStore, ShadowObserver
 from factory.operator.receiver import (
+    MAX_SERVE_DURATION_SECONDS,
+    MAX_SERVE_REQUESTS,
     ReceiverClientError,
     ReceiverHTTPServer,
     ReceiverPullClient,
@@ -88,8 +90,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(srv_p, suppress_defaults=True)
     srv_p.add_argument("--host", default="127.0.0.1", help="Loopback bind host (127.0.0.1 or ::1 only).")
     srv_p.add_argument("--port", type=int, default=0, help="Bind port (0..65535; 0 = ephemeral loopback port).")
-    srv_p.add_argument("--max-requests", type=int, default=16, help="Bounded positive max successful HTTP requests.")
-    srv_p.add_argument("--duration-seconds", type=float, default=30.0, help="Bounded finite positive server lifetime in seconds.")
+    srv_p.add_argument("--max-requests", type=int, default=16, help=f"Successful request limit (1–{MAX_SERVE_REQUESTS}).")
+    srv_p.add_argument("--duration-seconds", type=float, default=30.0, help=f"Positive lifetime up to {MAX_SERVE_DURATION_SECONDS}s.")
     srv_p.add_argument("--db-path", default=None, help="SQLite WAL path for receiver queue.")
     srv_p.add_argument("--secret-file", default=None, help="Private file containing webhook HMAC secret.")
     srv_p.add_argument("--tokens-file", default=None, help="Private JSON file mapping operator -> bearer token.")
@@ -162,10 +164,10 @@ def main(argv: list[str] | None = None) -> int:
             return _emit_error("serve-receiver requires --secret-file and --tokens-file")
         if type(args.port) is not int or args.port < 0 or args.port > 65535:
             return _emit_error(f"--port must be an integer in 0..65535, got {args.port!r}")
-        if type(args.max_requests) is not int or args.max_requests < 1:
-            return _emit_error(f"--max-requests must be a positive integer, got {args.max_requests!r}")
-        if not math.isfinite(args.duration_seconds) or args.duration_seconds <= 0:
-            return _emit_error(f"--duration-seconds must be finite and > 0, got {args.duration_seconds!r}")
+        if not 1 <= args.max_requests <= MAX_SERVE_REQUESTS:
+            return _emit_error(f"--max-requests must be within [1, {MAX_SERVE_REQUESTS}]")
+        if not 0 < args.duration_seconds <= MAX_SERVE_DURATION_SECONDS:
+            return _emit_error(f"--duration-seconds must be within (0, {MAX_SERVE_DURATION_SECONDS}]")
         try:
             secret = read_private_secret_file(Path(args.secret_file))
             tokens = load_operator_tokens_file(Path(args.tokens_file), cfg.trusted_owners)

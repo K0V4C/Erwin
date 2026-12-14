@@ -58,7 +58,8 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 ## D-007: Bound observer recovery and Windows busy responses
 - **Date:** 2026-12-14T10:36:00+00:00
 - **Job:** local-webhook-wakeup-prototype
-- **Status:** proposed
+- **Status:** revised
 - **Context:** An observer must not drop unflushed output under space pressure or leave a permanent stop. Closing a busy connection with unread bytes could reset the Windows response.
 - **Options:** Count only committed database bytes and close immediately; or reserve log headroom, recover flushed space, and allow bounded input draining.
 - **Choice:** Use SQLite auto_vacuum=FULL with pending WAL headroom and reclaim only flushed output. This can reject work early. A stop sentinel is next_run_only rather than persistent disablement. Windows busy responses allow a shared 20 ms input drain deadline, trading bounded delay for a complete response.
+- **Review Note (2026-12-14T21:47:06+00:00):** Bound each opt-in receiver run to at most 3,600 seconds and 10,000 requests; reject larger values before binding. Validate bearer text as ASCII. Record completed observations before a later read failure without advancing the delivery cursor, and honor cooldowns on restart.
