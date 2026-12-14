@@ -54,3 +54,11 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Context:** Two maintainers need progress to survive restarts without unbounded local metadata or repeated GitHub reads. A single event can refer to more PRs than one invocation can verify.
 - **Options:** Restart from the first PR or increase the call budget; keep all observer history; or checkpoint completed PRs and retain bounded, replayable local state.
 - **Choice:** Keep the default 120-request budget. Save the next unfinished PR and leave the delivery cursor unchanged until the whole event is observed. Apply the 300-second minimum recovery-sweep interval to failed explicit and gap sweeps as well. Limit the separate observer store to 16 MiB and 1,024 rows each for target and failure history; refuse additional work rather than evict unflushed observations. This policy does not enable polling, hosting or GitHub writes.
+
+## D-007: Bound observer recovery and Windows busy responses
+- **Date:** 2026-12-14T10:36:00+00:00
+- **Job:** local-webhook-wakeup-prototype
+- **Status:** proposed
+- **Context:** An observer must not drop unflushed output under space pressure or leave a permanent stop. Closing a busy connection with unread bytes could reset the Windows response.
+- **Options:** Count only committed database bytes and close immediately; or reserve log headroom, recover flushed space, and allow bounded input draining.
+- **Choice:** Use SQLite auto_vacuum=FULL with pending WAL headroom and reclaim only flushed output. This can reject work early. A stop sentinel is next_run_only rather than persistent disablement. Windows busy responses allow a shared 20 ms input drain deadline, trading bounded delay for a complete response.
