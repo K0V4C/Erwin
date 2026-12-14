@@ -161,7 +161,10 @@ def extract_reply_targets(raw_body: str) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
 
+    comment_starts = {token.start() for token in _HTML_COMMENT_RE.finditer(cleaned)}
     for match in HIDDEN_MARKER_RE.finditer(cleaned):
+        if cleaned.index("<!--", match.start()) not in comment_starts:
+            continue
         for raw_id in match.group(1).split(","):
             target_id = raw_id.strip()
             if TARGET_ID_RE.fullmatch(target_id) and target_id not in seen:
@@ -189,6 +192,7 @@ class ReconciledTarget:
     root_comment_database_id: int | None = None
     blocker_status: str = "none"  # "none" | "open_blocker" | "awaiting_peer_acceptance"
     latest_peer_comment_id: str | None = None
+    content_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -256,6 +260,7 @@ def reconcile_comment_targets(
                 answered_by_id=matched_reply_id,
                 blocker_status=blocker_status,
                 latest_peer_comment_id=c.id,
+                content_digest=material_status_fingerprint({"body": c.body}),
             )
         )
 
@@ -286,6 +291,7 @@ def reconcile_comment_targets(
                 answered_by_id=matched_reply_id,
                 blocker_status=blocker_status,
                 latest_peer_comment_id=r.id,
+                content_digest=material_status_fingerprint({"body": r.body, "state": r.state}),
             )
         )
 
@@ -296,12 +302,14 @@ def reconcile_comment_targets(
         latest_peer_idx = -1
         latest_peer_ts = ""
         latest_peer_owner: str | None = None
+        peer_bodies = []
         for idx, tc in enumerate(thread.comments):
             tc_owner = normalize_owner(tc.author, owners)
             if tc_owner is not None and tc_owner != responder:
                 latest_peer_idx = idx
                 latest_peer_ts = tc.created_at
                 latest_peer_owner = tc_owner
+                peer_bodies.append(tc.body)
         if latest_peer_idx < 0 or latest_peer_owner is None:
             continue
 
@@ -329,6 +337,7 @@ def reconcile_comment_targets(
                 root_comment_database_id=root_db_id,
                 blocker_status=blocker_status,
                 latest_peer_comment_id=thread.comments[latest_peer_idx].id,
+                content_digest=material_status_fingerprint({"bodies": peer_bodies}),
             )
         )
 

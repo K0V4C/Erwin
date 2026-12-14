@@ -84,7 +84,20 @@ def _parse_iso_utc(ts: str) -> dt.datetime:
 
 
 def _format_iso_utc(value: dt.datetime) -> str:
-    return value.astimezone(dt.timezone.utc).isoformat(timespec="seconds")
+    return value.astimezone(dt.timezone.utc).isoformat()
+
+
+def _has_new_feedback(stored: str | None, current: set[str]) -> bool:
+    try:
+        previous = json.loads(stored) if stored else None
+    except (ValueError, TypeError, RecursionError):
+        return False
+    # ID-only fingerprints from older stores cannot establish an edit baseline.
+    if not isinstance(previous, list) or not all(
+        isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item) for item in previous
+    ):
+        return False
+    return bool(current.difference(previous))
 
 
 @dataclass(frozen=True)
@@ -786,6 +799,7 @@ class ObserverStore:
                             (last_sweep_at,),
                         )
                     if pending_sweep is not _UNSET:
+                        conn.execute("DELETE FROM meta WHERE key = 'last_sweep_attempt_at'")
                         if pending_sweep is None:
                             conn.execute("DELETE FROM meta WHERE key = 'pending_sweep'")
                         else:
@@ -898,7 +912,7 @@ class ShadowObserver:
         """Mark observations from the last observe() call as durably flushed to stdout."""
         if not self._pending_flush_run_ids:
             return
-        store = self.store or ObserverStore(self.config.state_dir)
+        store = self.store or ObserverStore(self.config.state_dir, max_db_bytes=self.config.max_db_bytes)
         store.mark_runs_flushed(self._pending_flush_run_ids)
         self._pending_flush_run_ids = []
 
@@ -931,6 +945,8 @@ class ShadowObserver:
         ci = evaluate_ci_terminal_pass(
             pr.checks, pr.head_sha, required_names=pr.required_check_names or None
         )
+        unverified = pr.required_checks_status == "unverified_non_admin"
+        ci_passed = ci.passed and not unverified
         cost = parse_cost_impact(pr.body)
         rec_me = reconcile_comment_targets(pr, self.config.operator, self.config.trusted_owners)
         body_claim = extract_claim_sha(pr.body)
@@ -950,7 +966,7 @@ class ShadowObserver:
             holds.extend(cost.reasons)
         elif cost.risk_level == "spike-risk":
             holds.append("cost_spike_risk_human_review")
-        if pr.required_checks_status == "unverified_non_admin":
+        if unverified:
             holds.append("required_checks_unverified_non_admin")
         if body_claim and body_claim not in claims.values():
             holds.append("claim_marker_missing_remote_lease")
@@ -968,18 +984,18 @@ class ShadowObserver:
             classification = "own_pr_feedback_pending"
         elif holds:
             classification = "hold_requires_human"
-        elif pr_author == self.config.peer and ci.passed and not pr.is_draft:
+        elif pr_author == self.config.peer and ci_passed and not pr.is_draft:
             classification = "peer_pr_ready_for_review"
         else:
             classification = "observed_waiting"
 
         unanswered_identities = sorted(
-            f"{t.target_id}:{t.latest_peer_comment_id or t.target_id}"
+            f"{t.target_id}:{t.latest_peer_comment_id or t.target_id}:{t.content_digest}"
             for t in rec_me.targets
             if not t.answered
         )
         # Store bounded per-comment fingerprints; a legacy aggregate hash has no comparable baseline.
-        identities = {hashlib.sha256(key.encode()).hexdigest()[:32] for key in unanswered_identities}
+        identities = {hashlib.sha256(key.encode()).hexdigest() for key in unanswered_identities}
         feedback_fp = json.dumps(sorted(identities)) if len(identities) <= 3000 else None
 
         fp = material_status_fingerprint(
@@ -990,7 +1006,7 @@ class ShadowObserver:
                 "head_sha": pr.head_sha,
                 "classification": classification,
                 "holds": sorted(holds),
-                "ci_passed": ci.passed,
+                "ci_passed": ci_passed,
                 "cost_valid": cost.valid,
                 "cost_risk": cost.risk_level,
                 # Include latest peer comment ID on each unanswered target so a second comment on an
@@ -1017,9 +1033,9 @@ class ShadowObserver:
                 "Shadow only — no GitHub reply, review, or merge performed."
             )
         elif classification == "own_pr_feedback_pending":
-            ci_txt = "CI green" if ci.passed else "CI pending/not green"
+            ci_txt = "required checks unverified" if unverified else ("CI green" if ci_passed else "CI pending/not green")
             q_word = "question/comment" if unanswered_count == 1 else "questions/comments"
-            if prev_feedback_fp and prev_feedback_fp.startswith("[") and identities.difference(json.loads(prev_feedback_fp)):
+            if _has_new_feedback(prev_feedback_fp, identities):
                 summary = (
                     f"PR #{pr.number} ({short_sha}): new feedback from @{self.config.peer} since last observation "
                     f"({unanswered_count} unanswered {q_word}); {ci_txt}. "
@@ -1032,7 +1048,7 @@ class ShadowObserver:
                 )
         elif classification == "hold_requires_human":
             summary = (
-                f"PR #{pr.number} ({short_sha}): held ({holds[0]}). "
+                f"PR #{pr.number} ({short_sha}): held ({'required checks unverified' if unverified else holds[0]}). "
                 "Shadow only — no GitHub reply, review, or merge performed."
             )
         elif classification == "peer_pr_ready_for_review":
@@ -1041,7 +1057,7 @@ class ShadowObserver:
                 "Shadow only — no GitHub reply, review, or merge performed."
             )
         else:
-            ci_txt = "CI green" if ci.passed else "CI not green"
+            ci_txt = "CI green" if ci_passed else "CI not green"
             summary = (
                 f"PR #{pr.number} ({short_sha}): {ci_txt}; no immediate action needed. "
                 "Shadow only — no GitHub reply, review, or merge performed."
@@ -1052,7 +1068,7 @@ class ShadowObserver:
             "head_sha": pr.head_sha,
             "classification": classification,
             "holds": holds,
-            "ci_passed": ci.passed,
+            "ci_passed": ci_passed,
             "cost_impact": {
                 "valid": cost.valid,
                 "risk_level": cost.risk_level,
@@ -1414,20 +1430,14 @@ class ShadowObserver:
                     pending_sweep = None
                     cursor_gap = True
                 else:
-                    # Resume a cleanly checkpointed partial sweep unless a failure occurred after its last checkpoint.
-                    ps_updated = pending_sweep.get("updated_at")
-                    failed_after_checkpoint = (
-                        last_attempt_at is not None
-                        and isinstance(ps_updated, str)
-                        and _parse_iso_utc(last_attempt_at) > _parse_iso_utc(ps_updated)
-                    )
-                    resuming_sweep = (not failed_after_checkpoint) or self._sweep_due(now, last_attempt_at)
+                    # A successful checkpoint atomically clears any earlier failure.
+                    resuming_sweep = self._sweep_due(now, last_attempt_at)
 
             should_sweep = resuming_sweep
             if not should_sweep and (cursor_gap or force_sweep or (wake is None and pull_client is not None)):
                 should_sweep = self._sweep_due(now, effective_last)
 
-            if not should_sweep and (wake is None or cursor_gap or force_sweep):
+            if not should_sweep and (wake is None or cursor_gap or force_sweep or pending_sweep is not None):
                 return _finalize(
                     self._base_result(
                         before_seq=before_seq,
@@ -1453,8 +1463,8 @@ class ShadowObserver:
                         and saved["revision"] <= wake["revision"]
                     ):
                         pending_commit = saved
-                if pending_commit is None and self.config.min_target_read_interval_seconds > 0 and dedup_key:
-                    prev = store.get_target_state(dedup_key)
+                if self.config.min_target_read_interval_seconds > 0 and dedup_key:
+                    prev = None if pending_commit else store.get_target_state(dedup_key)
                     if prev is not None:
                         elapsed = (now - _parse_iso_utc(prev["last_read_at"])).total_seconds()
                         same_sha = (wake_head is None) or (wake_head == prev.get("last_head_sha"))
@@ -1515,7 +1525,7 @@ class ShadowObserver:
                         )
                         sweep_cursor_gap = cursor_gap
                 except CanonicalReadError:
-                    store.record_sweep_attempt(now_iso)
+                    store.record_sweep_attempt(_format_iso_utc(self._now()))
                     raise
 
                 observations: list[dict[str, Any]] = []
@@ -1577,7 +1587,7 @@ class ShadowObserver:
                     if remaining_budget < min_pr_cost:
                         if processed_this_tick > 0:
                             return _checkpoint_partial_sweep()
-                        store.record_sweep_attempt(now_iso)
+                        store.record_sweep_attempt(_format_iso_utc(self._now()))
                         raise TickBudgetExhaustedError(
                             f"Tick request budget ({self.config.max_requests_per_tick}) too small to read PR #{pr_nums[pr_index]}"
                         )
@@ -1589,10 +1599,10 @@ class ShadowObserver:
                         # Mid-bundle pagination exhausted the tick budget: preserve all completed PRs and retry this PR next tick!
                         if processed_this_tick > 0:
                             return _checkpoint_partial_sweep()
-                        store.record_sweep_attempt(now_iso)
+                        store.record_sweep_attempt(_format_iso_utc(self._now()))
                         raise
                     except CanonicalReadError:
-                        store.record_sweep_attempt(now_iso)
+                        store.record_sweep_attempt(_format_iso_utc(self._now()))
                         raise
                     dkey = f"{self.config.repo}:pr:{num}"
                     prev = store.get_target_state(dkey)
@@ -1624,10 +1634,10 @@ class ShadowObserver:
                 except TickBudgetExhaustedError:
                     if processed_this_tick > 0:
                         return _checkpoint_partial_sweep()
-                    store.record_sweep_attempt(now_iso)
+                    store.record_sweep_attempt(_format_iso_utc(self._now()))
                     raise
                 except CanonicalReadError:
-                    store.record_sweep_attempt(now_iso)
+                    store.record_sweep_attempt(_format_iso_utc(self._now()))
                     raise
                 for issue in open_issues:
                     if issue.is_pull_request:
@@ -1727,6 +1737,9 @@ class ShadowObserver:
                 elif tkind == "commit":
                     assert isinstance(tsha, str) and tsha
                     if pending_commit is not None:
+                        # Finish the pinned revision, not the delivery that replaced it.
+                        wseq = pending_commit["seq"]
+                        wrev = pending_commit["revision"]
                         pr_nums = [int(n) for n in pending_commit.get("pr_nums", [])]
                         pr_index = int(pending_commit.get("pr_index", 0))
                         pr_fps = [str(x) for x in pending_commit.get("pr_fps", [])]
@@ -1754,6 +1767,7 @@ class ShadowObserver:
                             expected_after_seq=before_seq,
                             target_updates=target_updates,
                             pending_commit=checkpoint,
+                            clear_failure_keys=(effective_dkey,),
                             observations_to_persist=observations,
                             committed_at=now_iso,
                             abort_if_stop_requested=True,
@@ -1822,17 +1836,17 @@ class ShadowObserver:
                         pr_index += 1
                         processed_this_tick += 1
 
-                    # Record commit-keyed debounce state so repeated status/check wakes for the same SHA debounce!
-                    commit_fp = hashlib.sha256(",".join(sorted(pr_fps)).encode("utf-8")).hexdigest()[:24]
-                    target_updates.append(
-                        {
+                    if (wseq, wrev) != (wake["seq"], wake["revision"]):
+                        # Leave the replacement queued for a fresh association list and full PR reads.
+                        wseq = before_seq
+                    else:
+                        target_updates.append({
                             "dedup_key": effective_dkey,
                             "last_revision": wrev,
                             "last_head_sha": tsha,
                             "last_read_at": now_iso,
-                            "canonical_fingerprint": commit_fp,
-                        }
-                    )
+                            "canonical_fingerprint": hashlib.sha256(",".join(sorted(pr_fps)).encode()).hexdigest()[:24],
+                        })
                 elif tkind == "issue":
                     assert type(tnum) is int
                     issue = self.github.get_issue(tnum)
@@ -1851,7 +1865,7 @@ class ShadowObserver:
                         }
                     )
             except CanonicalReadError:
-                store.record_target_failure(effective_dkey, now_iso)
+                store.record_target_failure(effective_dkey, _format_iso_utc(self._now()))
                 raise
 
             # Atomically check stop + commit targeted progress under stop_commit.lock!

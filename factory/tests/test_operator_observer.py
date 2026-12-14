@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import http.client
+import io
 import json
 import os
 import subprocess
@@ -388,6 +389,13 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             (bad_repo / "factory" / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_operator_config(bad_repo, operator_login="K0V4C", mode_override="shadow", allow_shadow=True)
+            raw_cfg["escalation"] = None
+            (bad_repo / "factory" / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
+            proc = subprocess.run([sys.executable, "-m", "factory.operator", "status", "--repo", str(bad_repo)],
+                                  capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("escalation", json.loads(proc.stdout)["reason"])
+            self.assertNotIn("Traceback", proc.stderr)
 
             # (1) --allow-non-loopback must not exist on CLI
             bad_flag = subprocess.run(
@@ -1231,6 +1239,18 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             one = restarted.observe(wake_response=dict(w3, latest_seq=6, wake=dict(w3["wake"], seq=6, revision=6)))
             self.assertEqual(one["observations"][0]["unanswered_peer_count"], 1)
             self.assertNotIn("new feedback", one["observations"][0]["summary"])
+            third = replace(t1, id="PRRT_third", comments=(replace(t1.comments[0], id="PRRC_third"),))
+            top = CommentRecord("IC_top", 1, "K0V4C", "Original?", t1.comments[0].created_at)
+            edited = replace(third, comments=(replace(third.comments[0], body="Edited inline?"),))
+            for seq, (thread, comments) in enumerate((
+                (third, ()), (edited, ()), (edited, (top,)), (edited, (replace(top, body="Edited top?"),)),
+            ), start=7):
+                gh.prs[104] = _make_pr(review_threads=(t2, thread), comments=comments)
+                fresh = restarted.observe(wake_response=dict(w3, latest_seq=seq, wake=dict(w3["wake"], seq=seq, revision=seq)))
+                self.assertIn("new feedback", fresh["observations"][0]["summary"])
+            for corrupt in ("[", "[{}]"):
+                result, _, _ = restarted._classify_pr(gh.prs[104], {}, prev_feedback_fp=corrupt)
+                self.assertNotIn("new feedback", result["summary"])
 
         # Indented closing `-->` on HTML-commented Cost Impact section must still be rejected!
         indented_comment_cost = f"<!--\n{BOLD_COST_BODY}\n    -->\n"
@@ -1510,6 +1530,8 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             sha_multi = "f" * 40
 
             class _CommitFanoutClient:
+                updated = False
+
                 def __init__(self, max_tick: int) -> None:
                     self.max_tick = max_tick
                     self._used = 0
@@ -1538,12 +1560,18 @@ class TestOperatorObserverSlice1(unittest.TestCase):
 
                 def list_prs_for_commit(self, head_sha: str) -> list[int]:
                     self._spend(1)
+                    if self.updated:
+                        return [201, 202, 203, 204, 206]
                     return [201, 202, 203, 204] if head_sha == sha_multi else []
 
                 def get_pr_bundle(self, pr_number: int) -> PrBundle:
                     self._spend(11)
                     self.read_prs.append(pr_number)
-                    return _make_pr(number=pr_number, head_sha=sha_multi if pr_number < 205 else "e" * 40)
+                    if self.updated and pr_number == 201:
+                        return _make_pr(number=201, head_sha=sha_multi, checks=())
+                    sha = "e" * 40 if pr_number == 205 else sha_multi
+                    check = CheckRecord("factory-checks", "check_run", "COMPLETED", "SUCCESS", sha, "2026-12-14T00:00:00Z")
+                    return _make_pr(number=pr_number, head_sha=sha, checks=(check,))
 
                 def list_open_issues(self) -> list[IssueRecord]:
                     self._spend(1)
@@ -1633,8 +1661,19 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                         restart(dict(later_wake, latest_seq=3))
                         self.assertEqual(ObserverStore(local.state_dir).get_after_seq(), 2)
                         coalesced = dict(commit_wake["wake"], revision=2, seq=3)
-                        restart(dict(commit_wake, latest_seq=3, wake=coalesced))
+                        gh.updated = True
+                        replacement = dict(commit_wake, latest_seq=3, wake=coalesced)
+                        restart(replacement)
                         self.assertEqual(gh.read_prs, [201, 202, 205, 203, 204])
+                        self.assertEqual(ObserverStore(local.state_dir).get_after_seq(), 2)
+                        first = restart(replacement)
+                        self.assertTrue(first["fanout_partial"])
+                        self.assertFalse(first["observations"][0]["ci_passed"])
+                        self.assertNotEqual(first["observations"][0]["classification"], "no_change")
+                        self.assertTrue(restart(replacement)["fanout_partial"])
+                        self.assertEqual(ObserverStore(local.state_dir).get_after_seq(), 2)
+                        self.assertEqual(restart(replacement)["observations"][0]["number"], 206)
+                        self.assertEqual(gh.read_prs[5:], [201, 202, 203, 204, 206])
                         self.assertEqual(ObserverStore(local.state_dir).get_after_seq(), 3)
 
     def test_closure_group2_canonical_throttle_malformed_body_drift_early_hold_and_contradictory_feed(self) -> None:
@@ -1710,9 +1749,13 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             )
             self.assertEqual(obs_peer_res["classification"], "hold_requires_human")
             self.assertIn("required_checks_unverified_non_admin", obs_peer_res["holds"])
+            self.assertFalse(obs_peer_res["ci_passed"])
+            self.assertIn("required checks unverified", obs_peer_res["summary"])
             cfg_own = OperatorConfig(repo="K0V4C/Erwin", repo_root=REPO_ROOT, enabled=False, mode="shadow", operator="TeodorDjelic", peer="K0V4C", state_dir=root / "obs-404-own")
             obs_own_res, _, _ = ShadowObserver(cfg_own, github_client=client)._classify_pr(bundle_404, {})
             self.assertEqual(obs_own_res["classification"], "own_pr_feedback_pending")
+            self.assertFalse(obs_own_res["ci_passed"])
+            self.assertIn("required checks unverified", obs_own_res["summary"])
 
             # Nonexistent branch (fallback /branches/main also 404) -> CanonicalReadError!
             missing_br = json.loads(json.dumps(generic_404))
@@ -1827,6 +1870,72 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 )
             self.assertEqual(gh_fake.requests_used, 0)
             self.assertEqual(ObserverStore(cfg_feed.state_dir).get_after_seq(), 0)
+
+    def test_partial_failure_cooldown_survives_restart(self) -> None:
+        for sweep in (True, False):
+            with self.subTest(sweep=sweep), tempfile.TemporaryDirectory() as tmp:
+                cfg = OperatorConfig(repo="K0V4C/Erwin", repo_root=REPO_ROOT, enabled=False, mode="shadow",
+                                     operator="TeodorDjelic", peer="K0V4C", state_dir=Path(tmp) / "state",
+                                     max_requests_per_tick=3)
+                gh = _FakeReadClient(auth_login=cfg.operator, prs={i: _make_pr(number=i) for i in (1, 2)})
+                now = dt.datetime(2026, 12, 13, tzinfo=dt.timezone.utc)
+                claims = mock.Mock(return_value={})
+                feed = {"receiver_generation": "g", "cursor_gap": sweep, "latest_seq": 1, "wake": None if sweep else {
+                    "target_kind": "commit", "head_sha": "b" * 40, "revision": 1, "seq": 1,
+                    "dedup_key": f"{cfg.repo}:commit:{'b' * 40}",
+                }}
+
+                def tick():
+                    return ShadowObserver(cfg, github_client=gh, claims_reader=claims, clock=lambda: now).observe(wake_response=feed)
+
+                def fail(number):
+                    nonlocal now
+                    if not sweep:
+                        now += dt.timedelta(seconds=20)
+                    raise CanonicalReadError("offline failure")
+
+                self.assertTrue(tick()["sweep_partial" if sweep else "fanout_partial"])
+                with mock.patch.object(gh, "get_pr_bundle", fail), self.assertRaises(CanonicalReadError):
+                    tick()
+                claims.reset_mock()
+                self.assertEqual(tick()["api_requests_used"], 0)
+                claims.assert_not_called()
+                self.assertEqual(ObserverStore(cfg.state_dir).get_after_seq(), 0)
+                now += dt.timedelta(seconds=300 if sweep else 15)
+                self.assertEqual(tick()["observations"][0]["number"], 2)
+                self.assertEqual(ObserverStore(cfg.state_dir).get_after_seq(), 1)
+
+    def test_flush_quota_and_cli_error_channels(self) -> None:
+        from factory.operator import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ObserverStore(root / "state")
+            store.commit_progress(observations_to_persist=[{"summary": "keep"}])
+            cfg = OperatorConfig(repo="K0V4C/Erwin", repo_root=REPO_ROOT, enabled=False, mode="shadow",
+                                 operator="TeodorDjelic", peer="K0V4C", state_dir=store.state_dir, max_db_bytes=1)
+            observer = ShadowObserver(cfg, github_client=_FakeReadClient(auth_login=cfg.operator))
+            with closing(store._connect()) as reader:
+                reader.execute("BEGIN")
+                reader.execute("SELECT * FROM meta").fetchall()
+                store.ensure_identity(cfg.repo, cfg.operator)
+                observer.observe(auto_flush=False, wake_response={"wake": None, "latest_seq": 0})
+                with self.assertRaises(StorageQuotaExceededError):
+                    observer.ack_flushed_runs()
+            self.assertEqual(len(store.get_unflushed_runs()), 1)
+            args = ["--mode", "shadow", "--allow-shadow", "--operator", cfg.operator, "--state-dir", str(store.state_dir)]
+            with (mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+                  mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+                  mock.patch.object(ShadowObserver, "ack_flushed_runs", side_effect=StorageQuotaExceededError("full"))):
+                self.assertEqual(cli.main(["observe", *args]), 2)
+                self.assertEqual(json.loads(out.getvalue())["writes"], 0)
+                self.assertEqual(json.loads(err.getvalue())["reason"], "full")
+            with (mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+                  mock.patch.object(cli, "read_private_secret_file", return_value=b"fixture"),
+                  mock.patch.object(cli, "load_operator_tokens_file", return_value={"K0V4C": "only-for-test-0001"})):
+                self.assertEqual(cli.main(["serve-receiver", *args, "--secret-file", "unused", "--tokens-file", "unused",
+                                           "--ready-file", str(root), "--duration-seconds", "0.1"]), 2)
+                self.assertEqual(json.loads(out.getvalue())["status"], "error")
 
     def test_pre_full_store_upgrade_retains_pending_work_and_replay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

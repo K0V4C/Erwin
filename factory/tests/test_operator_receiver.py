@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import socket
+import stat
 import sqlite3
 import subprocess
 import tempfile
@@ -15,7 +16,7 @@ import unittest
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from unittest import mock
@@ -73,6 +74,28 @@ def _sample_issue_comment_payload(
 
 
 class TestWebhookReceiverSlice1(unittest.TestCase):
+    def _stall_headers(self, server, header):
+        admitted = threading.Event()
+        run = server.process_request_thread
+
+        def signal(*args):
+            admitted.set()
+            run(*args)
+
+        with mock.patch.object(server, "process_request_thread", signal):
+            sock = socket.create_connection(server.server_address, timeout=5)
+            self.addCleanup(sock.close)
+            sock.sendall(header)
+            self.assertTrue(admitted.wait(2))
+            return sock
+
+    def _assert_busy(self, server, token, status, reason):
+        with closing(http.client.HTTPConnection(*server.server_address, timeout=2)) as probe:
+            probe.request("GET", "/wakes/next", headers={"Authorization": f"Bearer {token}"})
+            with probe.getresponse() as response:
+                self.assertEqual(response.status, status)
+                self.assertEqual(json.loads(response.read())["reason"], reason)
+
     def setUp(self) -> None:
         if os.name == "nt":
             # AppData can grant other principals full control above the default TEMP.
@@ -647,24 +670,8 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                 self.assertTrue(wait_entered.wait(timeout=5.0))
 
                 # Open 2nd connection as a slow partial client dripping headers -> occupies 2nd slot.
-                slow_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
-                slow_sock.sendall(b"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\n")
-                # Wait briefly for accept so 3rd connection hits 503 too_many_connections!
-                got_503 = False
-                for _ in range(10):
-                    c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-                    try:
-                        c3.request("GET", "/wakes/next", headers={"Authorization": f"Bearer {TOK_T}"})
-                        resp3 = c3.getresponse()
-                        if resp3.status == 503:
-                            got_503 = True
-                            c3.close()
-                            break
-                        c3.close()
-                    except OSError:
-                        c3.close()
-                    time.sleep(0.03)
-                self.assertTrue(got_503, "Expected HTTP 503 when max_concurrent_connections=2 is saturated")
+                slow_sock = self._stall_headers(srv, b"POST /webhook HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                self._assert_busy(srv, TOK_T, 503, "too_many_connections")
 
                 # Drip a header byte every 0.15s: absolute deadline (0.5s) MUST still terminate the slow client!
                 slow_resp = b""
@@ -829,6 +836,37 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                     srv.server_close()
                 self.assertTrue(stopped)
                 self.assertEqual(srv._active_preparse, 0)
+
+    def test_macos_root_owned_aliases_validate_both_target_directories(self) -> None:
+        from factory.operator import receiver
+
+        for name in ("var", "tmp"):
+            alias = PurePosixPath("/") / name
+            target = PurePosixPath("/private") / name
+            directory = mock.Mock(st_mode=stat.S_IFDIR | 0o755, st_uid=0, st_file_attributes=0)
+            link = mock.Mock(st_mode=stat.S_IFLNK, st_uid=0)
+            nodes = {alias: link, target: directory, target.parent: directory}
+            with (mock.patch("sys.platform", "darwin"),
+                  mock.patch.object(receiver, "Path", PurePosixPath),
+                  mock.patch.object(receiver, "os") as mac):
+                mac.name = "posix"
+                mac.geteuid.return_value = 501
+                mac.lstat.side_effect = nodes.__getitem__
+                readlink = mac.readlink
+                readlink.return_value = f"private/{name}"
+                receiver._validate_ancestor(alias)
+                for unsafe in (target, target.parent):
+                    nodes[unsafe] = mock.Mock(st_mode=stat.S_IFDIR | 0o777, st_uid=0, st_file_attributes=0)
+                    with self.assertRaises(ValueError):
+                        receiver._validate_ancestor(alias)
+                    nodes[unsafe] = directory
+                link.st_uid = 123
+                with self.assertRaises(ValueError):
+                    receiver._validate_ancestor(alias)
+                link.st_uid = 0
+                readlink.return_value = "other"
+                with self.assertRaises(ValueError):
+                    receiver._validate_ancestor(alias)
 
     def test_private_ancestry_ownership_and_simultaneous_first_creation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1141,27 +1179,13 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                     c.close()
 
                 # Hold 2 stalled pre-parse connections (= max_concurrent_connections // 2 when throttled).
+                with srv._active_cond:
+                    self.assertTrue(srv._active_cond.wait_for(lambda: srv._active_handlers == 0, timeout=2))
                 for _ in range(2):
-                    s = socket.create_connection(("127.0.0.1", p), timeout=3)
-                    s.sendall(b"GET /wakes/next HTTP/1.1\r\n")
-                    held_socks.append(s)
+                    held_socks.append(self._stall_headers(srv, b"GET /wakes/next HTTP/1.1\r\n"))
 
                 # 3rd concurrent pre-parse connection MUST be fast-rejected with 429 before spawning!
-                got_429 = False
-                for _ in range(10):
-                    c3 = http.client.HTTPConnection("127.0.0.1", p, timeout=2)
-                    try:
-                        c3.request("GET", "/wakes/next", headers={"Authorization": f"Bearer {TOK_K}"})
-                        r3 = c3.getresponse()
-                        if r3.status == 429:
-                            got_429 = True
-                            c3.close()
-                            break
-                        c3.close()
-                    except OSError:
-                        c3.close()
-                    time.sleep(0.03)
-                self.assertTrue(got_429, "Expected 429 pre-parse admission throttle under sustained rejected traffic")
+                self._assert_busy(srv, TOK_K, 429, "preparse_admission_limited")
             finally:
                 for s in held_socks:
                     try:

@@ -123,6 +123,14 @@ class TestOperatorCommentsReadOnly(unittest.TestCase):
         self.assertEqual(extract_reply_targets("Re: IC_kwDOGood1: fixed."), ["IC_kwDOGood1"])
 
     def test_reconcile_hidden_legacy_inline_outsider_and_unrelated_replies(self) -> None:
+        hidden = "<!-- example\n<!-- erwin: Re: IC_1 -->\n-->"
+        self.assertEqual(extract_reply_targets(hidden), [])
+        for body, answered in ((hidden, False), (hidden + "\n<!-- erwin: Re: IC_1 -->", True)):
+            example = _make_pr(comments=(
+                CommentRecord("IC_1", 1, "K0V4C", "Question?", "1"),
+                CommentRecord("IC_2", 2, "TeodorDjelic", body, "2"),
+            ))
+            self.assertEqual("IC_1" in reconcile_comment_targets(example, "TeodorDjelic").answered_target_ids, answered)
         pr = _make_pr(
             comments=(
                 CommentRecord("IC_kwDOQ1", 10, "K0V4C", "Required question: does this reject `..`?", "2026-12-13T10:01:00Z"),

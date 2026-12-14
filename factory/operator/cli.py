@@ -210,6 +210,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
+        except OSError as exc:
+            return _emit_error(str(exc))
         finally:
             server.server_close()
 
@@ -249,7 +251,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(result, sort_keys=True))
             sys.stdout.flush()
-            observer.ack_flushed_runs()
+            try:
+                observer.ack_flushed_runs()
+            except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
+                print(json.dumps({"status": "error", "reason": str(exc), "writes": 0}), file=sys.stderr)
+                return 2
             return 0
         except (ValueError, OSError, CanonicalReadError, ReceiverClientError, sqlite3.Error, RuntimeError) as exc:
             return _emit_error(str(exc))
