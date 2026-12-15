@@ -68,7 +68,9 @@ REQUIRED_COST_DIMENSIONS = (
     "AI Factory Spend",
 )
 _COST_SECTION_HEADING_RE = re.compile(r"(?im)^ {0,3}##[ \t]+Cost Impact[ \t]*$")
-_NEXT_H1_OR_H2_RE = re.compile(r"(?m)^ {0,3}#{1,2}(?:[ \t]+|$)")
+_NEXT_H1_OR_H2_RE = re.compile(r"^ {0,3}#{1,2}(?:[ \t]+|$)")
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+_NON_PARAGRAPH_RE = re.compile(r"^ {0,3}(?:#{3,6}|[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 _VALID_TARGET_KINDS = frozenset({"pr", "issue", "commit"})
 
 
@@ -298,6 +300,24 @@ def _strip_single_backticks(raw: str) -> str:
     return s
 
 
+def _cost_section(text: str) -> str:
+    """Stop before an ATX heading or the whole paragraph titled by a Setext underline."""
+    lines = text.split("\n")
+    paragraph = None
+    for index, line in enumerate(lines):
+        if _NEXT_H1_OR_H2_RE.match(line):
+            return "\n".join(lines[:index])
+        if _SETEXT_UNDERLINE_RE.match(line):
+            if paragraph is not None:
+                return "\n".join(lines[:paragraph])
+            continue
+        if not line.strip() or _NON_PARAGRAPH_RE.match(line):
+            paragraph = None
+        elif paragraph is None:
+            paragraph = index
+    return text
+
+
 def parse_cost_impact(pr_body: str) -> CostImpactCheck:
     """Strictly parse only the visible ## Cost Impact section (plain or bold labels, exact risk value, 6 dims + AI Factory Spend)."""
     # Keep backticked field values, never declarations quoted across multiple lines.
@@ -312,9 +332,7 @@ def parse_cost_impact(pr_body: str) -> CostImpactCheck:
         return CostImpactCheck(False, None, False, ("missing '## Cost Impact' section",))
     if len(matches) > 1:
         return CostImpactCheck(False, None, False, ("duplicate '## Cost Impact' sections",))
-    start = matches[0].end()
-    next_heading = _NEXT_H1_OR_H2_RE.search(structural, start)
-    section = structural[start : (next_heading.start() if next_heading else len(structural))]
+    section = _cost_section(structural[matches[0].end():])
 
     # Match plain or bold entry lines: `- **Label:** value`, `- **Label**: value`, or `- Label: value`
     entry_re = re.compile(

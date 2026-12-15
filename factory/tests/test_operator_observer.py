@@ -1441,6 +1441,34 @@ class TestOperatorObserverSlice1(unittest.TestCase):
         self.assertFalse(parse_cost_impact(example).valid)
         self.assertTrue(parse_cost_impact("Example ``\n<span> <!--\n``.\n\n" + PLAIN_COST_BODY).valid)
 
+    def test_raw_block_backticks_cannot_pair_with_visible_quoted_comment(self):
+        for opening, closing in (("<pre>", "</pre>"), ("<script>", "</script>"),
+                                 ("<!--", "-->"), ("```text", "```")):
+            with self.subTest(opening=opening):
+                example = f"\n{opening}\nBacktick: `\n{closing}\nUse `<!--` here.\n\n"
+                conflict = PLAIN_COST_BODY + example + "- Cost-Spike Risk: spike-risk\n"
+                self.assertFalse(parse_cost_impact(conflict).valid)
+                self.assertTrue(parse_cost_impact(example + PLAIN_COST_BODY).valid)
+
+    def test_block_comment_closing_line_cannot_supply_cost_evidence(self):
+        for note in ("<!-- Editor note\n-->", "<!-- Editor note -->", "   <!-- note\n    -->"):
+            with self.subTest(note=note):
+                self.assertFalse(parse_cost_impact(note + " " + PLAIN_COST_BODY).valid)
+                self.assertTrue(parse_cost_impact(note + "\n" + PLAIN_COST_BODY).valid)
+                self.assertTrue(parse_cost_impact(PLAIN_COST_BODY + note + " - Cost-Spike Risk: spike-risk\n").valid)
+
+    def test_setext_heading_ends_cost_section_before_its_title(self):
+        fields = PLAIN_COST_BODY.split("\n", 1)[1]
+        for underline in ("-------", "=======", "   ---  ", "="):
+            with self.subTest(underline=underline):
+                next_section = f"Example\n{underline}\n\n"
+                self.assertFalse(parse_cost_impact("## Cost Impact\n\n" + next_section + fields).valid)
+                valid = PLAIN_COST_BODY + "\n" + next_section + "- Cost-Spike Risk: spike-risk\n"
+                self.assertTrue(parse_cost_impact(valid).valid)
+        # Without a preceding paragraph the dashes are a thematic break, not a heading.
+        self.assertTrue(parse_cost_impact("## Cost Impact\n\n---\n\n" + fields).valid)
+        self.assertFalse(parse_cost_impact(PLAIN_COST_BODY + "---\n- Cost-Spike Risk: spike-risk\n").valid)
+
     def test_raw_pre_terminator_ignores_backticks(self):
         self.assertTrue(parse_cost_impact("<pre>\nExample `</pre>`\n\n" + PLAIN_COST_BODY).valid)
 
