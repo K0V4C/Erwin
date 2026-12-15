@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -23,6 +23,7 @@ class WriteBlockedError(RuntimeError):
 
 class BlockedEffects:
     owner_only = False
+    supports_unclaimed_landing = False
 
     def __getattr__(self, name):
         if name == "prepare":
@@ -140,29 +141,27 @@ def detached(root, pr):
             git(root, "worktree", "remove", "--force", str(path))
 
 
-def council(root, pr, slots, dispatch, *, path=None):
+def council(pr, slots, receipts):
     gates, edits, questions = [], [], []
     results = {}
-    with (nullcontext(path) if path else detached(root, pr)) as path:
-        for slot, model in slots.items():
-            result = dispatch(slot, model, "/ponytail-review" if slot == "gemini" else None,
-                              path=path, pin=pin(pr))
-            if (not isinstance(result, dict) or result["pin"] != pin(pr)
-                    or result["slot"] != slot or result["model"] != model
-                    or result["verdict"] not in ("PASS", "FAIL") or result.get("timed_out")
-                    or result["cost_risk"] not in ("none", "low", "spike-risk")):
-                raise ValueError("invalid council result")
-            if result["cost_risk"] == "spike-risk":
-                gates.append(slot)
-            results[slot] = dict(model=model, verdict=result["verdict"], cost_risk=result["cost_risk"])
-            for edit in result.get("edits", []):
-                if not all(isinstance(edit[k], str) and edit[k].strip() for k in ("location", "impact", "fix")) \
-                        or not re.fullmatch(r".+:[1-9]\d*", edit["location"]):
-                    raise ValueError("incomplete required edit")
-                edits.append("{location}: {impact} — {fix}".format(**edit))
-            if result["verdict"] == "FAIL" and not result.get("edits"):
-                gates.append(slot)
-            if result.get("question"):
-                questions.append(result["question"])
+    for slot, model in slots.items():
+        result = receipts[slot]
+        if (not isinstance(result, dict) or result["pin"] != pin(pr)
+                or result["slot"] != slot or result["model"] != model
+                or result["verdict"] not in ("PASS", "FAIL") or result.get("timed_out")
+                or result["cost_risk"] not in ("none", "low", "spike-risk")):
+            raise ValueError("invalid council result")
+        if result["cost_risk"] == "spike-risk":
+            gates.append(slot)
+        results[slot] = dict(model=model, verdict=result["verdict"], cost_risk=result["cost_risk"])
+        for edit in result.get("edits", []):
+            if not all(isinstance(edit[k], str) and edit[k].strip() for k in ("location", "impact", "fix")) \
+                    or not re.fullmatch(r".+:[1-9]\d*", edit["location"]):
+                raise ValueError("incomplete required edit")
+            edits.append("{location}: {impact} — {fix}".format(**edit))
+        if result["verdict"] == "FAIL" and not result.get("edits"):
+            gates.append(slot)
+        if result.get("question"):
+            questions.append(result["question"])
     return dict(pin=pin(pr), slots=results, verdict="FAIL" if edits else "PASS", human_gates=gates,
                 required_edits=edits, questions=questions, accepted={}, open_required_question_ids=[])

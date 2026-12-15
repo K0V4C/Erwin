@@ -3,7 +3,6 @@
 import random
 import subprocess
 import uuid
-from pathlib import Path
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 
@@ -14,7 +13,7 @@ from .github_client import CanonicalReadError, OID_RE, TickBudgetExhaustedError
 from .host import LandingChanged, WorkerFailed, WriteNotSent
 from .observer import (ObserverStore, ShadowObserver, evaluate_ci_terminal_pass,
                        evaluate_issue_trust, evaluate_trust_and_holds)
-from .state import Conflict, Journal, SharedPrRecord
+from .state import Conflict, Journal, SharedPrRecord, matching_admission
 from .writer import (BlockedEffects, LIGHT, NEON, OperatorComment, WriteBlockedError,
                      budget_ok, council, panel, render_operator_comment)
 
@@ -40,14 +39,17 @@ class OperatorCoordinator:
             raise WriteBlockedError("owner mismatch")
 
     def tick(self, *, pull_client=None, wait_seconds=0, wake_response=None, freed=False,
-             completion=None, extension=None, sweep=False, acknowledge=None):
+             completion=None, extension=None, sweep=False, acknowledge=None, resume_build=None):
         if self.cfg.mode == "disabled":
             return {"mode": "disabled", "enabled": False, "writes": 0, "actions": []}
         if extension is not None and (type(extension) is not int or extension <= 0):
             raise ValueError("positive extension PR required")
+        if resume_build is not None and (not resume_build or extension is not None or completion or acknowledge
+                                         or freed or sweep or pull_client or wake_response):
+            raise ValueError("resume-build requires one token and no other operation")
         if self.live and (not self.shared or isinstance(self.effects, BlockedEffects)):
             raise WriteBlockedError("shared authority and owner effect adapter required")
-        if not self.live and (extension or completion or acknowledge):
+        if not self.live and (extension or completion or acknowledge or resume_build):
             raise WriteBlockedError("live coordination required")
         directory = self.cfg.state_dir / ("writer" if self.live else "planner")
         self.store = ObserverStore(directory, max_db_bytes=self.cfg.max_db_bytes)
@@ -64,7 +66,12 @@ class OperatorCoordinator:
             if not self.live:
                 result["writes"] = 0
             try:
-                if acknowledge:
+                if resume_build:
+                    self.reads.reset_tick_budget()
+                    self.authenticate()
+                    self.resume_build(resume_build)
+                    result["reacquired"] = True
+                elif acknowledge:
                     self.reads.reset_tick_budget()
                     self.authenticate()
                     result["accepted"] = self.acknowledge(acknowledge)
@@ -81,14 +88,42 @@ class OperatorCoordinator:
 
     def acknowledge(self, token):
         if self.journal.get("ack:" + token):
-            return False
+            return self.journal.acknowledge(token)
         intent = self.journal.get("intent:" + token, {})
         delivery = intent.get("request") if intent.get("stage") == "waiting" else self.journal.get("delivery:" + token)
         if not delivery or delivery["deadline_at"] <= self.now():
             raise ValueError("unknown delivery")
-        self.journal.put("ack:" + token, True)
-        self.journal.put("delivery:" + token, None)
-        return True
+        _, slots = self.shared.read("capacity")
+        if (intent.get("stage") not in ("building", "waiting") or intent["lease"]["owner"] != self.me
+                or (slots or {}).get(token) != intent["lease"]):
+            raise Conflict("delivery no longer reserved")
+        if delivery.get("lane") == "factory_rework":
+            pr, _, record = self.refresh(intent["item"])
+            if (gates.feedback(pr, self.me)[0] != delivery["targets"]
+                    or self.effects.rework_job(pr, record) != intent["intake"]):
+                raise Conflict("factory rework inputs changed")
+        return self.journal.acknowledge(token)
+
+    def resume_build(self, token):
+        intent = self.journal.get("intent:" + token)
+        if not intent or intent["stage"] != "parked" or intent["lease"]["owner"] != self.me:
+            raise WriteBlockedError("no verified parked job")
+        event = intent["intake"]
+        admission = matching_admission(self.shared, event["issue"], event["claim_sha"], intent["lease"]["branch"])
+        if (not admission or admission["run"] != event["run"] or admission["writer_owner"] != self.me
+                or admission["clock"]["deadline_at"] <= self.now()
+                or self.effects.pause_proof(token, event) != intent["pause"]):
+            raise WriteBlockedError("parked job changed or expired")
+        self.require_budget()
+        oid, slots = self.shared.read("capacity")
+        updated = gates.reserve(slots or {}, token, intent["lease"])
+        if updated is None:
+            raise WriteBlockedError("builder capacity unavailable")
+        intent["stage"] = "reacquiring"
+        self.save(intent)
+        self.shared.cas("capacity", oid, updated)
+        intent["stage"] = "building"
+        self.save(intent)
 
     def run(self, result, pull, wait, wake, freed, completion, sweep):
         runs = self.store.get_unflushed_runs()
@@ -107,12 +142,9 @@ class OperatorCoordinator:
         else:
             self.reads.reset_tick_budget()
         pending = self.journal.pending() if self.live else []
-        deliveries = self.journal.deliveries() if self.live else []
-        if not (runs or pending or completion or freed or batch or deliveries or self.journal.get("queue")):
+        if not (runs or pending or completion or freed or batch or self.journal.get("queue")):
             return
         self.authenticate()
-        self.actions.extend(d for d in deliveries if d["deadline_at"] > self.now()
-                            and not self.journal.get("ack:" + d["token"]))
         if self.live:
             matched = False
             for key, intent in pending:
@@ -257,17 +289,21 @@ class OperatorCoordinator:
                 self.flag(key, ["suspicious_comment"])
             else:
                 self.actions.append({"lane": "suspicious_comment", "target": key})
-        if gates.HOLDS.intersection(pr.labels):
-            return item("skip")
         pending, answers = gates.feedback(pr, owner)
         common = dict(pin=gates.pin(pr), branch=pr.head_ref, owner=owner)
         eligible = gates.landing_candidate(pr, record, owner, identity)
+        if eligible and not record.claim_sha and not getattr(self.effects, "supports_unclaimed_landing", False):
+            if self.now() < record.deadline_at:
+                return item("defer", 1, blocked="no base-pinned unclaimed landing", **common)
+            eligible = False
         if owner == self.me and eligible:
             return item("merge", 1, deadline=record.deadline_at, **common)
         if self.now() >= record.deadline_at:
             if owner != self.me and eligible:
                 return item("skip")
             return item("stall", 0, **common)
+        if gates.HOLDS.intersection(pr.labels):
+            return item("skip")
         if owner == self.me:
             roots = gates.blocking_threads(pr, owner)
             if any(type(roots[k]) is not int or roots[k] <= 0 for k in pending.keys() & roots.keys()):
@@ -297,6 +333,16 @@ class OperatorCoordinator:
 
     def execute(self, item):
         lane, target, n = item["lane"], item["target"], item["number"]
+        if lane == "stall":
+            # A deadline is a status change, not a transfer of worker custody.
+            self.authenticate()
+            pr, rev, record = self.refresh(item)
+            if self.now() >= record.deadline_at and not (
+                    (record.claim_sha or getattr(self.effects, "supports_unclaimed_landing", False))
+                    and gates.landing_candidate(pr, record, record.writer_owner, self.identity(pr))
+                    and not item.get("failed_proof")):
+                self.stall(target, rev, record)
+            return
         if lane == "hold":
             if target.startswith("issue-"):
                 if evaluate_issue_trust(self.reads.get_issue(n)).status == "SUSPICIOUS_ISSUE":
@@ -318,7 +364,7 @@ class OperatorCoordinator:
         if (state.get("status") in ("active", "escalated") or state.get("due", 0) > self.now()
                 or (state.get("status") == "done" and (lane != "build" or state.get("cycle") == item.get("cycle")))):
             if lane == "merge" and self.now() >= item["deadline"] and state["status"] in ("failed", "escalated"):
-                return self.execute(dict(item, lane="stall"))
+                return self.execute(dict(item, lane="stall", failed_proof=True))
             item["blocked"] = state["status"]
             return
         oid, slots = self.shared.read("capacity")
@@ -339,10 +385,7 @@ class OperatorCoordinator:
                 self.admit(intent)
             else:
                 pr, rev, record = self.refresh(item)
-                if lane == "stall":
-                    if self.now() >= record.deadline_at:
-                        self.stall(target, rev, record)
-                elif lane == "merge":
+                if lane == "merge":
                     try:
                         self.merge(intent, pr, rev, record)
                     finally:
@@ -388,9 +431,14 @@ class OperatorCoordinator:
                 or pr.head_ref != item["branch"] or self.store.is_stop_requested()):
             raise Conflict("stale PR")
         rev, record = self.record(pr, identity)
-        if record.stall or record.merge_intent or gates.HOLDS.intersection(pr.labels):
+        if record.stall or record.merge_intent or (item["lane"] != "stall" and gates.HOLDS.intersection(pr.labels)):
             raise Conflict("held PR")
+        self.flag_chatter(pr)
         return pr, rev, record
+
+    def flag_chatter(self, pr):
+        if evaluate_trust_and_holds(pr).outsider_comment_ids:
+            self.flag(f"pr-{pr.number}", ["suspicious_comment"])
 
     def save(self, intent):
         self.journal.put("intent:" + intent["token"], intent)
@@ -419,19 +467,13 @@ class OperatorCoordinator:
         if self.store.is_stop_requested():
             raise WriteBlockedError("stop")
 
-    def worker(self, intent, slot, model, skill, **context):
-        if "request" in intent:
-            return self.results[slot]
-        self.require_budget()
-        if intent["stage"] in ("reserved", "checking"):
-            intent.update(stage="working", attempts=intent["attempts"] + (intent["stage"] == "reserved"))
-            self.save(intent)
-            self.journal.put(intent["key"], dict(status="active", attempts=intent["attempts"]))
-        return self.effects.worker(intent["token"], slot, model, skill, **context)
-
     def handoff(self, intent, item, pr, record, slots, route=None):
-        if "request" in intent or not hasattr(self.effects, "prepare"):
+        if "request" in intent:
+            if intent["stage"] != "waiting" or intent["request"]["slots"] != slots:
+                raise Conflict("worker assignment changed")
             return False
+        if not callable(getattr(self.effects, "prepare", None)) or not callable(getattr(self.effects, "completion", None)):
+            raise WriteBlockedError("prepared handoff required")
         for _ in slots:
             self.require_budget()
         if self.now() >= record.deadline_at:
@@ -443,7 +485,7 @@ class OperatorCoordinator:
                        slots=slots, targets=item.get("pending") or item.get("answers") or {},
                        skills={k: v for k, v in (("gemini", "/ponytail-review"), ("rework", "/ponytail")) if k in slots},
                        result_file=str(self.store.state_dir / f"{token}.json"), **checkout)
-        intent.update(stage="waiting", request=request, item=item, snapshot=gates.digest(asdict(pr)),
+        intent.update(stage="waiting", request=request, item=item, snapshot=gates.snapshot(pr, record.writer_owner),
                       attempts=intent["attempts"] + (intent["stage"] == "reserved"))
         self.save(intent)
         self.journal.put(intent["key"], dict(status="active", attempts=intent["attempts"]))
@@ -462,7 +504,7 @@ class OperatorCoordinator:
         try:
             item = intent["item"]
             pr, _, record = self.refresh(item)
-            if gates.digest(asdict(pr)) != intent["snapshot"] or self.now() >= record.deadline_at:
+            if gates.snapshot(pr, record.writer_owner) != intent["snapshot"] or self.now() >= record.deadline_at:
                 raise Conflict("stale completion")
             if item["lane"] == "review":
                 self.review(intent, item, pr, record)
@@ -540,7 +582,7 @@ class OperatorCoordinator:
                 return
             if self.handoff(intent, item, pr, record, {"questions": LIGHT}):
                 return
-            accepted = self.worker(intent, "questions", LIGHT, None, pr=pr, answers=answers)
+            accepted = self.results["questions"]
             if accepted is not True:
                 self.finish(intent, "done")
                 return
@@ -550,15 +592,13 @@ class OperatorCoordinator:
                 return
             if self.handoff(intent, item, pr, record, slots):
                 return
-            evidence = council(self.cfg.repo_root, pr, slots,
-                               lambda *a, **kw: self.worker(intent, *a, **kw),
-                               path=Path(intent["request"]["path"]) if "request" in intent else None)
+            evidence = council(pr, slots, self.results)
             evidence.update(reviewer=self.me, recorded_at=self.now())
         if self.effects.proof(pr) != proof:
             raise Conflict("review proof changed")
         self.authenticate()
         fresh, rev, current = self.refresh(item)
-        if (fresh != pr or current != record or not gates.green(fresh)
+        if (gates.snapshot(fresh, record.writer_owner) != intent["snapshot"] or current != record or not gates.green(fresh)
                 or self.now() >= current.deadline_at):
             raise Conflict("review inputs changed")
         if not gates.deterministic(fresh, proof):
@@ -602,18 +642,29 @@ class OperatorCoordinator:
         route = self.effects.existing_writer(pr, record.claim_sha)
         if not route:
             return
+        if record.claim_sha and gates.requires_rework(pr, self.me, item["pending"]):
+            if "request" in intent:
+                raise Conflict("feedback changed to a gated edit")
+            job = self.effects.rework_job(pr, record)
+            if job["path"] != str(route):
+                raise Conflict("factory worktree changed")
+            delivery = dict(lane="factory_rework", token=intent["token"], actor=self.me,
+                            number=pr.number, pin=gates.pin(pr), branch=pr.head_ref,
+                            deadline_at=record.deadline_at, targets=item["pending"], **job)
+            intent.update(stage="building", intake=job, number=job["issue"], item=item, rework=delivery)
+            self.save(intent)
+            self.recover("intent:" + intent["token"], intent)
+            return
         reply_only = bool(record.claim_sha and self.effects.reply_only(pr))
         slot, model = ("answer", LIGHT) if reply_only else ("rework", NEON)
         if self.handoff(intent, item, pr, record, {slot: model}, route):
             return
-        if "request" in intent and (str(route) != intent["request"]["path"]
-                                    or intent["request"]["slots"] != {slot: model}):
+        if str(route) != intent["request"]["path"]:
             raise Conflict("writer moved")
-        change = self.worker(intent, slot, model, None if reply_only else "/ponytail",
-                             pr=pr, route=route, targets=item["pending"])
+        change = self.results[slot]
         self.authenticate()
         fresh, _, current = self.refresh(item)
-        if (fresh != pr or current != record or self.now() >= current.deadline_at
+        if (gates.snapshot(fresh, record.writer_owner) != intent["snapshot"] or current != record or self.now() >= current.deadline_at
                 or self.effects.existing_writer(fresh, current.claim_sha) != route):
             raise Conflict("fix inputs changed")
         if "sha" in change:
@@ -673,7 +724,8 @@ class OperatorCoordinator:
             intent["proof_revalidated"] = True
             self.authenticate()
             fresh = self.reads.get_pr_bundle(pr.number)
-            if (fresh != pr or self.shared.read(target)[0] != locked_rev
+            self.flag_chatter(fresh)
+            if (gates.snapshot(fresh, self.me) != gates.snapshot(pr, self.me) or self.shared.read(target)[0] != locked_rev
                     or not gates.can_land(fresh, locked, self.me, self.identity(fresh), proof)):
                 return
             self.effect(intent, "merge", issues=list(pr.linked_issue_numbers))
@@ -689,6 +741,16 @@ class OperatorCoordinator:
     def recover(self, key, intent, *, complete=False):
         token, lease = intent["token"], intent["lease"]
         oid, slots = self.shared.read("capacity")
+        if intent["stage"] == "reacquiring":
+            intent["stage"] = "building" if token in (slots or {}) else "parked"
+            self.save(intent)
+        if intent["stage"] == "parked":
+            if token in (slots or {}):
+                if slots[token] != lease or lease["owner"] != self.me:
+                    raise Conflict("parked lease changed")
+                del slots[token]
+                self.shared.cas("capacity", oid, slots)
+            return
         if token not in (slots or {}):
             if intent["stage"] in ("reserved", "finished"):
                 self.journal.put(key, None)
@@ -696,9 +758,13 @@ class OperatorCoordinator:
             raise Conflict("missing reservation")
         if intent["stage"] == "building":
             # The local transition precedes the CAS so either side of a crash is resumable.
-            job = dict(lease, target=f"issue-{intent['number']}", job=intent["intake"]["job_id"])
+            job_id = intent["intake"]["job_id"]
+            job = dict(lease, lane="build", target=f"issue-{intent['number']}", job=job_id, branch="factory/" + job_id)
             if lease != job and slots[token] == lease and lease["owner"] == self.me:
-                slots[token] = job
+                remaining = {k: v for k, v in slots.items() if k != token}
+                slots = gates.reserve(remaining, token, job)
+                if slots is None:
+                    raise Conflict("another writer owns the admitted branch")
                 self.shared.cas("capacity", oid, slots)
             if lease != job and slots[token] == job and lease["owner"] == self.me:
                 intent["lease"] = lease = job
@@ -742,13 +808,28 @@ class OperatorCoordinator:
         elif stage == "building":
             self.journal.put(intent["key"], dict(status="done", attempts=0, cycle=intent["cycle"]))
             delivery = self.journal.get("delivery:" + token)
+            if intent.get("rework") and not delivery and not self.journal.get("ack:" + token):
+                delivery = intent["rework"]
+                self.journal.put("delivery:" + token, delivery)
+            if delivery and self.journal.get("ack:" + token):
+                self.journal.acknowledge(token)
+                delivery = None
             expired = delivery and not self.journal.get("ack:" + token) and self.now() >= delivery["deadline_at"]
-            if expired and self.effects.admitted(intent["intake"]):
+            if delivery and not expired:
+                self.actions.append(delivery)
+                return
+            if expired and (intent.get("rework") or self.effects.admitted(intent["intake"])):
                 self.actions.append(dict(lane="expired", token=token, target=lease["target"]))
                 self.journal.put("delivery:" + token, None)
                 self.finish(intent, "expired")
             elif not delivery and self.effects.build_finished(intent["intake"]):
                 self.finish(intent, "done")
+            elif not delivery:
+                pause = self.effects.pause_proof(token, intent["intake"])
+                if pause and pause != intent.get("pause"):
+                    intent.update(stage="parked", pause=pause)
+                    self.save(intent)
+                    self.recover(key, intent)
         elif self.confirm(intent):
             if intent["effect"] == "admit":
                 intent["stage"] = "building"
@@ -786,10 +867,10 @@ class OperatorCoordinator:
                             deadline_at=(admitted or data)["clock"]["deadline_at"],
                             spec=dict(model=NEON, skill="/ponytail"), build=dict(model=NEON, skill="/ponytail"))
             self.journal.put(key, delivery)
-            self.actions.append(delivery)
             return True
         pr = self.reads.get_pr_bundle(n)
-        if pr.number != n or pr.head_ref != intent["lease"]["branch"]:
+        same_branch = pr.head_ref == intent["lease"]["branch"]
+        if pr.number != n or (not same_branch and kind not in ("review", "reply")):
             return False
         if kind == "push":
             return (pr.head_sha == intent["sha"] and gates.pin(pr)[:2] == intent["pin"][:2]
@@ -799,8 +880,6 @@ class OperatorCoordinator:
         if kind == "merge":
             if [pr.base_ref, pr.head_sha] != [intent["pin"][0], intent["pin"][2]]:
                 return False
-        elif gates.pin(pr) != intent["pin"]:
-            return False
         if kind == "reply":
             # A later edit can reopen the question without undoing this exact POST.
             messages = self.reply_messages(pr, intent["target"], intent["root"])
@@ -838,9 +917,13 @@ class OperatorCoordinator:
             return True
         expected = {"COMMENT": "COMMENTED", "REQUEST_CHANGES": "CHANGES_REQUESTED", "APPROVE": "APPROVED"}
         matches = [r for r in pr.reviews if r.id not in intent["previous"]
-                   and normalize_owner(r.author) == self.me and r.commit_id == pr.head_sha
+                   and normalize_owner(r.author) == self.me and r.commit_id == intent["pin"][2]
                    and r.state == expected[intent["event"]] and r.body == intent["body"]]
-        if len(matches) != 1 or not data:
+        if len(matches) != 1:
+            return False
+        if not same_branch or gates.pin(pr) != intent["pin"]:
+            return True
+        if not data:
             return False
         evidence = intent["evidence"]
         evidence["review_id"] = matches[0].id

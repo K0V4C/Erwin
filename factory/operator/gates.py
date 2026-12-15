@@ -94,6 +94,46 @@ def green(pr):
             and evaluate_ci_terminal_pass(pr.checks, pr.head_sha, pr.required_check_names).passed)
 
 
+def informational(body):
+    text = strip_non_authoritative_markdown(body).strip().strip("*").lower()
+    if re.search(r"\brequired (question|edit)|\bmust fix\b|(?<!non-)\bblocking:", text):
+        return False
+    return bool(re.match(r"^(optional|nit|non-blocking)\b", text)
+                or re.fullmatch(r"(thanks|thank you|ack|lgtm|looks good)[.! ]*", text))
+
+
+def requires_rework(pr, writer, pending):
+    peer = resolve_me_and_peer(writer)[1]
+
+    def edit(comment):
+        text = strip_non_authoritative_markdown(comment.body)
+        return normalize_owner(comment.author) == peer and not informational(text) and bool(
+            re.search(r"(?i)\b(?:required edits?|must fix|blocking|blocker)\b", text))
+
+    if any(c.id in pending and (getattr(c, "state", None) == "CHANGES_REQUESTED" or edit(c))
+           for c in (*pr.reviews, *pr.comments)):
+        return True
+    return any(t.id in pending and any(edit(c) for c in t.comments) for t in pr.review_threads)
+
+
+def decision_inputs(pr, writer):
+    """Exclude chatter only; pins, attribution, holds, checks and decisions remain authoritative."""
+    peer = resolve_me_and_peer(writer)[1]
+
+    def relevant(comment):
+        owner = normalize_owner(comment.author)
+        return owner == writer or (owner == peer and not informational(comment.body))
+
+    threads = []
+    for thread in pr.review_threads:
+        comments = tuple(c for c in thread.comments if relevant(c))
+        if comments:
+            threads.append(replace(thread, comments=comments))
+    return replace(pr, comments=tuple(c for c in pr.comments if relevant(c)),
+                   reviews=tuple(r for r in pr.reviews if r.state != "COMMENTED" or relevant(r)),
+                   review_threads=tuple(threads), labels=tuple(l for l in pr.labels if l != "suspicious_comment"))
+
+
 def blocking_threads(pr, writer, accepted=()):
     peer = resolve_me_and_peer(writer)[1]
     blocking = {}
@@ -102,10 +142,7 @@ def blocking_threads(pr, writer, accepted=()):
             if normalize_owner(comment.author) != peer:
                 continue
             text = strip_non_authoritative_markdown(comment.body).strip().strip("*").lower()
-            if (re.match(r"^(optional|nit|non-blocking)\b", text)
-                    and not re.search(r"\brequired (question|edit)|\bmust fix\b", text)):
-                continue
-            if re.fullmatch(r"(thanks|thank you|ack|lgtm|looks good)[.! ]*", text):
+            if informational(comment.body):
                 continue
             question = ("?" in text or "required question" in text) and not re.search(
                 r"\brequired edits?\b|\bmust fix\b|\bblocking\b", text)
@@ -113,6 +150,10 @@ def blocking_threads(pr, writer, accepted=()):
                 continue
             blocking[thread.id] = thread.comments[0].database_id
     return blocking
+
+
+def snapshot(pr, writer):
+    return digest([asdict(decision_inputs(pr, writer)), blocking_threads(pr, writer)])
 
 
 def feedback(pr, writer):
@@ -123,10 +164,12 @@ def feedback(pr, writer):
     pending, answers = {}, {}
     decision = active_review(pr, resolve_me_and_peer(writer)[1])
     threads = blocking_threads(pr, writer)
-    for target in reconcile_comment_targets(pr, writer).targets:
+    for target in reconcile_comment_targets(decision_inputs(pr, writer), writer).targets:
         if target.kind == "thread" and target.target_id not in threads:
             continue
         question = items[target.latest_peer_comment_id]
+        if getattr(question, "state", None) != "CHANGES_REQUESTED" and informational(question.body):
+            continue
         if target.kind == "review" and (question.state == "DISMISSED" or
                 (question.state == "CHANGES_REQUESTED" and question != decision)):
             continue
@@ -136,7 +179,7 @@ def feedback(pr, writer):
                     r"(?im)^\s*(?:\*\*)?(?:blocking|blocker|required edits?|must fix)\b", text):
                 continue
         key = target.target_id
-        context = [asdict(question), target.content_digest, target.root_comment_database_id]
+        context = [asdict(question), target.content_digest, threads.get(key)]
         if not target.answered:
             pending[key] = digest(context)
         else:
@@ -194,9 +237,13 @@ def can_land(pr, record, actor, identity, proof):
 def reserve(slots, token, lease):
     lane = lease["lane"]
     active = list(slots.values())
-    if any(s["target"] == lease["target"] or
-           (lease.get("branch") and s.get("branch") == lease["branch"]) for s in active):
-        return None
+    for other in active:
+        if other["target"] == lease["target"]:
+            return None
+        if {lane, other["lane"]} == {"build", "review"}:
+            continue
+        if lease.get("branch") and other.get("branch") == lease["branch"]:
+            return None
     if lane in ("review", "merge") and any(s["lane"] == lane for s in active):
         return None
     if lane in ("build", "fix") and sum(s["lane"] in ("build", "fix") for s in active) >= 2:

@@ -1436,6 +1436,18 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                     self.assertTrue(parse_cost_impact(hidden + BOLD_COST_BODY).valid)
         self.assertFalse(parse_cost_impact("Literal ``\n<!--\n``.\n\n" + BOLD_COST_BODY).valid)
 
+    def test_inline_html_and_autolinks_do_not_interrupt_quoted_cost_examples(self):
+        example = PLAIN_COST_BODY.replace("- Cost-Spike Risk: none", "Example: `\n<https://example.org>\nCost-Spike Risk: none\n`")
+        self.assertFalse(parse_cost_impact(example).valid)
+        self.assertTrue(parse_cost_impact("Example ``\n<span> <!--\n``.\n\n" + PLAIN_COST_BODY).valid)
+
+    def test_raw_pre_terminator_ignores_backticks(self):
+        self.assertTrue(parse_cost_impact("<pre>\nExample `</pre>`\n\n" + PLAIN_COST_BODY).valid)
+
+    def test_unquoted_heading_ends_lazy_quote_and_cost_section(self):
+        fields = PLAIN_COST_BODY.split("\n", 1)[1]
+        self.assertFalse(parse_cost_impact("## Cost Impact\n> Note\n  ## Example\n\n" + fields).valid)
+
     def test_indented_cost_headings_and_section_boundaries(self):
         fields = PLAIN_COST_BODY.split("\n", 1)[1]
         for spaces in range(4):

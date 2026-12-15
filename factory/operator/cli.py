@@ -87,6 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     tick = sub.add_parser("tick", parents=[obs_p], help="Coordinate one finite cycle.")
     tick.add_argument("--freed", action="store_true")
     tick.add_argument("--extend-pr", type=int)
+    tick.add_argument("--resume-build", help="Reacquire a parked job's shared capacity before authorized resume.")
     complete = sub.add_parser("complete-handoff", help="Reconcile a persisted reservation against canonical state.")
     _add_common_args(complete, suppress_defaults=True)
     complete.add_argument("--handoff-id")
@@ -282,6 +283,7 @@ def main(argv: list[str] | None = None) -> int:
                                           sweep=getattr(args, "sweep", False),
                                           completion=args.handoff_id if cmd == "complete-handoff" else None,
                                           acknowledge=args.handoff_id if cmd == "ack-handoff" else None,
+                                          resume_build=getattr(args, "resume_build", None),
                                           extension=getattr(args, "extend_pr", None))
                 print(json.dumps(result, sort_keys=True))
                 return 0

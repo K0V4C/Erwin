@@ -43,6 +43,8 @@ def checks_command(script, path):
 
 
 class OwnerHost:
+    supports_unclaimed_landing = False
+
     def __init__(self, cfg, shared, reads):
         self.root, self.me, self.shared, self.reads = cfg.repo_root, cfg.operator, shared, reads
         self.bin = self.root / "factory/bin"
@@ -142,7 +144,7 @@ class OwnerHost:
         return (status["id"] == job and status["issue"] == n and status["stage"] == "intake"
                 and bool(status.get("dispatch_intent")) and claim["job"] == job and claim["issue"] == n
                 and claim["sha"] == event["claim_sha"] and claim["run"] == event["run"]
-                and self.local_claim(n, claim["sha"], job))
+                and self.local_claim(n, claim["sha"], job, event["run"]))
 
     def build_finished(self, event):
         n, job, sha = event["issue"], event["job_id"], event["claim_sha"]
@@ -152,14 +154,40 @@ class OwnerHost:
                 (job, n, sha, event["run"]), "builder identity changed")
         if status["stage"] in ("merged", "rejected", "needs-info"):
             return status.get("teardown") == "done" and self.script("job", "claim-status", str(n))["sha"] != sha
+        if event.get("checkpoint") and status["history"][-1]["at"] == event["checkpoint"]:
+            return False
         return (status["stage"] == "merging" and bool(status.get("pr_number"))
-                and self.local_claim(n, sha, job))
+                and self.local_claim(n, sha, job, event["run"]))
 
-    def local_claim(self, issue, sha, job):
+    def pause_proof(self, token, event):
+        path = self.writer_dir / f"{token}.pause.json"
+        if not path.exists():
+            return None
+        proof = json.loads(read_private_secret_file(path))
+        job = self.script("job", "status", event["job_id"])
+        stage = job["stage"]
+        if stage not in ("spec-approval", "needs-human"):
+            return None
+        entry = job["history"][-1]
+        expected = dict(token=token, actor=self.me, job_id=job["id"], issue=job["issue"],
+                        run=job["claim"]["run"], claim_sha=job["claim"]["sha"], stage=stage,
+                        at=entry["at"], exited=True)
+        if (proof != expected or proof["exited"] is not True or entry["stage"] != stage
+                or not all(expected[k] == event[k] for k in ("job_id", "issue", "run", "claim_sha"))
+                or not self.local_claim(job["issue"], expected["claim_sha"], job["id"], expected["run"])):
+            return None
+        return [stage, entry["at"]]
+
+    @staticmethod
+    def acquired(status, sha, job):
+        worker = status["owner"].get("owner")
+        return bool(worker and any(row["job"] == job and row["sha"] == sha and row["phase"] == "acquired"
+                                   and row["owner"] == worker for row in status["local"]))
+
+    def local_claim(self, issue, sha, job, run):
         status = self.script("job", "claim-status", str(issue))
-        return (status["sha"] == sha and status["owner"]["job"] == job
-                and any(row["job"] == job and row["sha"] == sha and row["phase"] == "acquired"
-                        and row["owner"] == status["owner"]["owner"] for row in status["local"]))
+        return (status["sha"] == sha and claim_matches(dict(job=job, run=run), "factory/" + job, status["owner"])
+                and self.acquired(status, sha, job))
 
     def worker_status(self, token):
         path = self.writer_dir / f"{token}.abandoned.json"
@@ -172,19 +200,19 @@ class OwnerHost:
         return "abandoned"
 
     def verify_claim(self, issue, sha, branch):
+        self.jobs.pop(branch, None)
         admission = matching_admission(self.shared, issue, sha, branch)
         if not admission:
             return None
         job = admission["job"]
         owner = normalize_owner(admission["writer_owner"])
+        status = self.script("job", "claim-status", str(issue))
+        if status["sha"] != sha or not claim_matches(admission, branch, status["owner"]):
+            return None
         if owner == self.me:
-            if not self.local_claim(issue, sha, job):
+            if not self.acquired(status, sha, job):
                 return None
             self.jobs[branch] = job
-        else:
-            status = self.script("job", "claim-status", str(issue))
-            if status["sha"] != sha or not claim_matches(admission, branch, status["owner"]):
-                return None
         return owner
 
     def fetch(self, pr):
@@ -276,6 +304,20 @@ class OwnerHost:
 
     def reply_only(self, pr):
         return self.script("job", "status", self.jobs[pr.head_ref])["stage"] != "build"
+
+    def rework_job(self, pr, record):
+        job = self.jobs[pr.head_ref]
+        status = self.script("job", "status", job)
+        require(status["stage"] in ("build", "validate", "gate", "critic", "review", "approve", "merging")
+                and status["id"] == job and status["branch"] == pr.head_ref and status["pr_number"] == pr.number
+                and status["issue"] == record.issue_number and status["claim"]["sha"] == record.claim_sha
+                and self.git("rev-parse", "--abbrev-ref", "HEAD", cwd=status["worktree"]) == pr.head_ref
+                and self.git("rev-parse", "HEAD", cwd=status["worktree"]) == pr.head_sha
+                and self.local_claim(record.issue_number, record.claim_sha, job, status["claim"]["run"]),
+                "unverified factory writer")
+        return dict(job_id=job, issue=record.issue_number, claim_sha=record.claim_sha,
+                    run=status["claim"]["run"], path=status["worktree"],
+                    checkpoint=status["history"][-1]["at"], stage=status["stage"])
 
     def prepare(self, token, pr, route):
         self.fetch(pr)
@@ -377,18 +419,7 @@ class OwnerHost:
                     "factory landing not authorized")
             self.reviewed_merge(job, number, reviewed)
             return
-        try:
-            row = self.api(f"pulls/{number}")
-        except TickBudgetExhaustedError as exc:
-            raise WriteNotSent("landing preflight deferred") from exc
-        except (WriteBlockedError, OSError, ValueError, subprocess.SubprocessError) as exc:
-            raise LandingChanged("landing preflight unavailable") from exc
-        if (not isinstance(row, dict) or row.get("number") != number or row.get("state") != "open"
-                or row.get("merged") is not False or not isinstance(row.get("base"), dict)
-                or not isinstance(row.get("head"), dict) or row["head"].get("ref") != branch
-                or [row["base"].get("ref"), row["base"].get("sha"), row["head"].get("sha")] != reviewed):
-            raise LandingChanged("unclaimed reviewed diff changed")
-        self.api(f"pulls/{number}/merge", "PUT", sha=sha, merge_method="merge")
+        raise LandingChanged("unclaimed merge cannot pin the reviewed base at write time")
 
     def verify_merge(self, pr, actor):
         row = self.api(f"pulls/{pr.number}")

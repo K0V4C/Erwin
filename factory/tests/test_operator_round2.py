@@ -70,8 +70,13 @@ class RecoveryTests(unittest.TestCase):
         self.fx.coordinator().tick(freed=True)
         self.assertEqual(self.fx.events, ["APPROVE", "APPROVE"])
         self.assertEqual(self.fx.calls[-1][0], "questions")
+        thanks = ReviewThreadComment("PRRC_ack", 93, "K0V4C", "Thanks!", "2026-12-14")
+        acknowledged = replace(thread, is_resolved=False, comments=(root, answer, thanks))
+        self.gh.prs[104] = replace(self.gh.prs[104], review_threads=(acknowledged,))
+        calls = list(self.fx.calls)
         self.fx.coordinator(self.pr.author).tick(freed=True)
         self.assertEqual(self.fx.events[-1], "merge")
+        self.assertEqual(self.fx.calls, calls)
 
     def test_sweep_waits_for_oldest_green_on_last_page(self):
         older = replace(self.pr.checks[0], completed_at="2026-12-09T01:00:00Z")
@@ -152,7 +157,8 @@ class RecoveryTests(unittest.TestCase):
             actions = self.fx.coordinator(self.pr.author).tick()["planned_actions"]
         self.assertEqual([a["token"] for a in actions if a["lane"] == "intake"], [token])
         self.assertEqual(self.shared.read("capacity")[1], {token: dict(
-            owner=self.pr.author, lane="build", target="issue-16", branch=None, job="issue-16-"+"d"*32)})
+            owner=self.pr.author, lane="build", target="issue-16",
+            branch="factory/issue-16-"+"d"*32, job="issue-16-"+"d"*32)})
 
     def test_root_change_after_worker_started_cannot_post(self):
         root = ReviewThreadComment("PRRC_xxxx", 123, "K0V4C", "Required question: why?", "2026-12-12")
@@ -359,8 +365,10 @@ class HostRecoveryTests(unittest.TestCase):
                                    linked_issue_authors={16: self.pr.author}, comments=(q,), review_decision="APPROVED",
                                    body=self.pr.body + f"\n<!-- erwin-claim:{sha} -->")
         status = dict(stage="merging", branch=branch, worktree=str(route), claim=dict(sha=sha), pr_number=104)
-        claim = dict(sha=sha, owner=dict(job=job, owner="worker"),
-                     local=[dict(job=job, sha=sha, phase="acquired", owner="worker")])
+        rev, admission = self.fx.shared.read("issue-16")
+        self.fx.shared.cas("issue-16", rev, dict(admission, run="A"))
+        claim = dict(sha=sha, owner=dict(job=job, owner="worker", head=branch, run="A"),
+                     local=[dict(job=job, sha=sha, phase="acquired", owner="worker", run="A", head=branch)])
 
         def service(name, command, *args):
             self.assertEqual(name, "job")
@@ -396,7 +404,7 @@ class HostRecoveryTests(unittest.TestCase):
                        head=dict(ref=self.pr.head_ref, sha=self.pr.head_sha))
             with patch.object(adapter, "api", return_value=row) as api, self.assertRaises(WriteBlockedError):
                 adapter.merge_pr(104, self.pr.head_sha)
-            api.assert_called_once_with("pulls/104")
+            api.assert_not_called()
 
     def test_real_reader_to_checkout_proof_and_specialist_routing(self):
         pr = self.pr
@@ -610,13 +618,18 @@ class HostRecoveryTests(unittest.TestCase):
     def test_quota_before_merge_releases_only_the_unattempted_landing(self):
         request = self.request()
         self.h.complete(request, self.results(request))
-        with patch.object(self.h.gh, "_consume_request", side_effect=TickBudgetExhaustedError("no PUT budget")):
-            self.h.tick(self.pr.author, freed=True)
+        # Exercise the pinned fake rather than pretending the REST adapter can pin a base.
+        self.fx.proof = self.adapter().proof
+        with patch.object(self.fx, "merge_pr", side_effect=host.WriteNotSent("no PUT budget")) as send:
+            result = self.fx.coordinator(self.pr.author).tick(freed=True)
+            send.assert_called_once_with(104, sha=self.pr.head_sha)
+            self.assertEqual(result["deferred"], "read_budget")
         self.assertEqual([call[0] for call in self.h.calls], ["POST"])
         self.assertIsNone(self.fx.shared.read("pr-104")[1]["merge_intent"])
         self.assertFalse(self.fx.shared.read("capacity")[1])
-        self.h.tick(self.pr.author)
-        self.assertEqual([call[0] for call in self.h.calls], ["POST", "GET", "PUT", "GET"])
+        self.fx.coordinator(self.pr.author).tick()
+        self.assertEqual(self.fx.events, ["APPROVE", "merge"])
+        self.assertFalse(self.fx.shared.read("capacity")[1])
 
     def test_failed_rework_preserves_clean_but_unpublished_commit(self):
         q = CommentRecord("IC_review", 2, "K0V4C", "Why?", "2026-12-13")

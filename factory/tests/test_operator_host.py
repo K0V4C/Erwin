@@ -190,9 +190,9 @@ class HostTests(unittest.TestCase):
         self.assertFalse(Path(request["path"]).exists())
         self.assertEqual(self.calls[0][2]["commit_id"], self.fx.pr.head_sha)
         self.assertEqual(self.calls[0][2]["event"], "APPROVE")
-        self.tick(self.fx.pr.author)
-        self.assertEqual([r[0] for r in self.calls], ["POST", "GET", "PUT", "GET"])
-        self.assertEqual(self.calls[2][2]["sha"], self.fx.pr.head_sha)
+        actions = self.tick(self.fx.pr.author)
+        self.assertIn("base-pinned", actions[0]["blocked"])
+        self.assertEqual([r[0] for r in self.calls], ["POST"])
         self.assertFalse(self.fx.shared.read("capacity")[1])
 
     def test_fix_handoff_replies_once_after_interruption(self):

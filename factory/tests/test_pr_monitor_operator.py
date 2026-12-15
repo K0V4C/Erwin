@@ -116,6 +116,41 @@ class OperatorInvocationTests(unittest.TestCase):
             self.invoke()
         self.assertFalse(self.calls)
 
+    def test_deadline_crossed_in_spec_gate_never_starts_build(self):
+        stages = []
+        ticket = dict(deadline_at=int(time.time()) + 60)
+
+        def gate(stage, item):
+            stages.append(stage)
+            if stage == "spec_gate":
+                item["deadline_at"] = int(time.time()) - 1
+            return True
+
+        with self.assertRaisesRegex(RuntimeError, "Expired"):
+            self.code["continue_ticket"](self.repo, ticket, gate, operator=True)
+        self.assertEqual(stages, ["intake", "route", "worktree", "spec", "spec_gate"])
+
+    def test_rework_uses_legal_transition_or_explicit_owner_gate(self):
+        for stage in ("validate", "critic", "review", "approve", "merging"):
+            ticket = dict(job_id="existing", number=104, issue=16, path="tree", branch="factory/existing", claim_sha="c"*40,
+                          run="r", stage=stage, checkpoint="now", deadline_at=int(time.time()) + 60)
+            calls = []
+            def factory(repo, name, verb, job, *args):
+                self.assertEqual(job, "existing")
+                if verb == "status":
+                    return dict(id=job, issue=16, worktree="tree", branch=ticket["branch"], pr_number=104,
+                                stage=stage, history=[dict(at="now")],
+                                claim=dict(sha=ticket["claim_sha"], run="r"))
+                if verb == "merge-status":
+                    return "open"
+                self.assertEqual((name, verb), ("job", "transition"))
+                calls.append(args[0])
+            with self.subTest(stage=stage), patch.dict(self.code, factory=factory):
+                self.code["rework_ticket"](self.repo, ticket, lambda name, _: calls.append(name) is None)
+                expected = (["needs-human", "operator_rework_required"] if stage in ("approve", "merging")
+                            else ["build", "operator_rework", "validate", "critic", "reviews", "approval", "operator_return"])
+                self.assertEqual(calls, expected)
+
     def test_relative_path_and_budget_reached_by_worker_still_complete(self):
         def spend(stage, item=None):
             if stage == "operator_wait":

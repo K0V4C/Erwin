@@ -19,7 +19,8 @@ from factory.operator.github_client import (CanonicalReadError, CommentRecord, C
                                             IssueRecord, ReviewRecord, ReviewThreadComment,
                                             ReviewThreadRecord, TickBudgetExhaustedError)
 from factory.operator.state import Conflict
-from factory.operator.writer import CORE, TERRA, WriteBlockedError
+from factory.operator.host import WorkerFailed
+from factory.operator.writer import CORE, TERRA, WriteBlockedError, detached
 from factory.tests.test_operator_claims_and_gates import git
 from factory.tests.test_operator_observer import _FakeReadClient, _make_pr
 
@@ -43,8 +44,34 @@ class Shared:
         return self.version
 
 
+class OfflineForeman(OperatorCoordinator):
+    """Drive a single delivery through separate custody and completion commands."""
+
+    def tick(self, **options):
+        result = super().tick(**options)
+        if not isinstance(self.effects, CoordinatorTests) or options.get("completion"):
+            return result
+        for request in result.get("planned_actions", []):
+            if request["lane"] != "handoff":
+                continue
+            token = request["token"]
+            self.effects.assertEqual(self.journal.get("intent:" + token)["stage"], "waiting")
+            self.effects.assertTrue(super().tick(acknowledge=token)["accepted"])
+            # Follow-up discovery is a separate input in these single-pass tests.
+            with patch.object(self.reads, "list_open_prs", return_value=[]), \
+                    patch.object(self.reads, "list_open_issues", return_value=[]):
+                try:
+                    super().tick(completion=token)
+                except TimeoutError:
+                    super().tick(completion=token)
+                except (WorkerFailed, Conflict, KeyError, ValueError):
+                    self.effects.assertNotIn(token, self.shared.read("capacity")[1])
+        return result
+
+
 class CoordinatorTests(unittest.TestCase):
     owner_only = True
+    supports_unclaimed_landing = True  # Atomic simulated landing, never the REST adapter.
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=Path.home() if os.name == "nt" else None)
@@ -70,6 +97,7 @@ class CoordinatorTests(unittest.TestCase):
         self.shared, self.claims = Shared(), {}
         self.time = datetime(2026, 12, 14, tzinfo=timezone.utc)
         self.calls, self.events, self.flags = [], [], []
+        self.checkouts = {}
         self.db = self.root / "usage.sqlite3"
         with closing(sqlite3.connect(self.db)) as db:
             db.execute("CREATE TABLE sessions(id)")
@@ -87,9 +115,34 @@ class CoordinatorTests(unittest.TestCase):
         peer = "TeodorDjelic" if actor == "K0V4C" else "K0V4C"
         cfg = OperatorConfig(repo_root=self.root, state_dir=self.root / actor, mode=mode,
                              enabled=mode == "live", operator=actor, peer=peer)
-        return OperatorCoordinator(cfg, self.gh, lambda: self.claims, shared=self.shared,
-                                   effects=self, clock=lambda: self.time, raw=self.raw,
-                                   summary=lambda: self.summary, rng=random.Random(1))
+        return OfflineForeman(cfg, self.gh, lambda: self.claims, shared=self.shared,
+                              effects=self, clock=lambda: self.time, raw=self.raw,
+                              summary=lambda: self.summary, rng=random.Random(1))
+
+    def prepare(self, token, pr, route):
+        if route is not None:
+            return dict(path=str(route), temporary=False)
+        checkout = detached(self.root, pr)
+        path = checkout.__enter__()
+        self.checkouts[token] = checkout
+        self.addCleanup(self.close_checkout, token)
+        return dict(path=str(path), temporary=True)
+
+    def close_checkout(self, token):
+        checkout = self.checkouts.pop(token, None)
+        if checkout:
+            checkout.__exit__(None, None, None)
+
+    def cleanup(self, request, **kwargs):
+        self.close_checkout(request["token"])
+
+    def completion(self, request):
+        try:
+            return {slot: self.worker(request["token"], slot, model, request["skills"].get(slot),
+                                      path=Path(request["path"]), pin=request["pin"], targets=request["targets"])
+                    for slot, model in request["slots"].items()}
+        except TimeoutError as exc:
+            raise WorkerFailed("verified failed exit") from exc
 
     def proof(self, pr):
         return dict(pin=gates.pin(pr), risk_classify=True, checks=True, test_diff=True,
@@ -136,8 +189,10 @@ class CoordinatorTests(unittest.TestCase):
             raise TimeoutError()
 
     def merge_pr(self, n, sha):
-        self.events.append("merge")
+        marker = self.shared.read(f"pr-{n}")[1]["merge_intent"]
+        self.assertEqual(marker["pin"], gates.pin(self.gh.prs[n]))
         self.assertEqual(sha, self.pr.head_sha)
+        self.events.append("merge")
         self.gh.prs[n] = replace(self.gh.prs[n], merged=True, merge_commit_sha="a"*40, state="MERGED")
         if self.interrupt:
             raise TimeoutError()
@@ -163,6 +218,9 @@ class CoordinatorTests(unittest.TestCase):
     def build_finished(self, event):
         return any(event["issue"] in pr.linked_issue_numbers and pr.review_decision == "APPROVED"
                    for pr in self.gh.prs.values())
+
+    def pause_proof(self, token, event):
+        return None
 
     def release_claim(self, issue, sha, number, reviewed):
         self.assertEqual(number, self.pr.number)
@@ -576,7 +634,13 @@ class CoordinatorTests(unittest.TestCase):
                 raise InterruptedError("process stopped before reservation cleanup")
             run(intent, status)
 
-        self.fail = True
+        self.gh.prs.clear()
+        self.gh.issues[16] = IssueRecord(16, "Guard", self.pr.author, "OPEN", (), self.time.isoformat())
+        def interrupted_guard(guard, intake):
+            guard()
+            self.calls.append("guard")
+            raise TimeoutError()
+        self.scan = interrupted_guard
         with patch.object(c, "finish", side_effect=crash), self.assertRaises(InterruptedError):
             c.tick()
         token = next(iter(self.shared.read("capacity")[1]))

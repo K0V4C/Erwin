@@ -92,14 +92,15 @@ class GitRefSharedStateStore:
 
 def matching_admission(store, issue, sha, branch):
     _, admission = store.read(f"issue-{issue}")
-    if not admission or admission.get("claim_sha") != sha or branch != "factory/" + admission["job"]:
+    if (not admission or admission.get("claim_sha") != sha or not admission.get("run")
+            or not admission.get("job") or branch != "factory/" + admission["job"]):
         return None
     return admission
 
 
 def claim_matches(admission, branch, claim):
-    return (claim.get("head") == branch and claim.get("job") == admission["job"]
-            and claim.get("run") == admission["run"])
+    return (isinstance(claim, dict) and claim.get("head") == branch and claim.get("job") == admission["job"]
+            and bool(claim.get("run")) and claim["run"] == admission.get("run"))
 
 
 class SharedSnapshots:
@@ -173,12 +174,14 @@ class Journal:
             else:
                 db.execute("INSERT OR REPLACE INTO entries VALUES (?,?)", (key, json.dumps(value)))
 
+    def acknowledge(self, token):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            added = db.execute("INSERT OR IGNORE INTO entries VALUES (?, 'true')", ("ack:" + token,))
+            db.execute("DELETE FROM entries WHERE key=?", ("delivery:" + token,))
+            return added.rowcount == 1
+
     def pending(self):
         with closing(self.connect()) as db:
             return [(k, json.loads(v)) for k, v in db.execute(
                 "SELECT key,value FROM entries WHERE key LIKE 'intent:%'")]
-
-    def deliveries(self):
-        with closing(self.connect()) as db:
-            return [json.loads(row[0]) for row in db.execute(
-                "SELECT value FROM entries WHERE key LIKE 'delivery:%' ORDER BY rowid")]
