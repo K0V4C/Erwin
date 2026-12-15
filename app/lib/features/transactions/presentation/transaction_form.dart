@@ -155,6 +155,9 @@ class _TransactionFormState extends State<_TransactionForm> {
             ),
             TextFormField(
               initialValue: amount,
+              // Single-line fields strip LF before formatters, joining pasted digits.
+              minLines: 1,
+              maxLines: 2,
               inputFormatters: [limit('amount', Transaction.amountLimit)],
               forceErrorText: limits['amount'],
               enabled: !saving,
@@ -165,7 +168,8 @@ class _TransactionFormState extends State<_TransactionForm> {
               keyboardType: TextInputType.text,
               onChanged: (value) => amount = value,
               validator: (_) =>
-                  Transaction.parseAmount(amount, currency) == null
+                  amount.contains(RegExp(r'[\r\n\u0085\u2028\u2029]')) ||
+                      Transaction.parseAmount(amount, currency) == null
                   ? 'Enter a positive ${currency.code} amount (${currency.minorUnitDigits == 0 ? 'whole amounts only' : 'use . and up to ${currency.minorUnitDigits} decimal places'}) within range.'
                   : null,
             ),

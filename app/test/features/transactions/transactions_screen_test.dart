@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:erwin/app.dart';
 import 'package:erwin/core/domain/domain.dart';
@@ -119,15 +120,94 @@ void main() {
       expect(find.byType(ErwinMasterDetailPane), findsOneWidget);
       await tester.tap(find.text('Market basket'));
       await tester.pumpAndSettle();
-      await tap(tester, find.text('Title').first);
+      final filters = find.byTooltip('Filters');
+      expect(filters.hitTestable(), findsOneWidget);
+      final position = tester.getCenter(filters);
+      await tester.tap(filters);
+      await tester.pumpAndSettle();
+      await tap(tester, find.text('Cancel'));
+      await tester.tap(find.text('Title').first);
+      await tester.pumpAndSettle();
       expect(
         tester.getTopLeft(find.text('Bookshop')).dy,
         lessThan(tester.getTopLeft(find.text('City rail')).dy),
       );
       expect(find.text('Fresh produce for the weekend.'), findsOneWidget);
+      final scrollbar = find.byWidgetPredicate(
+        (w) =>
+            w is Scrollbar &&
+            w.thumbVisibility == true &&
+            w.interactive == true,
+      );
+      final track = tester.getRect(scrollbar);
+      final horizontal = tester.widget<Scrollbar>(scrollbar).controller!;
+      await tester.dragFrom(
+        Offset(track.center.dx, track.bottom - 4),
+        Offset(track.width * .6, 0),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      expect(horizontal.offset, greaterThan(0));
+      expect(tester.getCenter(filters), position);
+      expect(filters.hitTestable(), findsOneWidget);
+      final amount = find.text('Amount').hitTestable();
+      expect(amount, findsOneWidget);
+      await tester.tap(amount);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(find.text('EUR 6.20')).dy,
+        lessThan(tester.getTopLeft(find.text('EUR 12.40')).dy),
+      );
+      await tester.tap(amount);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(find.text('EUR 850.00')).dy,
+        lessThan(tester.getTopLeft(find.text('EUR 150.00')).dy),
+      );
+      expect(find.text('Fresh produce for the weekend.'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
+  testWidgets('desktop Search preserves Undo and failed restore Retry', (
+    tester,
+  ) async {
+    viewport(tester, true);
+    final backend = TestBackend();
+    final storage = AppStorage(store: LocalStore(backend: backend));
+    await storage.open();
+    addTearDown(storage.close);
+    final repo = TransactionRepository(storage);
+    final original = Transaction(
+      id: EntityId.generate(),
+      type: TransactionType.expense,
+      amount: const Money.fromMinorUnits(357, CurrencyCode.eur),
+      date: LocalDate(2024, 2, 29),
+      title: 'Rail ticket',
+      category: 'Travel',
+      notes: 'Return',
+      goalId: EntityId.generate(),
+      createdAt: DateTime.utc(2024),
+      updatedAt: DateTime.utc(2025),
+    );
+    await repo.save(original);
+    await tester.pumpWidget(ErwinApp(storage: storage));
+    await tester.pumpAndSettle();
+    await tap(tester, find.text(original.title));
+    await tap(tester, find.text('Delete'));
+    await tap(tester, find.text('Delete').last);
+    expect(await repo.getAll(), isEmpty);
+    final search = find.byKey(ErwinNavigationShell.desktopSearchKey);
+    await tap(tester, search);
+    expect(find.text('Undo').hitTestable(), findsOneWidget);
+    backend.failWrite = true;
+    await tap(tester, find.text('Undo'));
+    await tap(tester, search);
+    expect(find.text('Retry').hitTestable(), findsOneWidget);
+    backend.failWrite = false;
+    await tap(tester, find.text('Retry'));
+    const codec = TransactionCodec();
+    expect(codec.toJson((await repo.getAll()).single), codec.toJson(original));
+  });
   testWidgets(
     'corrupt rows block quick add; changing scope never rewrites or closes the old store',
     (tester) async {
@@ -163,6 +243,33 @@ void main() {
           : ErwinNavigationShell.mobileQuickAddKey,
     );
     group(desktop ? 'desktop' : 'mobile', () {
+      testWidgets('multiline pasted amount cannot silently join digits', (
+        tester,
+      ) async {
+        viewport(tester, desktop);
+        final backend = TestBackend();
+        final storage = AppStorage(store: LocalStore(backend: backend));
+        await storage.open();
+        addTearDown(storage.close);
+        final repo = TransactionRepository(storage);
+        await tester.pumpWidget(ErwinApp(storage: storage));
+        await tester.pumpAndSettle();
+        await tap(tester, add);
+        await enter(tester, 'Title', 'Lunch');
+        await enter(tester, 'Category', 'Dining');
+        final writes = backend.writes;
+        for (final raw in ['12\n34', '12\r\n34', '12\n']) {
+          await enter(tester, 'Amount', raw);
+          await tap(tester, find.text('Save'));
+          expect(backend.writes, writes);
+          expect(await repo.getAll(), isEmpty);
+          expect(find.textContaining('positive EUR'), findsOneWidget);
+        }
+        await enter(tester, 'Amount', '12.34');
+        await tap(tester, find.text('Save'));
+        expect(backend.writes, writes + 1);
+        expect((await repo.getAll()).single.amount.minorUnits, 1234);
+      });
       testWidgets('Undo restores only the latest consecutive deletion', (
         tester,
       ) async {

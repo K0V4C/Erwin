@@ -84,6 +84,14 @@ class _WorkspaceState extends State<_Workspace> {
     destinationBuilders: {
       ErwinDestination.home: (_) => TransactionsScreen(controller),
     },
+    // Queue informational feedback behind any active Undo or Retry.
+    onSearchPressed: () => ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Search across accounts, budgets, and holdings is ready to connect.',
+        ),
+      ),
+    ),
     onQuickAddPressed: () {
       if (controller.canWrite) {
         unawaited(showTransactionForm(context, controller));

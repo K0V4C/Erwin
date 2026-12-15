@@ -17,6 +17,7 @@ class TransactionsScreen extends StatefulWidget {
 }
 
 class _TransactionsScreenState extends State<TransactionsScreen> {
+  final tableScroll = ScrollController();
   TransactionFilter filter = const TransactionFilter();
   TransactionSort sort = TransactionSort.date;
   bool ascending = false;
@@ -31,6 +32,7 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
 
   @override
   void dispose() {
+    tableScroll.dispose();
     controller.removeListener(refresh);
     super.dispose();
   }
@@ -114,32 +116,32 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
             ],
           );
         }
+        final controls = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            toolbar,
+            if (active)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  icon: const Icon(Icons.close),
+                  label: Text(
+                    'Clear filters · ${rows.length} ${rows.length == 1 ? 'result' : 'results'}',
+                  ),
+                  onPressed: () =>
+                      setState(() => filter = const TransactionFilter()),
+                ),
+              ),
+            SizedBox(height: tokens.spacingSm),
+          ],
+        );
         final master = ListView.builder(
           primary: false,
-          padding: EdgeInsets.zero,
+          padding: EdgeInsets.only(bottom: wide ? tokens.spacingMd : 0),
           itemCount: rows.length + 1,
           itemBuilder: (context, index) {
             if (index == 0) {
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  toolbar,
-                  if (active)
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton.icon(
-                        icon: const Icon(Icons.close),
-                        label: Text(
-                          'Clear filters · ${rows.length} ${rows.length == 1 ? 'result' : 'results'}',
-                        ),
-                        onPressed: () =>
-                            setState(() => filter = const TransactionFilter()),
-                      ),
-                    ),
-                  SizedBox(height: tokens.spacingSm),
-                  if (wide) tableHeader(context),
-                ],
-              );
+              return wide ? tableHeader(context) : controls;
             }
             final row = rows[index - 1];
             if (wide) return tableRow(context, row);
@@ -163,17 +165,11 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
               : ErwinMasterDetailPane(
                   masterFlex: 7,
                   detailFlex: 3,
-                  master: LayoutBuilder(
-                    builder: (context, bounds) {
-                      final textSize = theme.textTheme.bodyMedium!.fontSize!;
-                      final minWidth =
-                          MediaQuery.textScalerOf(context).scale(textSize) * 36;
-                      if (bounds.maxWidth >= minWidth) return master;
-                      return SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: SizedBox(width: minWidth, child: master),
-                      );
-                    },
+                  master: Column(
+                    children: [
+                      controls,
+                      Expanded(child: scrollableTable(master)),
+                    ],
                   ),
                   detail: current == null
                       ? null
@@ -186,6 +182,31 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
       },
     );
   }
+
+  Widget scrollableTable(Widget table) => LayoutBuilder(
+    builder: (context, bounds) {
+      const tableWidthInEms = 36;
+      final textSize = Theme.of(context).textTheme.bodyMedium!.fontSize!;
+      final minWidth =
+          MediaQuery.textScalerOf(context).scale(textSize) * tableWidthInEms;
+      if (bounds.maxWidth >= minWidth) return table;
+      return Scrollbar(
+        controller: tableScroll,
+        thumbVisibility: true,
+        trackVisibility: true,
+        thickness: ErwinTokens.of(context).spacingSm,
+        interactive: true,
+        child: ScrollConfiguration(
+          behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+          child: SingleChildScrollView(
+            controller: tableScroll,
+            scrollDirection: Axis.horizontal,
+            child: SizedBox(width: minWidth, child: table),
+          ),
+        ),
+      );
+    },
+  );
 
   Widget mobileRow(
     BuildContext context,
@@ -468,6 +489,7 @@ class _Details extends StatelessWidget {
     bool retry = false,
   }) {
     messenger
+      ..clearSnackBars()
       ..removeCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
