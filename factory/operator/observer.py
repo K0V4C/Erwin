@@ -67,8 +67,8 @@ REQUIRED_COST_DIMENSIONS = (
     "CI / Runners",
     "AI Factory Spend",
 )
-_COST_SECTION_HEADING_RE = re.compile(r"(?im)^##[ \t]+Cost Impact[ \t]*$")
-_NEXT_H1_OR_H2_RE = re.compile(r"(?m)^#{1,2}[ \t]+")
+_COST_SECTION_HEADING_RE = re.compile(r"(?im)^ {0,3}##[ \t]+Cost Impact[ \t]*$")
+_NEXT_H1_OR_H2_RE = re.compile(r"(?m)^ {0,3}#{1,2}(?:[ \t]+|$)")
 _VALID_TARGET_KINDS = frozenset({"pr", "issue", "commit"})
 
 

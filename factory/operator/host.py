@@ -12,6 +12,7 @@ from .config import normalize_owner
 from .gates import pin
 from .github_client import TickBudgetExhaustedError
 from .receiver import read_private_secret_file
+from .state import claim_matches, matching_admission
 from .writer import WriteBlockedError, detached
 
 
@@ -171,12 +172,10 @@ class OwnerHost:
         return "abandoned"
 
     def verify_claim(self, issue, sha, branch):
-        _, admission = self.shared.read(f"issue-{issue}")
-        if not admission or admission.get("claim_sha") != sha:
+        admission = matching_admission(self.shared, issue, sha, branch)
+        if not admission:
             return None
         job = admission["job"]
-        if branch != "factory/" + job:
-            return None
         owner = normalize_owner(admission["writer_owner"])
         if owner == self.me:
             if not self.local_claim(issue, sha, job):
@@ -184,8 +183,7 @@ class OwnerHost:
             self.jobs[branch] = job
         else:
             status = self.script("job", "claim-status", str(issue))
-            if (status["sha"] != sha or status["owner"]["job"] != job
-                    or status["owner"]["head"] != branch or status["owner"]["run"] != admission["run"]):
+            if status["sha"] != sha or not claim_matches(admission, branch, status["owner"]):
                 return None
         return owner
 

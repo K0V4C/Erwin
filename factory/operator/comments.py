@@ -25,7 +25,8 @@ _BLOCKQUOTE_OPEN_RE = re.compile(r"^ {0,3}>")
 _INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _PARA_BREAK_RE = re.compile(r"(\n[ \t]*\n)")
-_HTML_OR_PARA_BREAK_RE = re.compile(r"(\n[ \t]*\n|^ {0,3}<!--.*?-->)", re.MULTILINE | re.DOTALL)
+# Split before a possible HTML block or ATX heading, even when the block runs to EOF.
+_BLOCK_BREAK_RE = re.compile(r"(\n[ \t]*\n|\n(?= {0,3}(?:<[!?/A-Za-z]|#{1,6}(?:[ \t]|\n|$))))")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _RAW_HTML_OPEN = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[\s>]|$)", re.I)
 _HTML_BLOCK_TAG = re.compile(
@@ -91,10 +92,8 @@ def strip_non_authoritative_markdown(
 ) -> str:
     """Normalize CRLF and strip fences (incl. list-item fences), HTML comments, blockquotes, indented code, and code spans."""
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
-    # A block comment interrupts a paragraph before backticks can pair across it.
-    # Leave the block intact for the fence and comment handling below.
+    boundaries = _BLOCK_BREAK_RE if strip_html_comments else _PARA_BREAK_RE
     if "`" in normalized and "<" in normalized:
-        boundaries = _HTML_OR_PARA_BREAK_RE if strip_html_comments else _PARA_BREAK_RE
         normalized = "".join(
             _strip_paragraph_code_spans(part, protect_html=True) if i % 2 == 0 and "<" in part else part
             for i, part in enumerate(boundaries.split(normalized))
@@ -182,7 +181,7 @@ def strip_non_authoritative_markdown(
     joined = "\n".join(kept_lines)
     if not strip_code_spans:
         return joined
-    parts = _PARA_BREAK_RE.split(joined)
+    parts = boundaries.split(joined)
     return "".join(
         part if i % 2 == 1 else _strip_paragraph_code_spans(part, keep_single_line=keep_single_line)
         for i, part in enumerate(parts)

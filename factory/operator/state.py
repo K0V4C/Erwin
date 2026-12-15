@@ -90,6 +90,18 @@ class GitRefSharedStateStore:
         return oid
 
 
+def matching_admission(store, issue, sha, branch):
+    _, admission = store.read(f"issue-{issue}")
+    if not admission or admission.get("claim_sha") != sha or branch != "factory/" + admission["job"]:
+        return None
+    return admission
+
+
+def claim_matches(admission, branch, claim):
+    return (claim.get("head") == branch and claim.get("job") == admission["job"]
+            and claim.get("run") == admission["run"])
+
+
 class SharedSnapshots:
     """Shadow reads metadata commits by exact OID, without fetching into the writer's Git store."""
 
@@ -119,13 +131,12 @@ class SharedSnapshots:
         return row[0], self.commit(row[0])
 
     def verify_claim(self, issue, sha, branch):
-        _, admission = self.read(f"issue-{issue}")
-        if not admission or admission.get("claim_sha") != sha:
+        admission = matching_admission(self, issue, sha, branch)
+        if not admission:
             return None
         claim = self.commit(sha)
         if (claim.get("repo") == self.cfg.repo and claim.get("issue") == issue
-                and claim.get("head") == branch == "factory/" + admission["job"]
-                and claim.get("job") == admission["job"] and claim.get("run") == admission["run"]):
+                and claim_matches(admission, branch, claim)):
             return admission["writer_owner"]
         return None
 

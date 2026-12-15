@@ -1399,6 +1399,7 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         self.socket_timeout = socket_timeout
         self.max_requests = max_requests
         self.handled_requests = 0
+        self._reserved_requests = 0
         self.rejected_requests = 0
         self._rejected_rate_limit = max(1, int(rejected_rate_limit))
         self._rejected_window_seconds = float(rejected_window_seconds)
@@ -1506,10 +1507,18 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
                 self._active_handlers -= 1
                 self._active_cond.notify_all()
 
-    def record_success_request(self) -> int:
+    def reserve_success(self) -> bool:
         with self._req_lock:
-            self.handled_requests += 1
-            return self.handled_requests
+            if self.handled_requests + self._reserved_requests >= (self.max_requests or MAX_SERVE_REQUESTS):
+                return False
+            self._reserved_requests += 1
+            return True
+
+    def finish_success(self, completed: bool) -> None:
+        with self._req_lock:
+            self._reserved_requests -= 1
+            if completed:
+                self.handled_requests += 1
 
     def record_rejected_request(self) -> bool:
         """Track rejected traffic separately (never counts toward max_requests); returns True if rate-limited."""
@@ -1571,9 +1580,9 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
                 with self._req_lock:
                     count = self.handled_requests
                 if self._stopping or count >= (self.max_requests or MAX_SERVE_REQUESTS):
-                    return count
+                    break
                 if time.monotonic() >= deadline:
-                    return count
+                    break
                 self.handle_request()
         finally:
             with self._wake_cond:
@@ -1587,6 +1596,8 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
                     if rem <= 0:
                         break
                     self._active_cond.wait(timeout=rem)
+        with self._req_lock:
+            return self.handled_requests
 
 
 class _ReceiverHandler(BaseHTTPRequestHandler):
@@ -1634,7 +1645,7 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
-    def _send_json(self, status: int, body: dict[str, Any]) -> None:
+    def _send_json(self, status: int, body: dict[str, Any]) -> bool:
         encoded = json.dumps(body, sort_keys=True).encode("utf-8")
         try:
             self.send_response(status)
@@ -1643,8 +1654,24 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(encoded)
+            return True
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
+            return False
+
+    def _reserve_success(self) -> bool:
+        if self.server.reserve_success():
+            return True
+        self._send_json(503, {"status": "busy", "reason": "request_limit"})
+        return False
+
+    def _send_success(self, status: int, body: dict[str, Any]) -> None:
+        if not self._reserve_success():
+            return
+        sent = False
+        try:
+            sent = self._send_json(status, body)
+        finally:
+            self.server.finish_success(sent)
 
     def _reject(self, status: int, payload: dict[str, Any]) -> None:
         if self.server.record_rejected_request():
@@ -1720,8 +1747,7 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
 
         self._release_preparse()
         result = self.server.wait_for_wake(operator, after_seq, wait_seconds)
-        self._send_json(200, result)
-        self.server.record_success_request()
+        self._send_success(200, result)
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
@@ -1752,22 +1778,31 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
         )
         self._release_preparse()
         if status == 202:
-            self._send_json(202, payload)
-            self.server.record_success_request()
+            self._send_success(202, payload)
             return
         if status != 200 or envelope is None:
             self._reject(status, payload)
             return
 
+        if not self._reserve_success():
+            return
+        quota_error = None
+        committed = False
         try:
             outcome, enqueued = self.server.store.enqueue_delivery(
                 envelope,
                 self.server.operator_tokens.keys(),
             )
+            committed = True
         except StorageQuotaExceededError as exc:
-            self._send_json(507, {"status": "quota_exceeded", "reason": str(exc)})
-            return
+            quota_error = str(exc)
+        finally:
+            # A committed delivery consumes the slot even if its response is lost.
+            self.server.finish_success(committed)
 
+        if quota_error is not None:
+            self._send_json(507, {"status": "quota_exceeded", "reason": quota_error})
+            return
         if outcome == "accepted":
             self.server.notify_wakes()
         self._send_json(
@@ -1778,7 +1813,6 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
                 "enqueued": len(enqueued),
             },
         )
-        self.server.record_success_request()
 
 
 class _DeadlineSocketWrapper:
