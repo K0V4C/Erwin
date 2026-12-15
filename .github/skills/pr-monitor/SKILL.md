@@ -308,6 +308,12 @@ Enforce these bounds across every tick:
        return body + f"\n\n<!-- erwin:{nonce} -->"
 
    def report_pauses(repo, issues, claims, runner):
+       def unique_fields(pairs):
+           fields = dict(pairs)
+           if len(fields) != len(pairs):
+               raise ValueError
+           return fields
+
        root = repo/"factory/jobs"
        reports, candidates = [], {}
        owners = ["K0V4C", "TeodorDjelic"]
@@ -353,11 +359,21 @@ Enforce these bounds across every tick:
                report["reason"] = "issue ownership or external hold"
                issue, = [i for i in issues if type(i["number"]) is int and i["number"] == n]
                prior = flags.get(str(n), {})
-               artifacts = contents["intake.md"] + "\n" + contents["risk.json"]
                if (issue["author"] not in owners or any(prior.get(k) for k in ("external","labeled","owner_notified"))
-                       or job.get("external") or job.get("external_contributor")
-                       or {"suspicious","factory:needs-human","needs-human","factory:parked"} & set(issue["labels"])
-                       or re.search(r'external[-_ ]contribut|"external":\s*true', artifacts, re.I)):
+                       or {"suspicious","factory:needs-human","needs-human","factory:parked"} & set(issue["labels"])):
+                   continue
+               # A repeated key must not hide an earlier warning behind a final false.
+               json.loads(contents["job.json"], object_pairs_hook=unique_fields)
+               risk = json.loads(contents["risk.json"] or "{}", object_pairs_hook=unique_fields)
+               keys = ("external", "external_contributor")
+               if not isinstance(risk, dict) or any(data.get(k, False) is not False for data in (job, risk) for k in keys):
+                   continue
+               intake = re.sub(r'\b(?:the external contributor rule does not trigger|'
+                               r'not an external contributor, so no external-contributor escalation)\b',
+                               ' ', contents["intake.md"], flags=re.I)
+               warning = r'external[-_ ]contribut|"external"\s*:\s*true'
+               risk_text = json.dumps({k:v for k,v in risk.items() if k not in keys}).replace(r'\"', '"')
+               if re.search(warning, intake, re.I) or re.search(warning, risk_text, re.I):
                    continue
                report["reason"] = "current pause or request unverifiable"
                entry = job["history"][-1]

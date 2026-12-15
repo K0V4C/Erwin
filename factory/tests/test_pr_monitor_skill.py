@@ -426,6 +426,87 @@ class PrMonitorSkillTests(unittest.TestCase):
         self.assertEqual(failed.stdout, "")
         self.assertIn('"status": "unknown"', failed.stderr)
 
+    def spec_results(self, fixture):
+        result, calls = self._run_snapshot(fixture)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reports = [r["spec_status"] for r in map(json.loads, result.stderr.splitlines()) if "spec_status" in r]
+        return {r["issue"]: (r["status"], r["reason"]) for r in reports}, [
+            c["args"] for c in calls if c["args"][:2] == ["api", "graphql"]
+        ]
+
+    def test_spec_status_denials(self):
+        fixture = self.spec_fixture()
+        jobs = self.work_dir/"factory/jobs"
+        for n, note in [(105, "the External Contributor Rule does not trigger"),
+                        (110, "not an external contributor, so no external-contributor escalation")]:
+            pause(self.work_dir, fixture, n)
+            directory = next(jobs.glob(f"issue-{n}-*"))
+            (directory/"intake.md").write_text(note)
+        reports, queries = self.spec_results(fixture)
+        for n in (105, 110):
+            with self.subTest(issue=n):
+                self.assertEqual(reports[n], ("approved", "owner approval by label"))
+        self.assertEqual(len(queries), 1)
+        self.assertEqual([arg for arg in queries[0] if arg.startswith("n")], ["n105=105", "n110=110"])
+
+    def test_spec_status_denial_preserves_verification(self):
+        fixture = self.spec_fixture()
+        node = pause(self.work_dir, fixture)
+        directory = self.work_dir/"factory/jobs"/JOB
+        (directory/"intake.md").write_text("The external contributor rule does NOT trigger.")
+        (directory/"risk.json").write_text('{"external_contributor":false}')
+        events = node["timelineItems"]["nodes"]
+        events.pop()
+        fixture["issues"][0]["labels"].clear()
+        reports, queries = self.spec_results(fixture)
+        self.assertEqual(reports[90], ("awaiting_owner", "current request without a decision"))
+        self.assertEqual(len(queries), 1)
+        events[0]["lastEditedAt"] = events[0]["createdAt"]
+        reports, queries = self.spec_results(fixture)
+        self.assertEqual(reports[90], ("unknown", "edited or unverifiable comment"))
+        self.assertEqual(len(queries), 1)
+        fixture["remote_claims"].clear()
+        self.assertEqual(self.spec_results(fixture), ({90: ("unknown", "claim or configuration unverifiable")}, []))
+
+    def test_spec_status_external_holds(self):
+        fixture = self.spec_fixture()
+        jobs = self.work_dir/"factory/jobs"
+        denial = "the External Contributor Rule does not trigger"
+        cases = [
+            ("External contributor risk", {}, ""),
+            ('"external": true', {}, ""),
+            (denial + "; external-contributor warning", {}, ""),
+            (denial, {"external_contributor": True}, ""),
+            (denial, {}, '{"external": true}'),
+            (denial, {}, '{"external_contributor":true,"external_contributor":false}'),
+            (denial, {}, json.dumps({"note": '"external": true'})),
+            (denial, {"external": False}, '{"external_contributor":true}'),
+            ("external_contributor unclear", {"external": False}, ""),
+            (denial, {}, '{"external_contributor": false, "note":"external contributor"}'),
+            ("", {"external": 0}, ""),
+            ("", {"external_contributor": None}, ""),
+            ("", {}, '{"external":"false"}'),
+            ("", {}, '{"external":'),
+            ("", {}, '[]'),
+        ]
+        for n, (note, flags, risk) in enumerate(cases, 101):
+            pause(self.work_dir, fixture, n)
+            directory = next(jobs.glob(f"issue-{n}-*"))
+            (directory/"intake.md").write_text(note)
+            (directory/"risk.json").write_text(risk)
+            path = directory/"job.json"
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), **flags)))
+        for n, change in enumerate(({"user": {}}, {"user": {"login":"other"}},
+                                    {"labels": [{"name":"suspicious"}]}, {}), 201):
+            pause(self.work_dir, fixture, n)
+            fixture["issues"][-1].update(change)
+        (jobs/"pr-monitor").mkdir()
+        (jobs/"pr-monitor/state.json").write_text('{"issues":{"204":{"owner_notified":true}}}')
+        reports, queries = self.spec_results(fixture)
+        self.assertEqual(reports, {i["number"]: ("unknown", "issue ownership or external hold")
+                                   for i in fixture["issues"]})
+        self.assertEqual(queries, [])
+
     def test_spec_status_read_budget(self):
         fixture = self.spec_fixture()
         self.assertEqual(len(self._run_snapshot(fixture)[1]), 3)
