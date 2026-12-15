@@ -1394,6 +1394,39 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             with self.assertRaises(CanonicalReadError):
                 read_remote_claims(REPO_ROOT, git_executable=str(stub_git_fail))
 
+    def test_inline_reply_order_cannot_resolve_a_tied_peer_edit(self):
+        cfg = OperatorConfig(mode="shadow", operator="TeodorDjelic", peer="K0V4C")
+        observer = ShadowObserver(cfg, github_client=_FakeReadClient(auth_login=cfg.operator))
+        start = "2026-12-14T10:00:00Z"
+        tied = "2026-12-14T10:00:01Z"
+        later = "2026-12-14T10:00:02Z"
+        for edited, replied, answered in ((tied, tied, False), (None, tied, True), (tied, later, True)):
+            with self.subTest(edited=edited, replied=replied):
+                thread = ReviewThreadRecord("PRRT_thread", False, False, "a.py", 1, (
+                    ReviewThreadComment("PRRC_A", 1, cfg.peer, "First?", start, last_edited_at=edited),
+                    ReviewThreadComment("PRRC_B", 2, cfg.peer, "Second?", tied),
+                    ReviewThreadComment("PRRC_reply", 3, cfg.operator, "Done", replied),
+                ))
+                pr = _make_pr(review_threads=(thread,))
+                target = reconcile_comment_targets(pr, cfg.operator).targets[0]
+                self.assertEqual(target.answered, answered)
+                obs, _, _ = observer._classify_pr(pr, {})
+                self.assertEqual(obs["unanswered_peer_count"], 0 if answered else 1)
+                self.assertEqual(obs["classification"] == "own_pr_feedback_pending", not answered)
+
+    def test_indented_comment_opener_is_code_not_a_hidden_disclosure(self):
+        self.assertTrue(parse_cost_impact("Example:\n\n    <!--\n\n" + PLAIN_COST_BODY).valid)
+        self.assertFalse(parse_cost_impact("<!--\n" + PLAIN_COST_BODY + "    -->\n").valid)
+        self.assertTrue(parse_cost_impact("<!--\n    -->\n" + PLAIN_COST_BODY).valid)
+
+    def test_block_comment_interrupts_backticks_before_inline_matching(self):
+        hidden = "Example `\n<!--\n`\n\n" + PLAIN_COST_BODY + "-->\n"
+        self.assertFalse(parse_cost_impact(hidden).valid)
+        self.assertTrue(parse_cost_impact(hidden + BOLD_COST_BODY).valid)
+        quoted = "Example `<!--`\n\n" + PLAIN_COST_BODY
+        self.assertTrue(parse_cost_impact(quoted).valid)
+        self.assertFalse(parse_cost_impact(quoted + "- Cost-Spike Risk: spike-risk\n").valid)
+
     def test_raw_html_blocks_cannot_supply_a_cost_disclosure(self):
         for opening, closing in (
             ("<div>", "</div>"), ("<DETAILS open>", "</DETAILS>"), ("  <table>", "</table>"),

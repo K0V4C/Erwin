@@ -31,6 +31,48 @@ class RecoveryTests(unittest.TestCase):
         self.addCleanup(self.fx.doCleanups)
         self.gh, self.shared, self.pr = self.fx.gh, self.fx.shared, self.fx.pr
 
+    def test_acknowledged_job_retains_shared_builder_capacity_until_handback(self):
+        self.gh.prs.clear()
+        self.gh.issues[16] = IssueRecord(16, "Report", self.pr.author, "OPEN", (), self.fx.time.isoformat())
+        tick = lambda **kw: self.fx.coordinator(self.pr.author).tick(**kw)
+        delivery, = [a for a in tick()["planned_actions"] if a["lane"] == "intake"]
+        self.assertTrue(tick(acknowledge=delivery["token"])["accepted"])
+        tick()
+        slots = self.shared.read("capacity")[1]
+        self.assertEqual(slots[delivery["token"]]["target"], "issue-16")
+        slots = gates.reserve(slots, "fix", dict(lane="fix", target="pr-2"))
+        self.assertIsNone(gates.reserve(slots, "another", dict(lane="fix", target="pr-3")))
+        self.assertIsNotNone(gates.reserve(slots, "peer", dict(lane="review", target="pr-4")))
+        with patch.object(self.fx, "build_finished", return_value=True):
+            tick()
+        self.assertFalse(self.shared.read("capacity")[1])
+
+    def test_scan_external_event_flagged_once_without_claim(self):
+        self.gh.prs.clear()
+        self.gh.issues[16] = IssueRecord(16, "Report", self.pr.author, "OPEN", (), self.fx.time.isoformat())
+        with patch.object(self.fx, "scan", side_effect=lambda guard, emit: emit(dict(event="external", issue=17))):
+            result = self.fx.coordinator().tick()
+            self.fx.coordinator().tick(freed=True)
+        self.assertEqual(self.fx.flags, [("issue-17", ["suspicious", "factory:needs-human"])])
+        self.assertIn("external", [a["lane"] for a in result["planned_actions"]])
+        self.assertFalse(self.fx.claims)
+
+    def test_thread_resolution_neither_accepts_nor_overrides_exact_peer_acceptance(self):
+        self.fx.coordinator().tick()
+        root = ReviewThreadComment("PRRC_root", 91, "K0V4C", "Required question: why?", "2026-12-12")
+        answer = ReviewThreadComment("PRRC_answer", 92, self.pr.author, "Local only.", "2026-12-13")
+        thread = ReviewThreadRecord("PRRT_thread", True, False, "a.dart", 1, (root, answer))
+        self.gh.prs[104] = replace(self.gh.prs[104], review_threads=(thread,))
+        self.fx.coordinator(self.pr.author).tick()
+        self.assertNotIn("merge", self.fx.events)
+        self.gh.prs[104] = replace(self.gh.prs[104], review_threads=(replace(thread, is_resolved=False),))
+        self.fx.time += timedelta(minutes=1)
+        self.fx.coordinator().tick(freed=True)
+        self.assertEqual(self.fx.events, ["APPROVE", "APPROVE"])
+        self.assertEqual(self.fx.calls[-1][0], "questions")
+        self.fx.coordinator(self.pr.author).tick(freed=True)
+        self.assertEqual(self.fx.events[-1], "merge")
+
     def test_sweep_waits_for_oldest_green_on_last_page(self):
         older = replace(self.pr.checks[0], completed_at="2026-12-09T01:00:00Z")
         self.gh.prs[105] = replace(self.pr, number=105, head_ref="older", checks=(older,))
@@ -69,7 +111,8 @@ class RecoveryTests(unittest.TestCase):
         issue = IssueRecord(16, "Report", self.pr.author, "OPEN", (), self.fx.time.isoformat())
         self.gh.prs.clear()
         self.gh.issues[16] = issue
-        self.fx.coordinator(self.pr.author).tick()
+        intake, = [a for a in self.fx.coordinator(self.pr.author).tick()["planned_actions"] if a["lane"] == "intake"]
+        self.assertTrue(self.fx.coordinator(self.pr.author).tick(acknowledge=intake["token"])["accepted"])
         self.gh.prs[104] = replace(self.pr, linked_issue_numbers=(16,), linked_issue_authors={16: issue.author},
                                     body=self.pr.body + f"\n<!-- erwin-claim:{self.fx.claims[16]} -->")
         self.fx.coordinator().tick()
@@ -108,7 +151,8 @@ class RecoveryTests(unittest.TestCase):
         with patch.object(self.fx, "scan", side_effect=AssertionError("duplicate intake scan")):
             actions = self.fx.coordinator(self.pr.author).tick()["planned_actions"]
         self.assertEqual([a["token"] for a in actions if a["lane"] == "intake"], [token])
-        self.assertFalse(self.shared.read("capacity")[1])
+        self.assertEqual(self.shared.read("capacity")[1], {token: dict(
+            owner=self.pr.author, lane="build", target="issue-16", branch=None, job="issue-16-"+"d"*32)})
 
     def test_root_change_after_worker_started_cannot_post(self):
         root = ReviewThreadComment("PRRC_xxxx", 123, "K0V4C", "Required question: why?", "2026-12-12")
@@ -292,6 +336,67 @@ class HostRecoveryTests(unittest.TestCase):
     def results(request):
         return {name: dict(slot=name, pin=request["pin"], model=model, verdict="PASS", cost_risk="none")
                 for name, model in request["slots"].items()}
+
+    def test_unacknowledged_expired_request_releases_without_launch(self):
+        request = self.request()
+        self.fx.time += timedelta(hours=2)
+        with patch.object(host.OwnerHost, "flag") as flag:
+            self.assertIn("expired", [a["lane"] for a in self.h.tick()])
+            flag.assert_called_once_with("pr-104", ["status:blocked"])
+        self.assertFalse(self.fx.shared.read("capacity")[1])
+        self.assertFalse(Path(request["path"]).exists())
+
+    def test_claimed_merging_writer_is_answer_only(self):
+        job, sha = "issue-16-" + "f"*32, "c"*40
+        branch = "factory/" + job
+        route = self.h.root / "claimed"
+        git(self.h.root, "worktree", "add", "-b", branch, str(route), self.pr.head_sha)
+        self.fx.claims[16] = sha
+        self.fx.shared.cas("issue-16", None, dict(job=job, writer_owner=self.pr.author, claim_sha=sha,
+                                                clock=gates.admission(int(self.fx.time.timestamp()), "medium")))
+        q = CommentRecord("IC_late", 23, "K0V4C", "Why?", "2026-12-12")
+        self.h.gh.prs[104] = replace(self.pr, head_ref=branch, linked_issue_numbers=(16,),
+                                   linked_issue_authors={16: self.pr.author}, comments=(q,), review_decision="APPROVED",
+                                   body=self.pr.body + f"\n<!-- erwin-claim:{sha} -->")
+        status = dict(stage="merging", branch=branch, worktree=str(route), claim=dict(sha=sha), pr_number=104)
+        claim = dict(sha=sha, owner=dict(job=job, owner="worker"),
+                     local=[dict(job=job, sha=sha, phase="acquired", owner="worker")])
+
+        def service(name, command, *args):
+            self.assertEqual(name, "job")
+            return {"status": status, "claim-status": claim}[command]
+
+        def offline(args, **kwargs):
+            if args[:2] == ["git", "symbolic-ref"]:
+                return self.h.original(args, **kwargs)
+            return self.h.offline(args, **kwargs)
+
+        with patch.object(host.OwnerHost, "script", side_effect=service), patch("subprocess.run", side_effect=offline):
+            request, = [a for a in self.h.tick(self.pr.author) if a["lane"] == "handoff"]
+            self.assertEqual(request["slots"], {"answer": "claude-haiku-5.5"})
+            self.assertEqual(request["path"], str(route))
+            self.assertFalse(request["temporary"])
+            with self.assertRaises(ValueError):
+                self.h.complete(request, {"answer": dict(sha="b"*40)})
+            self.assertFalse(self.h.calls)
+            self.fx.time += timedelta(minutes=5)
+            retry, = [a for a in self.h.tick(self.pr.author) if a["lane"] == "handoff"]
+            self.h.complete(retry, {"answer": dict(target=q.id, answer="Local only.")})
+        self.assertEqual(self.fx.events, ["reply"])
+        self.assertIn("**Next:** @K0V4C", self.h.calls[0][2]["body"])
+        self.assertTrue(route.is_dir())
+        self.assertEqual(git(route, "rev-parse", "HEAD"), self.pr.head_sha)
+
+    def test_unclaimed_adapter_rejects_last_moment_base_drift(self):
+        adapter = self.adapter()
+        adapter.proof(self.pr)
+        for key, value in (("ref", "other"), ("sha", "c"*40)):
+            base = {"ref": "main", "sha": self.pr.base_sha, key: value}
+            row = dict(number=104, state="open", merged=False, base=base,
+                       head=dict(ref=self.pr.head_ref, sha=self.pr.head_sha))
+            with patch.object(adapter, "api", return_value=row) as api, self.assertRaises(WriteBlockedError):
+                adapter.merge_pr(104, self.pr.head_sha)
+            api.assert_called_once_with("pulls/104")
 
     def test_real_reader_to_checkout_proof_and_specialist_routing(self):
         pr = self.pr
@@ -511,7 +616,7 @@ class HostRecoveryTests(unittest.TestCase):
         self.assertIsNone(self.fx.shared.read("pr-104")[1]["merge_intent"])
         self.assertFalse(self.fx.shared.read("capacity")[1])
         self.h.tick(self.pr.author)
-        self.assertEqual([call[0] for call in self.h.calls], ["POST", "PUT", "GET"])
+        self.assertEqual([call[0] for call in self.h.calls], ["POST", "GET", "PUT", "GET"])
 
     def test_failed_rework_preserves_clean_but_unpublished_commit(self):
         q = CommentRecord("IC_review", 2, "K0V4C", "Why?", "2026-12-13")

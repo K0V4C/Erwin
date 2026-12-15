@@ -22,7 +22,11 @@ class WriteBlockedError(RuntimeError):
 
 
 class BlockedEffects:
+    owner_only = False
+
     def __getattr__(self, name):
+        if name == "prepare":
+            raise AttributeError(name)
         raise WriteBlockedError(name)
 
 

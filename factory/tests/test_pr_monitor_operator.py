@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import unittest
+from pathlib import Path
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
@@ -114,6 +115,45 @@ class OperatorInvocationTests(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             self.invoke()
         self.assertFalse(self.calls)
+
+    def test_relative_path_and_budget_reached_by_worker_still_complete(self):
+        def spend(stage, item=None):
+            if stage == "operator_wait":
+                self.h.fx.summary["budgets"]["daily_usd"] = 0
+            return self.foreman(stage, item)
+
+        cwd = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            self.code["monitor_pass"](Path("."), "operator once", spend)
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(self.calls[-1], "complete-handoff")
+        self.assertFalse(self.h.fx.shared.read("capacity")[1])
+
+    def test_restart_before_wait_and_before_completion_never_relaunches(self):
+        def crash(stage, item=None):
+            if stage == "operator_wait":
+                raise InterruptedError()
+            return self.foreman(stage, item)
+
+        with self.assertRaises(InterruptedError):
+            self.code["monitor_pass"](self.repo, "operator once", crash)
+        original = self.code["operator_call"]
+
+        def lost(repo, me, command, *args):
+            if command == "complete-handoff":
+                raise InterruptedError()
+            return original(repo, me, command, *args)
+
+        with patch.dict(self.code, operator_call=lost), self.assertRaises(InterruptedError):
+            self.invoke()
+        self.h.fx.summary["budgets"]["daily_usd"] = 0
+        self.invoke()
+        self.assertEqual(self.calls.count("operator_launch"), 1)
+        self.assertEqual(self.calls.count("operator_wait"), 1)
+        self.assertEqual(self.h.fx.events, ["APPROVE"])
+        self.assertFalse(self.h.fx.shared.read("capacity")[1])
 
     def test_unknown_exit_never_completes_or_relaunches(self):
         def uncertain(stage, item=None):

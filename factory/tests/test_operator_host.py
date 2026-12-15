@@ -55,7 +55,7 @@ class GuardedScanTests(DispatchFixture, unittest.TestCase):
 
     def test_dispatch_owns_selection_and_handoff_matches_acquired_claim(self):
         events = self.scan("PASS")
-        self.assertEqual(events[:-1], ["guard", "ack"])
+        self.assertEqual(events[:-1], [{"event": "external", "issue": 10}, "guard", "ack"])
         self.assertEqual(events[-1]["issue"], 13)
         self.assertEqual(events[-1]["claim_sha"], self.ref(13))
         self.assertEqual((self.repo / "scans").read_text(), "scan\n")
@@ -112,6 +112,11 @@ class HostTests(unittest.TestCase):
             elif endpoint.endswith("/merge"):
                 self.fx.merge_pr(104, payload["sha"])
             elif endpoint.endswith("/pulls/104"):
+                if not self.gh.prs[104].merged:
+                    pr = self.gh.prs[104]
+                    return ok(dict(number=104, state="open", merged=False,
+                                   base=dict(ref=pr.base_ref, sha=pr.base_sha),
+                                   head=dict(ref=pr.head_ref, sha=pr.head_sha)))
                 return ok(dict(number=104, merged=True, head={"sha": self.fx.pr.head_sha},
                                merge_commit_sha="a"*40, merged_by={"login": self.fx.pr.author}))
             else:
@@ -186,8 +191,8 @@ class HostTests(unittest.TestCase):
         self.assertEqual(self.calls[0][2]["commit_id"], self.fx.pr.head_sha)
         self.assertEqual(self.calls[0][2]["event"], "APPROVE")
         self.tick(self.fx.pr.author)
-        self.assertEqual([r[0] for r in self.calls], ["POST", "PUT", "GET"])
-        self.assertEqual(self.calls[1][2]["sha"], self.fx.pr.head_sha)
+        self.assertEqual([r[0] for r in self.calls], ["POST", "GET", "PUT", "GET"])
+        self.assertEqual(self.calls[2][2]["sha"], self.fx.pr.head_sha)
         self.assertFalse(self.fx.shared.read("capacity")[1])
 
     def test_fix_handoff_replies_once_after_interruption(self):

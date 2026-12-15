@@ -94,12 +94,10 @@ def green(pr):
             and evaluate_ci_terminal_pass(pr.checks, pr.head_sha, pr.required_check_names).passed)
 
 
-def blocking_threads(pr, writer):
+def blocking_threads(pr, writer, accepted=()):
     peer = resolve_me_and_peer(writer)[1]
     blocking = {}
     for thread in pr.review_threads:
-        if thread.is_resolved:
-            continue
         for comment in thread.comments:
             if normalize_owner(comment.author) != peer:
                 continue
@@ -108,6 +106,10 @@ def blocking_threads(pr, writer):
                     and not re.search(r"\brequired (question|edit)|\bmust fix\b", text)):
                 continue
             if re.fullmatch(r"(thanks|thank you|ack|lgtm|looks good)[.! ]*", text):
+                continue
+            question = ("?" in text or "required question" in text) and not re.search(
+                r"\brequired edits?\b|\bmust fix\b|\bblocking\b", text)
+            if (question and thread.id in accepted) or (not question and thread.is_resolved):
                 continue
             blocking[thread.id] = thread.comments[0].database_id
     return blocking
@@ -128,16 +130,17 @@ def feedback(pr, writer):
         if target.kind == "review" and (question.state == "DISMISSED" or
                 (question.state == "CHANGES_REQUESTED" and question != decision)):
             continue
-        if target.blocker_status == "none":
+        if target.kind != "thread" and target.blocker_status == "none":
             text = strip_non_authoritative_markdown(question.body)
-            if target.kind == "thread" or not re.search(
+            if not re.search(
                     r"(?im)^\s*(?:\*\*)?(?:blocking|blocker|required edits?|must fix)\b", text):
                 continue
         key = target.target_id
+        context = [asdict(question), target.content_digest, target.root_comment_database_id]
         if not target.answered:
-            pending[key] = digest(asdict(question))
+            pending[key] = digest(context)
         else:
-            answers[key] = digest([asdict(question), asdict(items[target.answered_by_id])])
+            answers[key] = digest([context, asdict(items[target.answered_by_id])])
     return pending, answers
 
 
@@ -181,7 +184,7 @@ def landing_candidate(pr, record, actor, identity):
     return bool(review and review.state == "APPROVED" and review.commit_id == pr.head_sha
                 and review.id == evidence.get("approval_id") and not pending
                 and evidence.get("open_required_question_ids") == []
-                and answers == evidence.get("accepted") and not blocking_threads(pr, actor))
+                and answers == evidence.get("accepted") and not blocking_threads(pr, actor, answers))
 
 
 def can_land(pr, record, actor, identity, proof):

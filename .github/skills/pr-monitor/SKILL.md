@@ -17,6 +17,8 @@ Periodic PR and issue monitoring skill for `K0V4C/Erwin` (`factory/config.json -
 
 ## Exclusive operator pass (not activated)
 
+An `answer` slot is **read-only**: use `explore` in the verified existing writer checkout, no edits, commit, push, approval or job transition. Return only `{target, answer}` for a supplied target. Hand required changes back to the existing factory gates. Report `external` actions once to both named owners; never contact the outsider. On restart collect recorded agent IDs or submit the existing private exit receipt without relaunch. A verified receipt is settlement, not paid dispatch. Never infer exit from a deadline.
+
 Use `monitor_pass(<main_repo>, "operator once", foreman)` in the executable contract below. As in Step 3, **you** perform the synchronous Foreman tool boundaries, not a simulated callback. Run the actual `python -m factory.operator tick --once --repo <main_repo> --operator <ME> --mode live` from trusted main only after the checks below. This is the `operator_call` boundary, not a second tick. Only the coordinator publishes worker effects; its authenticated claimant/peer policy replaces the legacy mutation lanes for this invocation. All identity, external-contribution, CI, cost, protected-path and human gates still apply. No deployment, approvals, configuration changes or activation are authorized by installing this skill.
 
 1. `identity` is the verified login below. For `operator_ready`, verify explicit existing owner rollout and cost approvals for this scope, completed required disposable and read-only shadow checks, reconciled jobs/claims, and exclusive cutover on both PCs. Use `manage_schedule(action="list")` and `list_agents(include_completed=false)` to confirm no overlapping legacy schedule, pass, worker or pending effect. Return each named check (`rollout`, `cost`, `disposable`, `shadow`, `exclusive`) as a boolean; unknown means stop. Require both local booleans `operator.enabled` and `operator.monitor_cutover`; never set them yourself. The latter interlocks legacy passes until owners stop new dispatch, reconcile both sides and explicitly restore legacy mode.
@@ -992,7 +994,8 @@ def check_route(repo, operator):
 
 def operator_call(repo, me, command, *args):
     check_route(repo, True)
-    budget(repo)
+    if command != "complete-handoff":
+        budget(repo)
     cmd = [sys.executable, "-m", "factory.operator", command, *args,
            "--repo", str(repo), "--operator", me, "--mode", "live"]
     result = json.loads(subprocess.run(cmd, cwd=repo, check=True, capture_output=True,
@@ -1016,29 +1019,64 @@ def operator_pass(repo, me, foreman):
             for a in pr.get("actions", {}).values()
         ):
             raise RuntimeError("Outstanding legacy monitor work")
+        custody = state.get("operator_custody", {}).copy()
+    writer = repo / "factory/jobs/operator" / me / "writer"
+
+    def complete(token):
+        try:
+            result = operator_call(repo, me, "complete-handoff", "--handoff-id", token)
+        except subprocess.CalledProcessError:
+            # A failed worker may already have been settled. Require a fresh waiting token.
+            with locked_state(path) as state:
+                state["operator_custody"][token]["submitted"] = True
+            raise
+        with locked_state(path) as state:
+            state["operator_custody"][token]["completed"] = True
+        return result
+
+    # Settle a private exit receipt before requesting another paid pass.
+    for token, entry in custody.items():
+        if (entry.get("actor") == me and entry.get("lane") == "handoff" and not entry.get("completed")
+                and not entry.get("submitted")
+                and re.fullmatch("[0-9a-f]{32}", token) and os.path.lexists(writer / (token + ".json"))):
+            return complete(token)
+
     result = operator_call(repo, me, "tick", "--once")
     for item in result["planned_actions"]:
-        if item["lane"] not in ("handoff", "intake"):
+        resume = item["lane"] == "awaiting_completion"
+        if not resume and item["lane"] not in ("handoff", "intake"):
             continue
         token = item["token"]
-        if (not re.fullmatch("[0-9a-f]{32}", token) or type(item["deadline_at"]) is not int
-                or datetime.now(timezone.utc).timestamp() >= item["deadline_at"]):
+        if not re.fullmatch("[0-9a-f]{32}", token) or type(item["deadline_at"]) is not int:
             raise RuntimeError("Invalid operator delivery")
-        receipt = repo / "factory/jobs/operator" / me / "writer" / (token + ".json")
-        if item["lane"] == "handoff" and (item["actor"] != me or item["repo"] != "K0V4C/Erwin"
-                or Path(item["result_file"]) != receipt or os.path.lexists(receipt)):
+        receipt = writer / (token + ".json")
+        if item["lane"] != "intake" and (item["actor"] != me or item["repo"] != "K0V4C/Erwin"
+                or Path(item["result_file"]) != receipt):
             raise RuntimeError("Unexpected receipt; reconcile")
-        with locked_state(path) as state:
-            custody = state.setdefault("operator_custody", {})
-            if token in custody:
-                raise RuntimeError("Existing custody; reconcile without relaunch")
-            custody[token] = {"actor": me, "lane": item["lane"], "agent_ids": {},
-                              "target": item.get("job_id") or item["number"]}
-        if operator_call(repo, me, "ack-handoff", "--handoff-id", token).get("accepted") is not True:
-            raise RuntimeError("Unconfirmed operator custody")
-        budget(repo)
-        if datetime.now(timezone.utc).timestamp() >= item["deadline_at"]:
-            raise RuntimeError("Expired delivery")
+        if resume:
+            entry = custody.get(token, {})
+            if entry.get("actor") == me and entry.get("target") == item["number"] and os.path.lexists(receipt):
+                result.setdefault("completions", []).append(complete(token))
+                continue
+            if (entry.get("actor") != me or entry.get("target") != item["number"]
+                    or not entry.get("agent_ids") or entry.get("uncertain") or entry.get("completed")):
+                continue
+        else:
+            if os.path.lexists(receipt):
+                raise RuntimeError("Unexpected receipt; reconcile")
+            if datetime.now(timezone.utc).timestamp() >= item["deadline_at"]:
+                continue
+            with locked_state(path) as state:
+                records = state.setdefault("operator_custody", {})
+                if token in records:
+                    raise RuntimeError("Existing custody; reconcile without relaunch")
+                records[token] = {"actor": me, "lane": item["lane"], "agent_ids": {},
+                                  "target": item.get("job_id") or item["number"]}
+            if operator_call(repo, me, "ack-handoff", "--handoff-id", token).get("accepted") is not True:
+                raise RuntimeError("Unconfirmed operator custody")
+            budget(repo)
+            if datetime.now(timezone.utc).timestamp() >= item["deadline_at"]:
+                raise RuntimeError("Expired delivery")
         if item["lane"] == "intake":
             ticket = verified_ticket(repo, item)
             if ticket["author"] != item["author"]:
@@ -1046,7 +1084,7 @@ def operator_pass(repo, me, foreman):
             continue_ticket(repo, ticket, foreman, operator=True)
             continue
         validate_private_dir(receipt.parent)
-        ids = foreman("operator_launch", item)
+        ids = entry["agent_ids"] if resume else foreman("operator_launch", item)
         if (not isinstance(ids, dict) or not ids or set(ids) != set(item["slots"])
                 or not all(isinstance(v, str) and v for v in ids.values()) or len(set(ids.values())) != len(ids)):
             raise RuntimeError("Unconfirmed worker launch; reconcile token")
@@ -1054,13 +1092,14 @@ def operator_pass(repo, me, foreman):
             state["operator_custody"][token]["agent_ids"] = ids
         outcome = foreman("operator_wait", dict(item, agent_ids=ids))
         if outcome.get("exited") is not True:
+            with locked_state(path) as state:
+                state["operator_custody"][token]["uncertain"] = True
             raise RuntimeError("Worker exit unconfirmed")
         record = {k: item[k] for k in ("token", "actor", "number", "pin")}
         record.update(exited=True, failed=outcome.get("failed", False), results=outcome["results"])
         atomic_write_json(receipt, record)
         ensure_private_file(receipt)
-        result.setdefault("completions", []).append(
-            operator_call(repo, me, "complete-handoff", "--handoff-id", token))
+        result.setdefault("completions", []).append(complete(token))
     return result
 
 def continue_ticket(repo, ticket, foreman, operator=False):
@@ -1074,6 +1113,7 @@ def continue_ticket(repo, ticket, foreman, operator=False):
 
 def monitor_pass(repo, mode, foreman):
     from factory_lib import file_lock
+    repo = Path(repo).resolve()
     if mode not in ("once", "operator once"):
         interval = re.fullmatch(r"(\d+)([smhd])", mode)
         if not interval or int(interval[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[interval[2]] < 300:

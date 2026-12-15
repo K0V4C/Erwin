@@ -11,7 +11,7 @@ from . import gates
 from .comments import reconcile_comment_targets
 from .config import file_lock, load_config, normalize_owner, resolve_me_and_peer
 from .github_client import CanonicalReadError, OID_RE, TickBudgetExhaustedError
-from .host import WorkerFailed, WriteNotSent
+from .host import LandingChanged, WorkerFailed, WriteNotSent
 from .observer import (ObserverStore, ShadowObserver, evaluate_ci_terminal_pass,
                        evaluate_issue_trust, evaluate_trust_and_holds)
 from .state import Conflict, Journal, SharedPrRecord
@@ -43,6 +43,8 @@ class OperatorCoordinator:
              completion=None, extension=None, sweep=False, acknowledge=None):
         if self.cfg.mode == "disabled":
             return {"mode": "disabled", "enabled": False, "writes": 0, "actions": []}
+        if extension is not None and (type(extension) is not int or extension <= 0):
+            raise ValueError("positive extension PR required")
         if self.live and (not self.shared or isinstance(self.effects, BlockedEffects)):
             raise WriteBlockedError("shared authority and owner effect adapter required")
         if not self.live and (extension or completion or acknowledge):
@@ -81,7 +83,8 @@ class OperatorCoordinator:
         if self.journal.get("ack:" + token):
             return False
         intent = self.journal.get("intent:" + token, {})
-        if intent.get("stage") != "waiting" and not self.journal.get("delivery:" + token):
+        delivery = intent.get("request") if intent.get("stage") == "waiting" else self.journal.get("delivery:" + token)
+        if not delivery or delivery["deadline_at"] <= self.now():
             raise ValueError("unknown delivery")
         self.journal.put("ack:" + token, True)
         self.journal.put("delivery:" + token, None)
@@ -108,7 +111,8 @@ class OperatorCoordinator:
         if not (runs or pending or completion or freed or batch or deliveries or self.journal.get("queue")):
             return
         self.authenticate()
-        self.actions.extend(d for d in deliveries if not self.journal.get("ack:" + d["token"]))
+        self.actions.extend(d for d in deliveries if d["deadline_at"] > self.now()
+                            and not self.journal.get("ack:" + d["token"]))
         if self.live:
             matched = False
             for key, intent in pending:
@@ -288,6 +292,8 @@ class OperatorCoordinator:
             self.authenticate()
             self.effects.flag(target, labels)
             self.journal.put(key, True)
+            return True
+        return False
 
     def execute(self, item):
         lane, target, n = item["lane"], item["target"], item["number"]
@@ -500,6 +506,11 @@ class OperatorCoordinator:
                 raise WriteBlockedError("duplicate guard")
 
         def intake(event):
+            if event.get("event") == "external":
+                target = f"issue-{event['issue']}"
+                if self.flag(target, ["suspicious", "factory:needs-human"]):
+                    self.actions.append(dict(lane="external", target=target, notify=[self.me, self.cfg.peer]))
+                return
             if intent["stage"] != "effect" or "intake" in intent:
                 raise WriteBlockedError("unexpected intake")
             n = event["issue"]
@@ -563,7 +574,7 @@ class OperatorCoordinator:
             event, lead = "COMMENT", "Required question: " + " ".join(evidence["questions"])
         elif (pending or answers != evidence["accepted"] or
               (decision and decision.state == "CHANGES_REQUESTED" and decision.commit_id == pr.head_sha)
-              or gates.blocking_threads(pr, record.writer_owner)):
+              or gates.blocking_threads(pr, record.writer_owner, evidence["accepted"])):
             event, lead = "COMMENT", "Feedback remains open."
         next_action = ""
         if evidence["human_gates"]:
@@ -571,6 +582,10 @@ class OperatorCoordinator:
             decision_text = ("reduce scope or seek cost-spike sign-off" if spike
                              else "resolve the landing blockers or request a manual review")
             next_action = f"@{record.writer_owner} decide whether to {decision_text} and report the decision here."
+        elif edits:
+            next_action = f"@{record.writer_owner} address the required edits and report the tested commit."
+        elif event == "COMMENT":
+            next_action = f"@{record.writer_owner} answer the outstanding feedback here for peer verification."
         body = render_operator_comment(OperatorComment(lead, self.me, required_edits=tuple(edits), next_action=next_action))
         self.effect(intent, "review", event=event, body=body, evidence=evidence, rev=rev,
                     prior_evidence=record.council_evidence, writer=record.writer_owner, claim=record.claim_sha,
@@ -587,11 +602,15 @@ class OperatorCoordinator:
         route = self.effects.existing_writer(pr, record.claim_sha)
         if not route:
             return
-        if self.handoff(intent, item, pr, record, {"rework": NEON}, route):
+        reply_only = bool(record.claim_sha and self.effects.reply_only(pr))
+        slot, model = ("answer", LIGHT) if reply_only else ("rework", NEON)
+        if self.handoff(intent, item, pr, record, {slot: model}, route):
             return
-        if "request" in intent and str(route) != intent["request"]["path"]:
+        if "request" in intent and (str(route) != intent["request"]["path"]
+                                    or intent["request"]["slots"] != {slot: model}):
             raise Conflict("writer moved")
-        change = self.worker(intent, "rework", NEON, "/ponytail", pr=pr, route=route, targets=item["pending"])
+        change = self.worker(intent, slot, model, None if reply_only else "/ponytail",
+                             pr=pr, route=route, targets=item["pending"])
         self.authenticate()
         fresh, _, current = self.refresh(item)
         if (fresh != pr or current != record or self.now() >= current.deadline_at
@@ -599,7 +618,8 @@ class OperatorCoordinator:
             raise Conflict("fix inputs changed")
         if "sha" in change:
             sha = change["sha"]
-            if (not OID_RE.fullmatch(sha) or sha == pr.head_sha
+            if (reply_only or (record.claim_sha and self.effects.reply_only(fresh))
+                    or not OID_RE.fullmatch(sha) or sha == pr.head_sha
                     or self.effects.verify_fix(route, pr.head_sha, sha) is not True):
                 raise ValueError("unverified push")
             self.effect(intent, "push", sha=sha)
@@ -612,7 +632,9 @@ class OperatorCoordinator:
         inline = row.kind == "thread"
         if inline and (not row.root_comment_database_id or item["roots"].get(target) != row.root_comment_database_id):
             raise ValueError("missing root database ID")
-        body = render_operator_comment(OperatorComment(change["answer"], self.me, () if inline else (target,)))
+        body = render_operator_comment(OperatorComment(
+            change["answer"], self.me, () if inline else (target,),
+            next_action=f"@{self.cfg.peer} verify this answer and report whether it resolves the feedback."))
         previous = self.reply_messages(pr, target, row.root_comment_database_id)
         self.effect(intent, "reply", target=target, body=body, root=row.root_comment_database_id,
                     previous=[message.id for message in previous])
@@ -656,7 +678,7 @@ class OperatorCoordinator:
                 return
             self.effect(intent, "merge", issues=list(pr.linked_issue_numbers))
             self.effects.merge_pr(pr.number, sha=pr.head_sha)
-        except WriteNotSent:
+        except (WriteNotSent, LandingChanged):
             intent["stage"] = "locking"
             self.save(intent)
             raise
@@ -672,6 +694,15 @@ class OperatorCoordinator:
                 self.journal.put(key, None)
                 return
             raise Conflict("missing reservation")
+        if intent["stage"] == "building":
+            # The local transition precedes the CAS so either side of a crash is resumable.
+            job = dict(lease, target=f"issue-{intent['number']}", job=intent["intake"]["job_id"])
+            if lease != job and slots[token] == lease and lease["owner"] == self.me:
+                slots[token] = job
+                self.shared.cas("capacity", oid, slots)
+            if lease != job and slots[token] == job and lease["owner"] == self.me:
+                intent["lease"] = lease = job
+                self.save(intent)
         if slots[token] != lease or lease["owner"] != self.me:
             raise Conflict("reservation mismatch")
         stage = intent["stage"]
@@ -701,10 +732,30 @@ class OperatorCoordinator:
             if complete:
                 self.complete(intent)
             else:
-                lane = "awaiting_completion" if self.journal.get("ack:" + token) else "handoff"
+                acknowledged = self.journal.get("ack:" + token)
+                if not acknowledged and self.now() >= intent["request"]["deadline_at"]:
+                    self.finish(intent, "expired")
+                    self.actions.append(dict(lane="expired", token=token, target=lease["target"]))
+                    return
+                lane = "awaiting_completion" if acknowledged else "handoff"
                 self.actions.append(dict(lane=lane, **intent["request"]))
+        elif stage == "building":
+            self.journal.put(intent["key"], dict(status="done", attempts=0, cycle=intent["cycle"]))
+            delivery = self.journal.get("delivery:" + token)
+            expired = delivery and not self.journal.get("ack:" + token) and self.now() >= delivery["deadline_at"]
+            if expired and self.effects.admitted(intent["intake"]):
+                self.actions.append(dict(lane="expired", token=token, target=lease["target"]))
+                self.journal.put("delivery:" + token, None)
+                self.finish(intent, "expired")
+            elif not delivery and self.effects.build_finished(intent["intake"]):
+                self.finish(intent, "done")
         elif self.confirm(intent):
-            self.finish(intent, "done")
+            if intent["effect"] == "admit":
+                intent["stage"] = "building"
+                self.save(intent)
+                self.recover(key, intent)
+            else:
+                self.finish(intent, "done")
         else:
             self.actions.append({"lane": "pending", "token": token, "target": lease["target"]})
 

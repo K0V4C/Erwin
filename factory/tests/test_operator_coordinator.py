@@ -49,7 +49,7 @@ class CoordinatorTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=Path.home() if os.name == "nt" else None)
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         git(self.root, "init")
         git(self.root, "config", "user.name", "Fixture")
         git(self.root, "config", "user.email", "fixture@localhost")
@@ -160,6 +160,10 @@ class CoordinatorTests(unittest.TestCase):
     def admitted(self, event):
         return self.claims[event["issue"]] == event["claim_sha"] and self.gh.auth_login == self.pr.author
 
+    def build_finished(self, event):
+        return any(event["issue"] in pr.linked_issue_numbers and pr.review_decision == "APPROVED"
+                   for pr in self.gh.prs.values())
+
     def release_claim(self, issue, sha, number, reviewed):
         self.assertEqual(number, self.pr.number)
         self.assertEqual(reviewed, gates.pin(self.pr))
@@ -177,6 +181,7 @@ class CoordinatorTests(unittest.TestCase):
         self.owner_only = True
         result = self.coordinator(self.pr.author).tick(freed=True)
         intake, = [a for a in result["planned_actions"] if a["lane"] == "intake"]
+        self.assertTrue(self.coordinator(self.pr.author).tick(acknowledge=intake["token"])["accepted"])
         self.assertEqual(intake["issue"], 16)
         for stage in ("spec", "build"):
             self.assertEqual(intake[stage], dict(model=CORE["gemini"], skill="/ponytail"))

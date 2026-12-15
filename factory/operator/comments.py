@@ -25,6 +25,7 @@ _BLOCKQUOTE_OPEN_RE = re.compile(r"^ {0,3}>")
 _INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _PARA_BREAK_RE = re.compile(r"(\n[ \t]*\n)")
+_HTML_OR_PARA_BREAK_RE = re.compile(r"(\n[ \t]*\n|^ {0,3}<!--.*?-->)", re.MULTILINE | re.DOTALL)
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _RAW_HTML_OPEN = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[\s>]|$)", re.I)
 _HTML_BLOCK_TAG = re.compile(
@@ -90,12 +91,13 @@ def strip_non_authoritative_markdown(
 ) -> str:
     """Normalize CRLF and strip fences (incl. list-item fences), HTML comments, blockquotes, indented code, and code spans."""
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
-    # Quoted openers such as `<!--` must not start a block. Preserve the delimiters
-    # until after fence processing so the normal code-span rules still apply.
+    # A block comment interrupts a paragraph before backticks can pair across it.
+    # Leave the block intact for the fence and comment handling below.
     if "`" in normalized and "<" in normalized:
+        boundaries = _HTML_OR_PARA_BREAK_RE if strip_html_comments else _PARA_BREAK_RE
         normalized = "".join(
-            _strip_paragraph_code_spans(part, protect_html=True) if "<" in part else part
-            for part in _PARA_BREAK_RE.split(normalized)
+            _strip_paragraph_code_spans(part, protect_html=True) if i % 2 == 0 and "<" in part else part
+            for i, part in enumerate(boundaries.split(normalized))
         )
     kept_lines: list[str] = []
     fence_char: str | None = None
@@ -134,8 +136,9 @@ def strip_non_authoritative_markdown(
                     kept_lines.append("")
                 continue
         if strip_html_comments:
-            # Strip HTML comments BEFORE dropping indented lines so an indented closing `-->`
-            # still closes the comment instead of leaking hidden declarations.
+            # Indented code cannot open a comment, but may contain its closing delimiter.
+            if not in_html_comment and _INDENTED_CODE_RE.match(line) and line.strip():
+                continue
             if in_html_comment:
                 end_idx = line.find("-->")
                 if end_idx == -1:
@@ -335,11 +338,13 @@ def reconcile_comment_targets(
         root_db_id = thread.comments[0].database_id
         latest_peer_idx = -1
         latest_peer_ts = ""
+        latest_edit_ts = ""
         latest_peer_owner: str | None = None
         peer_versions = []
         for idx, tc in enumerate(thread.comments):
             tc_owner = normalize_owner(tc.author, owners)
             if tc_owner is not None and tc_owner != responder:
+                latest_edit_ts = max(latest_edit_ts, tc.last_edited_at or "")
                 activity = max(tc.created_at, tc.last_edited_at or "")
                 if activity >= latest_peer_ts:
                     latest_peer_idx = idx
@@ -355,7 +360,7 @@ def reconcile_comment_targets(
                 # List order breaks a creation-time tie, but cannot order a later edit.
                 if tc.created_at > latest_peer_ts or (
                     tc.created_at == latest_peer_ts and idx > latest_peer_idx
-                    and not thread.comments[latest_peer_idx].last_edited_at
+                    and latest_edit_ts < latest_peer_ts
                 ):
                     matched_reply_id = tc.id
                     break

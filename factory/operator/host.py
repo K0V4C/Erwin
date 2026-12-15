@@ -24,6 +24,10 @@ class WorkerFailed(RuntimeError):
     """The trusted host confirmed exit, but the result cannot authorize work."""
 
 
+class LandingChanged(WriteBlockedError):
+    """Canonical inputs changed before any merge request."""
+
+
 class WriteNotSent(TickBudgetExhaustedError):
     """The request budget rejected the write before gh was invoked."""
 
@@ -101,6 +105,8 @@ class OwnerHost:
                     kind = event["event"]
                     require(not done, "unexpected dispatch trailer")
                     if kind == "external":
+                        require(type(event.get("issue")) is int and event["issue"] > 0, "invalid external issue")
+                        intake(event)
                         continue
                     if kind == "guard":
                         require(not guarded and event == {"event": "guard"}, "unexpected guard")
@@ -136,6 +142,17 @@ class OwnerHost:
                 and bool(status.get("dispatch_intent")) and claim["job"] == job and claim["issue"] == n
                 and claim["sha"] == event["claim_sha"] and claim["run"] == event["run"]
                 and self.local_claim(n, claim["sha"], job))
+
+    def build_finished(self, event):
+        n, job, sha = event["issue"], event["job_id"], event["claim_sha"]
+        status = self.script("job", "status", job)
+        claim = status["claim"]
+        require((status["id"], status["issue"], claim["sha"], claim["run"]) ==
+                (job, n, sha, event["run"]), "builder identity changed")
+        if status["stage"] in ("merged", "rejected", "needs-info"):
+            return status.get("teardown") == "done" and self.script("job", "claim-status", str(n))["sha"] != sha
+        return (status["stage"] == "merging" and bool(status.get("pr_number"))
+                and self.local_claim(n, sha, job))
 
     def local_claim(self, issue, sha, job):
         status = self.script("job", "claim-status", str(issue))
@@ -254,9 +271,13 @@ class OwnerHost:
                     "branch already has a local writer")
             return self.root.parent / "Erwin-pr-monitor-worktrees" / f"pr-{pr.number}-{pr.head_sha[:8]}-reply"
         job = self.script("job", "status", self.jobs[pr.head_ref])
-        require(job["stage"] == "build" and job["claim"]["sha"] == claim
+        require(job["stage"] in ("build", "validate", "gate", "critic", "review", "approve", "merging")
+                and job["claim"]["sha"] == claim
                 and job["branch"] == pr.head_ref and job["pr_number"] == pr.number, "not the current builder")
         return Path(job["worktree"])
+
+    def reply_only(self, pr):
+        return self.script("job", "status", self.jobs[pr.head_ref])["stage"] != "build"
 
     def prepare(self, token, pr, route):
         self.fetch(pr)
@@ -358,6 +379,17 @@ class OwnerHost:
                     "factory landing not authorized")
             self.reviewed_merge(job, number, reviewed)
             return
+        try:
+            row = self.api(f"pulls/{number}")
+        except TickBudgetExhaustedError as exc:
+            raise WriteNotSent("landing preflight deferred") from exc
+        except (WriteBlockedError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise LandingChanged("landing preflight unavailable") from exc
+        if (not isinstance(row, dict) or row.get("number") != number or row.get("state") != "open"
+                or row.get("merged") is not False or not isinstance(row.get("base"), dict)
+                or not isinstance(row.get("head"), dict) or row["head"].get("ref") != branch
+                or [row["base"].get("ref"), row["base"].get("sha"), row["head"].get("sha")] != reviewed):
+            raise LandingChanged("unclaimed reviewed diff changed")
         self.api(f"pulls/{number}/merge", "PUT", sha=sha, merge_method="merge")
 
     def verify_merge(self, pr, actor):
