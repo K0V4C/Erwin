@@ -308,11 +308,30 @@ Enforce these bounds across every tick:
        return body + f"\n\n<!-- erwin:{nonce} -->"
 
    def report_pauses(repo, issues, claims, runner):
+       keys = ("external", "external_contributor")
+       warning = re.compile(r'external[-_ ]contribut|"external"\s*:\s*true', re.I)
+       denial = re.compile(r'\b(?:the external contributor rule does not trigger|'
+                           r'not an external contributor, so no external-contributor escalation)\b', re.I)
+       caveat = re.compile(r'\?|\b(?:unless|if|except|but|however|yet|although|provided|assuming|'
+                           r'possibly|maybe|uncertain|unclear|unverified|pending|actually|instead|'
+                           r'not true|false|incorrect|external)\b', re.I)
+
        def unique_fields(pairs):
            fields = dict(pairs)
            if len(fields) != len(pairs):
                raise ValueError
            return fields
+
+       def flagged(fields):
+           return any(fields.get(k, False) is not False for k in keys)
+
+       def risk_warning(value):
+           if isinstance(value, dict):
+               return flagged(value) or any(warning.search(k) or risk_warning(v)
+                                            for k, v in value.items() if k not in keys)
+           if isinstance(value, list):
+               return any(map(risk_warning, value))
+           return isinstance(value, str) and warning.search(value)
 
        root = repo/"factory/jobs"
        reports, candidates = [], {}
@@ -363,17 +382,14 @@ Enforce these bounds across every tick:
                        or {"suspicious","factory:needs-human","needs-human","factory:parked"} & set(issue["labels"])):
                    continue
                # A repeated key must not hide an earlier warning behind a final false.
-               json.loads(contents["job.json"], object_pairs_hook=unique_fields)
-               risk = json.loads(contents["risk.json"] or "{}", object_pairs_hook=unique_fields)
-               keys = ("external", "external_contributor")
-               if not isinstance(risk, dict) or any(data.get(k, False) is not False for data in (job, risk) for k in keys):
+               fields = json.loads(contents["job.json"], object_pairs_hook=unique_fields)
+               if flagged(fields):
                    continue
-               intake = re.sub(r'\b(?:the external contributor rule does not trigger|'
-                               r'not an external contributor, so no external-contributor escalation)\b',
-                               ' ', contents["intake.md"], flags=re.I)
-               warning = r'external[-_ ]contribut|"external"\s*:\s*true'
-               risk_text = json.dumps({k:v for k,v in risk.items() if k not in keys}).replace(r'\"', '"')
-               if re.search(warning, intake, re.I) or re.search(warning, risk_text, re.I):
+               risk = json.loads(contents["risk.json"] or "{}", object_pairs_hook=unique_fields)
+               if not isinstance(risk, dict) or risk_warning(risk):
+                   continue
+               intake, denials = denial.subn(" ", contents["intake.md"])
+               if warning.search(intake) or (denials and caveat.search(intake)):
                    continue
                report["reason"] = "current pause or request unverifiable"
                entry = job["history"][-1]

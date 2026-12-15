@@ -437,8 +437,11 @@ class PrMonitorSkillTests(unittest.TestCase):
     def test_spec_status_denials(self):
         fixture = self.spec_fixture()
         jobs = self.work_dir/"factory/jobs"
-        for n, note in [(105, "the External Contributor Rule does not trigger"),
-                        (110, "not an external contributor, so no external-contributor escalation")]:
+        notes = {
+            105: "the External Contributor Rule does not trigger",
+            110: "not an external contributor, so no external-contributor escalation",
+        }
+        for n, note in notes.items():
             pause(self.work_dir, fixture, n)
             directory = next(jobs.glob(f"issue-{n}-*"))
             (directory/"intake.md").write_text(note)
@@ -448,6 +451,10 @@ class PrMonitorSkillTests(unittest.TestCase):
                 self.assertEqual(reports[n], ("approved", "owner approval by label"))
         self.assertEqual(len(queries), 1)
         self.assertEqual([arg for arg in queries[0] if arg.startswith("n")], ["n105=105", "n110=110"])
+        for n, note in notes.items():
+            directory = next(jobs.glob(f"issue-{n}-*"))
+            (directory/"intake.md").write_text(f"Verified owner: {note}.\nScope: reporting only.")
+        self.assertEqual(self.spec_results(fixture), (reports, queries))
 
     def test_spec_status_denial_preserves_verification(self):
         fixture = self.spec_fixture()
@@ -465,8 +472,11 @@ class PrMonitorSkillTests(unittest.TestCase):
         reports, queries = self.spec_results(fixture)
         self.assertEqual(reports[90], ("unknown", "edited or unverifiable comment"))
         self.assertEqual(len(queries), 1)
-        fixture["remote_claims"].clear()
-        self.assertEqual(self.spec_results(fixture), ({90: ("unknown", "claim or configuration unverifiable")}, []))
+        for claims in ([], ["f"*40 + "\trefs/heads/factory-claims/issue-90"]):
+            with self.subTest(claims=claims):
+                fixture["remote_claims"] = claims
+                self.assertEqual(self.spec_results(fixture),
+                                 ({90: ("unknown", "claim or configuration unverifiable")}, []))
 
     def test_spec_status_external_holds(self):
         fixture = self.spec_fixture()
@@ -476,10 +486,18 @@ class PrMonitorSkillTests(unittest.TestCase):
             ("External contributor risk", {}, ""),
             ('"external": true', {}, ""),
             (denial + "; external-contributor warning", {}, ""),
+            (denial + ", unless the author is external.", {}, ""),
+            (denial + ", but the author is an external contributor.", {}, ""),
+            ("If verified, " + denial, {}, ""),
+            (denial + ". However, ownership is uncertain.", {}, ""),
+            (denial + "?", {}, ""),
+            ("It is false that " + denial, {}, ""),
             (denial, {"external_contributor": True}, ""),
             (denial, {}, '{"external": true}'),
             (denial, {}, '{"external_contributor":true,"external_contributor":false}'),
             (denial, {}, json.dumps({"note": '"external": true'})),
+            (denial, {}, '{"notes":[{"external":true}]}'),
+            (denial, {}, '{"notes":["external-contributor warning"]}'),
             (denial, {"external": False}, '{"external_contributor":true}'),
             ("external_contributor unclear", {"external": False}, ""),
             (denial, {}, '{"external_contributor": false, "note":"external contributor"}'),
@@ -503,8 +521,9 @@ class PrMonitorSkillTests(unittest.TestCase):
         (jobs/"pr-monitor").mkdir()
         (jobs/"pr-monitor/state.json").write_text('{"issues":{"204":{"owner_notified":true}}}')
         reports, queries = self.spec_results(fixture)
-        self.assertEqual(reports, {i["number"]: ("unknown", "issue ownership or external hold")
-                                   for i in fixture["issues"]})
+        for issue in fixture["issues"]:
+            with self.subTest(issue=issue["number"]):
+                self.assertEqual(reports[issue["number"]], ("unknown", "issue ownership or external hold"))
         self.assertEqual(queries, [])
 
     def test_spec_status_read_budget(self):
