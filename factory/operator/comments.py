@@ -26,7 +26,7 @@ _INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _PARA_BREAK_RE = re.compile(r"(\n[ \t]*\n)")
 _ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
-_BLOCK_BREAK_RE = re.compile(r"(\n[ \t]*\n|\n(?= {0,3}(?:<!--|#{1,6}(?:[ \t]|\n|$))))")
+_BLOCK_BREAK_RE = re.compile(r"(\n[ \t]*\n|\n(?= {0,3}(?:#{1,6}(?:[ \t]|\n|$)|(?:=+|-+)[ \t]*(?:\n|$))))")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _RAW_HTML_OPEN = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[\s>]|$)", re.I)
 _HTML_BLOCK_TAG = re.compile(
@@ -85,6 +85,53 @@ def _strip_paragraph_code_spans(para: str, *, keep_single_line: bool = False, pr
     return "".join(out)
 
 
+def _strip_raw_blocks(body: str, *, strip_html_comments: bool) -> str:
+    """Consume complete HTML and fenced blocks before any inline backticks can pair."""
+    kept_lines: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    raw_end = None
+
+    for line in body.split("\n"):
+        if fence_char is not None:
+            close_m = _FENCE_CLOSE_RE.match(line)
+            if close_m and close_m.group(1)[0] == fence_char and len(close_m.group(1)) >= fence_len:
+                fence_char = None
+                fence_len = 0
+                kept_lines.append("")
+            continue
+
+        if raw_end is None:
+            if opening := _RAW_HTML_OPEN.match(line):
+                raw_end = f"</{opening[1].lower()}>"
+            elif strip_html_comments and re.match(r"^ {0,3}<!--", line):
+                raw_end = "-->"
+            elif re.match(r"^ {0,3}<\?", line):
+                raw_end = "?>"
+            elif re.match(r"^ {0,3}<!\[CDATA\[", line):
+                raw_end = "]]>"
+            elif re.match(r"^ {0,3}<![A-Za-z]", line):
+                raw_end = ">"
+            elif _HTML_BLOCK_TAG.match(line) or (
+                (not kept_lines or not kept_lines[-1].strip()) and _HTML_TAG_LINE.match(line)
+            ):
+                raw_end = ""  # CommonMark HTML blocks 6 and 7 end at a blank line.
+        if raw_end is not None:
+            if (raw_end and raw_end in line.lower()) or (not raw_end and not line.strip()):
+                raw_end = None
+                kept_lines.append("")
+            continue
+
+        if open_m := _FENCE_OPEN_RE.match(line):
+            marker, info = open_m.group(1), open_m.group(2)
+            if marker[0] == "~" or "`" not in info:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+        kept_lines.append(line)
+    return "\n".join(kept_lines)
+
+
 def strip_non_authoritative_markdown(
     body: str,
     *,
@@ -92,50 +139,19 @@ def strip_non_authoritative_markdown(
     keep_single_line: bool = False,
     strip_html_comments: bool = False,
 ) -> str:
-    """Normalize CRLF and strip fences (incl. list-item fences), HTML comments, blockquotes, indented code, and code spans."""
+    """Filter block examples first, then handle inline comments and code in visible paragraphs."""
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    visible = _strip_raw_blocks(normalized, strip_html_comments=strip_html_comments)
     boundaries = _BLOCK_BREAK_RE if strip_html_comments else _PARA_BREAK_RE
-    if "`" in normalized and "<" in normalized:
-        normalized = "".join(
-            _strip_paragraph_code_spans(part, protect_html=True) if i % 2 == 0 and "<" in part else part
-            for i, part in enumerate(boundaries.split(normalized))
+    if strip_html_comments and "`" in visible and "<!--" in visible:
+        visible = "".join(
+            _strip_paragraph_code_spans(part, protect_html=True) if i % 2 == 0 and "<!--" in part else part
+            for i, part in enumerate(boundaries.split(visible))
         )
     kept_lines: list[str] = []
-    fence_char: str | None = None
-    fence_len = 0
     in_blockquote = False
     in_html_comment = False
-    raw_end = None
-
-    for raw_line in normalized.split("\n"):
-        if fence_char is not None:
-            close_m = _FENCE_CLOSE_RE.match(raw_line)
-            if close_m and close_m.group(1)[0] == fence_char and len(close_m.group(1)) >= fence_len:
-                fence_char = None
-                fence_len = 0
-            continue
-
-        line = raw_line
-        if not in_html_comment:
-            if raw_end is None:
-                if opening := _RAW_HTML_OPEN.match(line):
-                    raw_end = f"</{opening[1].lower()}>"
-                elif re.match(r"^ {0,3}<\?", line):
-                    raw_end = "?>"
-                elif re.match(r"^ {0,3}<!\[CDATA\[", line):
-                    raw_end = "]]>"
-                elif re.match(r"^ {0,3}<![A-Za-z]", line):
-                    raw_end = ">"
-                elif _HTML_BLOCK_TAG.match(line) or (
-                    (not kept_lines or not kept_lines[-1].strip()) and _HTML_TAG_LINE.match(line)
-                ):
-                    raw_end = ""  # CommonMark HTML blocks 6 and 7 end at a blank line.
-            if raw_end is not None:
-                in_blockquote = False
-                if (raw_end and raw_end in line.lower()) or (not raw_end and not line.strip()):
-                    raw_end = None
-                    kept_lines.append("")
-                continue
+    for line in visible.split("\n"):
         if strip_html_comments:
             # Indented code cannot open a comment, but may contain its closing delimiter.
             if not in_html_comment and _INDENTED_CODE_RE.match(line) and line.strip():
@@ -162,15 +178,6 @@ def strip_non_authoritative_markdown(
         if _BLOCKQUOTE_OPEN_RE.match(line):
             in_blockquote = True
             continue
-
-        open_m = _FENCE_OPEN_RE.match(line)
-        if open_m:
-            marker, info = open_m.group(1), open_m.group(2)
-            if marker[0] == "~" or "`" not in info:
-                in_blockquote = False
-                fence_char = marker[0]
-                fence_len = len(marker)
-                continue
 
         if _ATX_HEADING_RE.match(line):
             in_blockquote = False
