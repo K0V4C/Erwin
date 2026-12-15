@@ -25,8 +25,8 @@ _BLOCKQUOTE_OPEN_RE = re.compile(r"^ {0,3}>")
 _INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
 _BACKTICK_RUN_RE = re.compile(r"`+")
 _PARA_BREAK_RE = re.compile(r"(\n[ \t]*\n)")
-# Split before a possible HTML block or ATX heading, even when the block runs to EOF.
-_BLOCK_BREAK_RE = re.compile(r"(\n[ \t]*\n|\n(?= {0,3}(?:<[!?/A-Za-z]|#{1,6}(?:[ \t]|\n|$))))")
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+_BLOCK_BREAK_RE = re.compile(r"(\n[ \t]*\n|\n(?= {0,3}(?:<!--|#{1,6}(?:[ \t]|\n|$))))")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _RAW_HTML_OPEN = re.compile(r"^ {0,3}<(pre|script|style|textarea)(?=[\s>]|$)", re.I)
 _HTML_BLOCK_TAG = re.compile(
@@ -69,7 +69,9 @@ def _strip_paragraph_code_spans(para: str, *, keep_single_line: bool = False, pr
             close_idx = indices[p]
             span = para[start:runs[close_idx][1]]
             if protect_html:
-                out.append(span.replace("<", "&lt;"))
+                # Only comment syntax needs shielding. Raw tags and their terminators
+                # must reach the block scanner unchanged, even between backticks.
+                out.append(span.replace("<!--", "&lt;!--"))
             else:
                 out.append(span if keep_single_line and "\n" not in span else _CODE_SPAN_SENTINEL)
             pos = runs[close_idx][1]
@@ -170,6 +172,8 @@ def strip_non_authoritative_markdown(
                 fence_len = len(marker)
                 continue
 
+        if _ATX_HEADING_RE.match(line):
+            in_blockquote = False
         if in_blockquote:
             # Drop lazy blockquote continuation lines until a blank line or structural break.
             continue

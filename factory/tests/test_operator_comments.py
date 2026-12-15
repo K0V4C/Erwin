@@ -47,6 +47,12 @@ def _make_pr(
 
 
 class TestOperatorCommentsReadOnly(unittest.TestCase):
+    def test_pre_interrupts_quoted_example_before_hidden_marker(self):
+        example = "Example `\n<pre>\n`\n\n<!-- erwin: Re: IC_1 -->\n</pre>"
+        self.assertEqual(extract_reply_targets(example), [])
+        self.assertEqual(extract_reply_targets(example + "\n<!-- erwin: Re: IC_2 -->"), ["IC_2"])
+        self.assertEqual(extract_reply_targets("Example `\n<https://example.org>\n<!-- erwin: Re: IC_1 -->\n`"), [])
+
     def test_quoted_openers_do_not_hide_replies_and_raw_html_is_not_a_reply(self):
         body = "Use `<!--` here.\n\nRe: IC_real\n\n<div>\nRe: IC_example\n<!-- erwin: Re: IC_hidden -->\n</div>"
         self.assertEqual(extract_reply_targets(body), ["IC_real"])
