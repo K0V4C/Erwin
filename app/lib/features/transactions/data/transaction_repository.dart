@@ -4,36 +4,40 @@ import 'package:erwin/core/storage/storage.dart';
 import '../domain/transaction.dart';
 
 final class TransactionRepository {
-  TransactionRepository(AppStorage storage)
-    : _store = storage.store,
-      _entities = storage.entityRepository<Transaction>(
-        collection: _collection,
-        codec: _codec,
-      );
+  TransactionRepository(AppStorage storage) : _store = storage.store;
   static const _collection = 'transactions';
   static const _codec = TransactionCodec();
   final LocalStore _store;
-  final EntityRepository<Transaction> _entities;
 
   Future<List<Transaction>> getAll() async {
-    // EntityRepository.getAll discards keys, so check identity before exposing edits.
     final records = await _store.getAll(_collection);
-    return records.entries.map((entry) {
-      final row = _codec.fromJson(entry.value);
-      if (entry.key != row.id.value) {
-        throw const StorageCorruptionError('Invalid transaction key.');
-      }
-      return row;
-    }).toList();
+    return records.entries.map(_decode).toList();
+  }
+
+  Transaction _decode(MapEntry<String, Map<String, Object?>> entry) {
+    final row = _codec.fromJson(entry.value);
+    if (entry.key != row.id.value) {
+      throw const StorageCorruptionError('Invalid transaction key.');
+    }
+    return row;
   }
 
   Future<void> save(Transaction row) =>
-      _commit(() => _entities.save(row.id, row));
-  Future<bool> delete(EntityId id) => _commit(() => _entities.delete(id));
+      _commit((tx) => tx.put(_collection, row.id.value, _codec.toJson(row)));
+  Future<bool> delete(EntityId id) =>
+      _commit((tx) => tx.delete(_collection, id.value));
 
-  Future<T> _commit<T>(Future<T> Function() write) async {
+  Future<T> _commit<T>(T Function(StorageTransaction) write) async {
     try {
-      return await write();
+      // Validate the exact draft being mutated, not a separate earlier read.
+      return await _store.transaction<T>((tx) {
+        for (final entry in tx.getCollection(_collection).entries) {
+          _decode(entry);
+        }
+        return write(tx);
+      });
+    } on StorageCorruptionError {
+      throw const StorageCorruptionError('Invalid transaction collection.');
     } on Exception {
       throw const StorageIoError('Could not commit transaction.');
     }

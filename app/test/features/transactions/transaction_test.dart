@@ -30,6 +30,7 @@ void main() {
       '1.001',
       '90071992547409.92',
       '9999999999999999999999',
+      '${'0' * 100}1',
     ]) {
       expect(
         Transaction.parseAmount(text, CurrencyCode.eur),

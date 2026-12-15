@@ -41,6 +41,93 @@ void viewport(WidgetTester tester, bool desktop) {
 }
 
 void main() {
+  testWidgets('tablet table scrolls above the shell FAB', (tester) async {
+    viewport(tester, false);
+    tester.view.physicalSize = const Size(800, 1024);
+    final storage = await sampleStorage();
+    addTearDown(storage.close);
+    final repo = TransactionRepository(storage);
+    for (var i = 0; i < 18; i++) {
+      await repo.save(
+        Transaction(
+          id: EntityId.generate(),
+          type: TransactionType.expense,
+          amount: const Money.fromMinorUnits(120, CurrencyCode.eur),
+          date: LocalDate(2024, 3, 20),
+          category: 'Food',
+          title: 'Lunch $i',
+          createdAt: DateTime.utc(2024),
+          updatedAt: DateTime.utc(2024),
+        ),
+      );
+    }
+    await tester.pumpWidget(ErwinApp(storage: storage));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(ListView).first, const Offset(0, -3000));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getBottomLeft(find.text('Farm stand')).dy,
+      lessThan(
+        tester
+            .getTopLeft(find.byKey(ErwinNavigationShell.mobileQuickAddKey))
+            .dy,
+      ),
+    );
+  });
+  testWidgets('mobile long titles keep trailing amounts aligned', (
+    tester,
+  ) async {
+    viewport(tester, false);
+    final storage = await sampleStorage();
+    addTearDown(storage.close);
+    final repo = TransactionRepository(storage);
+    const codec = TransactionCodec();
+    final first = (await repo.getAll()).firstWhere(
+      (r) => r.title == 'Market basket',
+    );
+    await repo.save(
+      codec.fromJson({
+        ...codec.toJson(first),
+        'title': 'The long name of a neighbourhood farmers market',
+      }),
+    );
+    await tester.pumpWidget(ErwinApp(storage: storage));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getTopRight(find.text('EUR 42.80')).dx,
+      tester.getTopRight(find.text('EUR 850.00')).dx,
+    );
+    await repo.save(
+      codec.fromJson({...codec.toJson(first), 'minorUnits': 9007199254740991}),
+    );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(ErwinApp(storage: storage));
+    await tester.pumpAndSettle();
+    expect(find.text('EUR 90071992547409.91'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets(
+    'desktop at double text scale retains sorting and selected inspector',
+    (tester) async {
+      viewport(tester, true);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final storage = await sampleStorage();
+      addTearDown(storage.close);
+      await tester.pumpWidget(ErwinApp(storage: storage));
+      await tester.pumpAndSettle();
+      expect(find.byType(ErwinMasterDetailPane), findsOneWidget);
+      await tester.tap(find.text('Market basket'));
+      await tester.pumpAndSettle();
+      await tap(tester, find.text('Title').first);
+      expect(
+        tester.getTopLeft(find.text('Bookshop')).dy,
+        lessThan(tester.getTopLeft(find.text('City rail')).dy),
+      );
+      expect(find.text('Fresh produce for the weekend.'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
   testWidgets(
     'corrupt rows block quick add; changing scope never rewrites or closes the old store',
     (tester) async {
@@ -57,6 +144,7 @@ void main() {
       await tester.pumpAndSettle();
       await tap(tester, find.byKey(ErwinNavigationShell.mobileQuickAddKey));
       expect(find.text('New transaction'), findsNothing);
+      expect(find.text('Retry loading transactions on Home.'), findsOneWidget);
       expect(find.textContaining('private'), findsNothing);
       expect(find.text('Could not load transactions'), findsOneWidget);
       final replacement = await sampleStorage();
@@ -75,6 +163,90 @@ void main() {
           : ErwinNavigationShell.mobileQuickAddKey,
     );
     group(desktop ? 'desktop' : 'mobile', () {
+      testWidgets('Undo restores only the latest consecutive deletion', (
+        tester,
+      ) async {
+        viewport(tester, desktop);
+        final storage = await sampleStorage();
+        addTearDown(storage.close);
+        final repo = TransactionRepository(storage);
+        final before = await repo.getAll();
+        final second = before.firstWhere((r) => r.title == 'Studio invoice');
+        await tester.pumpWidget(ErwinApp(storage: storage));
+        await tester.pumpAndSettle();
+        for (final title in ['Market basket', 'Studio invoice']) {
+          await tap(tester, find.text(title));
+          await tap(tester, find.text('Delete'));
+          await tap(tester, find.text('Delete').last);
+          expect(find.text('Undo'), findsOneWidget);
+        }
+        await tap(tester, find.text('Undo'));
+        final after = await repo.getAll();
+        expect(
+          after.map((r) => r.id),
+          unorderedEquals(
+            before.where((r) => r.title != 'Market basket').map((r) => r.id),
+          ),
+        );
+        const codec = TransactionCodec();
+        expect(
+          codec.toJson(after.singleWhere((r) => r.id == second.id)),
+          codec.toJson(second),
+        );
+      });
+      for (final deleting in [false, true]) {
+        testWidgets(
+          'same-frame cancel and back cannot dismiss pending ${deleting ? 'delete' : 'save'}',
+          (tester) async {
+            viewport(tester, desktop);
+            final backend = TestBackend();
+            final storage = AppStorage(store: LocalStore(backend: backend));
+            await storage.open();
+            addTearDown(storage.close);
+            final repo = TransactionRepository(storage);
+            await repo.save(
+              Transaction(
+                id: EntityId.generate(),
+                type: TransactionType.expense,
+                amount: const Money.fromMinorUnits(120, CurrencyCode.eur),
+                date: LocalDate(2024, 3, 20),
+                category: 'Food',
+                title: 'Lunch',
+                createdAt: DateTime.utc(2024),
+                updatedAt: DateTime.utc(2024),
+              ),
+            );
+            await tester.pumpWidget(ErwinApp(storage: storage));
+            await tester.pumpAndSettle();
+            await tap(tester, find.text('Lunch'));
+            await tap(tester, find.text(deleting ? 'Delete' : 'Edit'));
+            if (!deleting) await enter(tester, 'Title', 'Dinner');
+            final action = find.text(deleting ? 'Delete' : 'Save').last;
+            await tester.ensureVisible(action);
+            await tester.pumpAndSettle();
+            backend.writeGate = Completer<void>();
+            await tester.tap(action);
+            await tester.tap(find.text('Cancel'));
+            await tester.binding.handlePopRoute();
+            await tester.pumpAndSettle();
+            final stillOpen = find
+                .text(deleting ? 'Delete transaction?' : 'Edit transaction')
+                .evaluate()
+                .length;
+            backend.writeGate!.complete();
+            await tester.pumpAndSettle();
+            expect(stillOpen, 1);
+            if (deleting) {
+              expect(await repo.getAll(), isEmpty);
+              await tap(tester, find.text('Undo'));
+              expect((await repo.getAll()).single.title, 'Lunch');
+            } else {
+              expect((await repo.getAll()).single.title, 'Dinner');
+              expect(find.text('Edit'), findsOneWidget);
+            }
+          },
+        );
+      }
       testWidgets(
         'delayed open, redacted retry, validation and one commit per save',
         (tester) async {
@@ -88,6 +260,7 @@ void main() {
           expect(find.text('Loading transactions'), findsWidgets);
           await tester.tap(add);
           await tester.pump();
+          expect(find.text('Please wait for transactions.'), findsOneWidget);
           expect(find.text('New transaction'), findsNothing);
           backend.readGate!.complete();
           await tester.pumpAndSettle();
@@ -100,6 +273,13 @@ void main() {
           await tap(tester, find.text('Save'));
           expect(find.text('Required'), findsNWidgets(2));
           expect(find.textContaining('positive EUR'), findsOneWidget);
+          for (final field in ['Title', 'Category', 'Notes (optional)']) {
+            await enter(tester, field, 'x' * 5000);
+            expect(find.textContaining('Too long'), findsOneWidget);
+            expect(find.text('x' * 5000), findsNothing);
+            await enter(tester, field, 'Draft');
+            expect(find.textContaining('Too long'), findsNothing);
+          }
           await enter(tester, 'Title', 'Lunch');
           await enter(tester, 'Category', 'Dining');
           await enter(tester, 'Date', '2023-02-29');
@@ -110,6 +290,10 @@ void main() {
           }
           expect(find.text('Use YYYY-MM-DD'), findsOneWidget);
           await enter(tester, 'Date', '2024-02-29');
+          await enter(tester, 'Amount', '${'0' * 90}1');
+          await tap(tester, find.text('Save'));
+          expect(find.text('New transaction'), findsOneWidget);
+          expect(await TransactionRepository(storage).getAll(), isEmpty);
           await enter(tester, 'Amount', '12.34');
           await choose(tester, 'Expense', 'Income');
           backend.failWrite = true;
@@ -188,7 +372,16 @@ void main() {
           expect(backend.writes, before + 1);
           await tap(tester, find.text('Delete'));
           backend.failWrite = true;
+          final semantics = tester.ensureSemantics();
           await tap(tester, find.text('Delete').last);
+          expect(
+            tester
+                .getSemantics(find.text('Could not delete. Nothing changed.'))
+                .flagsCollection
+                .isLiveRegion,
+            isTrue,
+          );
+          semantics.dispose();
           expect((await repo.getAll()).single.title, 'Reserve');
           backend.failWrite = false;
           await tap(tester, find.text('Retry'));
@@ -241,10 +434,24 @@ void main() {
           await choose(tester, 'Year', 'Custom range');
           await enter(tester, 'Start date', '2024-03-02');
           await enter(tester, 'End date', '2024-03-01');
+          final semantics = tester.ensureSemantics();
           await tap(tester, find.text('Apply'));
           expect(find.textContaining('must not precede'), findsOneWidget);
+          expect(
+            tester
+                .getSemantics(find.textContaining('must not precede'))
+                .flagsCollection
+                .isLiveRegion,
+            isTrue,
+          );
+          semantics.dispose();
           expect(find.text('City rail'), findsOneWidget);
           await enter(tester, 'End date', '2024-03-02');
+          await tap(tester, find.text('Apply'));
+          expect(find.text('Market basket'), findsOneWidget);
+          expect(find.text('Studio invoice'), findsOneWidget);
+          expect(find.text('Rainy day fund'), findsNothing);
+          await tap(tester, find.byTooltip('Change filters'));
           await choose(tester, 'All categories', 'Groceries');
           await choose(tester, 'All types', 'Income');
           await tap(tester, find.text('Apply'));
@@ -252,6 +459,21 @@ void main() {
           await tap(tester, find.text('Clear filters'));
           expect(find.text('Market basket'), findsOneWidget);
           expect(find.text('Edit'), findsNothing);
+          await tap(tester, find.byTooltip('Filters'));
+          await choose(tester, 'All categories', 'Groceries');
+          await tap(tester, find.text('Apply'));
+          expect(find.text('Market basket'), findsOneWidget);
+          expect(find.text('Farm stand'), findsOneWidget);
+          expect(find.text('Studio invoice'), findsNothing);
+          await tap(tester, find.textContaining('Clear filters'));
+          await tap(tester, find.byTooltip('Filters'));
+          await choose(tester, 'All types', 'Income');
+          await tap(tester, find.text('Apply'));
+          expect(find.text('Studio invoice'), findsOneWidget);
+          expect(find.text('Market basket'), findsNothing);
+          expect(find.text('Rainy day fund'), findsNothing);
+          await tap(tester, find.textContaining('Clear filters'));
+          expect(find.text('Market basket'), findsOneWidget);
         },
       );
     });

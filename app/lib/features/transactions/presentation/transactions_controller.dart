@@ -20,11 +20,12 @@ class TransactionsController extends ChangeNotifier {
     loading = true;
     notifyListeners();
     try {
-      if (!storage.isReady &&
-          ((!retry && storage.startupError != null) ||
-              !await storage.tryOpen())) {
-        failed = true;
-        return;
+      if (!storage.isReady) {
+        final canOpen = retry || storage.startupError == null;
+        if (!canOpen || !await storage.tryOpen()) {
+          failed = true;
+          return;
+        }
       }
       rows = await _repo.getAll();
       failed = false;

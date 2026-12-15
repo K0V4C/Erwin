@@ -23,6 +23,48 @@ void main() {
   );
   final json = codec.toJson(original);
 
+  for (final operation in ['save', 'delete']) {
+    test(
+      '$operation refuses malformed, future and miskeyed drafts after successful load',
+      () async {
+        final backend = InMemoryStorageBackend();
+        final storage = AppStorage.inMemory(backend: backend);
+        await storage.open();
+        addTearDown(storage.close);
+        final repo = TransactionRepository(storage);
+        await repo.save(original);
+        expect((await repo.getAll()).single.id, original.id);
+        for (final bad in [
+          {...json, 'version': 2},
+          {...json, 'title': ''},
+          {...json, 'id': EntityId.generate().value},
+        ]) {
+          for (final key in [original.id.value, EntityId.generate().value]) {
+            await storage.store.put('transactions', key, bad);
+            final before = backend.rawBytesSnapshot;
+            await expectLater(
+              operation == 'save'
+                  ? repo.save(original)
+                  : repo.delete(original.id),
+              throwsA(isA<StorageCorruptionError>()),
+            );
+            expect(backend.rawBytesSnapshot, before);
+            await storage.store.delete('transactions', key);
+            await repo.save(original);
+          }
+        }
+      },
+    );
+  }
+  test('oversized persisted fields fail before display', () {
+    for (final field in ['title', 'category', 'notes']) {
+      expect(
+        () => codec.fromJson({...json, field: 'x' * 5000}),
+        throwsA(isA<StorageCorruptionError>()),
+      );
+    }
+  });
+
   test('settings-only v1 remains byte-identical until first save; CRUD and exact undo survive reopen', () async {
     final backend = InMemoryStorageBackend();
     var storage = AppStorage.inMemory(backend: backend);

@@ -81,9 +81,7 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
         filter.range != null || filter.category != null || filter.type != null;
     return LayoutBuilder(
       builder: (context, box) {
-        final wide =
-            box.maxWidth >= kErwinTwoPaneMinWidth &&
-            MediaQuery.textScalerOf(context).scale(16) <= 22;
+        final wide = box.maxWidth >= kErwinTwoPaneMinWidth;
         final rows = wide
             ? filter.apply(controller.rows, sort: sort, ascending: ascending)
             : filter.apply(controller.rows);
@@ -101,11 +99,19 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
           ],
         );
         if (rows.isEmpty) {
-          return ErwinStateView.empty(
-            title: 'No matching transactions',
-            message: 'Try a different date, category or type.',
-            actionLabel: 'Clear filters',
-            onAction: () => setState(() => filter = const TransactionFilter()),
+          return Column(
+            children: [
+              toolbar,
+              Expanded(
+                child: ErwinStateView.empty(
+                  title: 'No matching transactions',
+                  message: 'Try a different date, category or type.',
+                  actionLabel: 'Clear filters',
+                  onAction: () =>
+                      setState(() => filter = const TransactionFilter()),
+                ),
+              ),
+            ],
           );
         }
         final master = ListView.builder(
@@ -123,7 +129,9 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
                       alignment: Alignment.centerLeft,
                       child: TextButton.icon(
                         icon: const Icon(Icons.close),
-                        label: Text('Clear filters · ${rows.length} results'),
+                        label: Text(
+                          'Clear filters · ${rows.length} ${rows.length == 1 ? 'result' : 'results'}',
+                        ),
                         onPressed: () =>
                             setState(() => filter = const TransactionFilter()),
                       ),
@@ -142,25 +150,37 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
             );
           },
         );
-        if (!wide) {
-          return Padding(
-            padding: EdgeInsets.only(
-              bottom: MediaQuery.sizeOf(context).width < kErwinDesktopBreakpoint
-                  ? 64
-                  : 0,
-            ),
-            child: master,
-          );
-        }
-        return ErwinMasterDetailPane(
-          masterFlex: 7,
-          detailFlex: 3,
-          master: master,
-          detail: current == null
-              ? null
-              : ErwinPanelCard(
-                  padding: EdgeInsets.zero,
-                  child: _Details(controller, current),
+        final mobileShell =
+            MediaQuery.sizeOf(context).width < kErwinDesktopBreakpoint;
+        return Padding(
+          padding: EdgeInsets.only(
+            bottom: mobileShell
+                ? kFloatingActionButtonMargin + tokens.minTapTarget
+                : 0,
+          ),
+          child: !wide
+              ? master
+              : ErwinMasterDetailPane(
+                  masterFlex: 7,
+                  detailFlex: 3,
+                  master: LayoutBuilder(
+                    builder: (context, bounds) {
+                      final textSize = theme.textTheme.bodyMedium!.fontSize!;
+                      final minWidth =
+                          MediaQuery.textScalerOf(context).scale(textSize) * 36;
+                      if (bounds.maxWidth >= minWidth) return master;
+                      return SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: SizedBox(width: minWidth, child: master),
+                      );
+                    },
+                  ),
+                  detail: current == null
+                      ? null
+                      : ErwinPanelCard(
+                          padding: EdgeInsets.zero,
+                          child: _Details(controller, current),
+                        ),
                 ),
         );
       },
@@ -211,13 +231,20 @@ class _TransactionsScreenState extends State<TransactionsScreen> {
                     children: [
                       SizedBox(
                         width: double.infinity,
-                        child: Wrap(
-                          alignment: WrapAlignment.spaceBetween,
+                        child: OverflowBar(
+                          alignment: MainAxisAlignment.spaceBetween,
+                          overflowAlignment: OverflowBarAlignment.end,
                           spacing: tokens.spacingSm,
                           children: [
-                            Text(row.title, style: theme.textTheme.titleMedium),
+                            Text(
+                              row.title,
+                              style: theme.textTheme.titleMedium,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                             Text(
                               row.amount.toString(),
+                              textAlign: TextAlign.end,
                               style: theme.textTheme.titleMedium,
                             ),
                           ],
@@ -371,72 +398,96 @@ class _Details extends StatelessWidget {
     bool deleting = false;
     bool failed = false;
     final messenger = ScaffoldMessenger.of(context);
-    final deleted = await showDialog<bool>(
+    final detailRoute = ModalRoute.of(context);
+    await showDialog<void>(
       context: context,
-      builder: (_) => StatefulBuilder(
-        builder: (dialog, update) => PopScope(
-          canPop: !deleting,
-          child: AlertDialog(
-            scrollable: true,
-            title: const Text('Delete transaction?'),
-            content: Text(
-              failed
-                  ? 'Could not delete. Nothing changed.'
-                  : 'This will remove the transaction from this device.',
+      barrierDismissible: false,
+      builder: (dialog) {
+        final route = ModalRoute.of(dialog)!;
+        void cancel() {
+          if (!deleting && route.isCurrent) Navigator.pop(dialog);
+        }
+
+        Future<void> confirm(StateSetter update) async {
+          if (deleting || !route.isCurrent) return;
+          update(() => deleting = true);
+          final success = await controller.write(row, delete: true);
+          if (!success) {
+            if (dialog.mounted && route.isCurrent) {
+              update(() {
+                deleting = false;
+                failed = true;
+              });
+            }
+            return;
+          }
+          if (dialog.mounted && route.isCurrent) Navigator.pop(dialog);
+          if (mobile && context.mounted && detailRoute?.isCurrent == true) {
+            Navigator.pop(context);
+          }
+          if (messenger.mounted) offerUndo(messenger, row);
+        }
+
+        return StatefulBuilder(
+          builder: (dialog, update) => PopScope<void>(
+            canPop: false,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop) cancel();
+            },
+            child: AlertDialog(
+              scrollable: true,
+              title: const Text('Delete transaction?'),
+              content: Semantics(
+                liveRegion: true,
+                child: Text(
+                  failed
+                      ? 'Could not delete. Nothing changed.'
+                      : 'Remove “${row.title}” (${row.amount}) from this device?',
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: deleting ? null : cancel,
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: deleting ? null : () => confirm(update),
+                  child: Text(failed ? 'Retry' : 'Delete'),
+                ),
+              ],
             ),
-            actions: [
-              TextButton(
-                onPressed: deleting ? null : () => Navigator.pop(dialog),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: deleting
-                    ? null
-                    : () async {
-                        if (deleting) return;
-                        update(() => deleting = true);
-                        final success = await controller.write(
-                          row,
-                          delete: true,
-                        );
-                        if (!dialog.mounted) return;
-                        if (success) {
-                          Navigator.pop(dialog, true);
-                          return;
-                        }
-                        update(() {
-                          deleting = false;
-                          failed = true;
-                        });
-                      },
-                child: Text(failed ? 'Retry' : 'Delete'),
-              ),
-            ],
           ),
-        ),
-      ),
+        );
+      },
     );
-    if (deleted != true || !messenger.mounted) return;
-    if (mobile && context.mounted) Navigator.pop(context);
-    void offerUndo({bool retry = false}) {
-      messenger.showSnackBar(
+  }
+
+  void offerUndo(
+    ScaffoldMessengerState messenger,
+    Transaction row, {
+    bool retry = false,
+  }) {
+    messenger
+      ..removeCurrentSnackBar()
+      ..showSnackBar(
         SnackBar(
+          persist: false,
+          duration: const Duration(seconds: 8),
           content: Text(
-            retry ? 'Could not restore transaction.' : 'Transaction deleted',
+            retry ? 'Could not restore transaction.' : 'Deleted “${row.title}”',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
           ),
           action: SnackBarAction(
             label: retry ? 'Retry' : 'Undo',
             onPressed: () async {
               if (!await controller.write(row) && messenger.mounted) {
-                offerUndo(retry: true);
+                offerUndo(messenger, row, retry: true);
               }
             },
           ),
         ),
       );
-    }
-
-    offerUndo();
   }
 
   @override
@@ -522,20 +573,34 @@ class _FiltersState extends State<_Filters> {
       (widget.filter.range?.start ?? LocalDate.fromDateTime(DateTime.now()))
           .toIsoString();
   late String end = widget.filter.range?.end.toIsoString() ?? start;
-  String? error;
+  String? startError;
+  String? endError;
+
+  Widget? fieldError(String? message) => message == null
+      ? null
+      : Semantics(
+          liveRegion: true,
+          child: Text(
+            message,
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
+        );
 
   void apply() {
     final first = LocalDate.tryParse(start);
     final last = LocalDate.tryParse(end);
-    if (period != DateFilter.all &&
-        (first == null || period == DateFilter.custom && last == null)) {
-      setState(() => error = 'Use YYYY-MM-DD for dates.');
-      return;
-    }
-    if (period == DateFilter.custom && last! < first!) {
-      setState(() => error = 'End date must not precede start date.');
-      return;
-    }
+    const invalid = 'Use YYYY-MM-DD for dates.';
+    setState(() {
+      startError = period != DateFilter.all && first == null ? invalid : null;
+      endError = null;
+      if (period != DateFilter.custom) return;
+      if (last == null) {
+        endError = invalid;
+      } else if (first != null && last < first) {
+        endError = 'End date must not precede start date.';
+      }
+    });
+    if (startError != null || endError != null) return;
     final range = switch (period) {
       DateFilter.all => null,
       DateFilter.month => MonthlyInterval().periodContaining(first!),
@@ -583,13 +648,16 @@ class _FiltersState extends State<_Filters> {
             ],
             onChanged: (value) => setState(() {
               period = value!;
-              error = null;
+              startError = endError = null;
             }),
           ),
           if (period != DateFilter.all)
             TextFormField(
               initialValue: start,
+              maxLength: 32,
               decoration: InputDecoration(
+                error: fieldError(startError),
+                counterText: '',
                 labelText: period == DateFilter.custom
                     ? 'Start date'
                     : 'Date in ${period.name}',
@@ -600,16 +668,14 @@ class _FiltersState extends State<_Filters> {
           if (period == DateFilter.custom)
             TextFormField(
               initialValue: end,
-              decoration: const InputDecoration(
+              maxLength: 32,
+              decoration: InputDecoration(
+                error: fieldError(endError),
+                counterText: '',
                 labelText: 'End date',
                 hintText: 'YYYY-MM-DD',
               ),
               onChanged: (value) => end = value,
-            ),
-          if (error != null)
-            Text(
-              error!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
             ),
           DropdownButtonFormField<String>(
             initialValue: category ?? '',

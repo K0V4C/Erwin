@@ -47,7 +47,6 @@ class _ErwinAppState extends State<ErwinApp> {
       storage: _effectiveStorage,
       child: MaterialApp(
         key: ObjectKey(_effectiveStorage),
-        debugShowCheckedModeBanner: false,
         title: 'Erwin',
         theme: AppTheme.light(),
         darkTheme: AppTheme.dark(),
@@ -90,15 +89,17 @@ class _WorkspaceState extends State<_Workspace> {
         unawaited(showTransactionForm(context, controller));
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            controller.failed
-                ? 'Retry loading transactions on Home.'
-                : 'Please wait for transactions.',
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              controller.failed
+                  ? 'Retry loading transactions on Home.'
+                  : 'Please wait for transactions.',
+            ),
           ),
-        ),
-      );
+        );
     },
   );
 }

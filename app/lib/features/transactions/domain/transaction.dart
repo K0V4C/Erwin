@@ -10,6 +10,11 @@ enum TransactionType {
 }
 
 final class Transaction {
+  static const titleLimit = 160;
+  static const categoryLimit = 64;
+  static const notesLimit = 2048;
+  static const amountLimit = 32;
+
   Transaction({
     required this.id,
     required this.type,
@@ -26,6 +31,9 @@ final class Transaction {
        title = title.trim() {
     if (this.category.isEmpty ||
         this.title.isEmpty ||
+        title.length > titleLimit ||
+        category.length > categoryLimit ||
+        (notes?.length ?? 0) > notesLimit ||
         !validAmount(amount) ||
         !createdAt.isUtc ||
         !updatedAt.isUtc ||
@@ -50,6 +58,7 @@ final class Transaction {
       amount.isPositive && amount.minorUnits <= 9007199254740991;
 
   static Money? parseAmount(String input, CurrencyCode currency) {
+    if (input.length > amountLimit) return null;
     try {
       final amount = Money.parseDecimal(input, currency);
       return validAmount(amount) ? amount : null;

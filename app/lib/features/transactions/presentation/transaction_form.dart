@@ -1,6 +1,7 @@
 import 'package:erwin/core/domain/domain.dart';
 import 'package:erwin/core/navigation/navigation.dart';
 import 'package:erwin/core/theme/app_theme.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../domain/transaction.dart';
@@ -13,7 +14,13 @@ Future<void> showTransactionForm(
 ]) {
   final dialog = MediaQuery.sizeOf(context).width >= kErwinDesktopBreakpoint;
   final form = _TransactionForm(controller, row, dialog);
-  if (dialog) return showDialog<void>(context: context, builder: (_) => form);
+  if (dialog) {
+    return showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => form,
+    );
+  }
   return Navigator.of(context)
       .push(MaterialPageRoute<void>(builder: (_) => form));
 }
@@ -41,9 +48,34 @@ class _TransactionFormState extends State<_TransactionForm> {
   late String notes = widget.row?.notes ?? '';
   bool saving = false;
   bool failed = false;
+  final limits = <String, String>{};
+
+  TextInputFormatter limit(String field, int max) =>
+      TextInputFormatter.withFunction((old, next) {
+        if (next.text.length > max) {
+          setState(
+            () => limits[field] =
+                'Too long (maximum $max). Enter a shorter value.',
+          );
+          return old;
+        }
+        if (limits.containsKey(field)) setState(() => limits.remove(field));
+        return next;
+      });
+
+  void cancel() {
+    if (!saving && ModalRoute.isCurrentOf(context) == true) {
+      Navigator.pop(context);
+    }
+  }
 
   Future<void> save() async {
-    if (saving || !form.currentState!.validate()) return;
+    if (saving ||
+        ModalRoute.isCurrentOf(context) != true ||
+        !form.currentState!.validate() ||
+        limits.isNotEmpty) {
+      return;
+    }
     FocusScope.of(context).unfocus();
     setState(() {
       saving = true;
@@ -71,7 +103,7 @@ class _TransactionFormState extends State<_TransactionForm> {
     );
     if (!mounted) return;
     if (saved) {
-      Navigator.pop(context);
+      if (ModalRoute.isCurrentOf(context) == true) Navigator.pop(context);
       return;
     }
     setState(() {
@@ -111,6 +143,8 @@ class _TransactionFormState extends State<_TransactionForm> {
             ),
             TextFormField(
               initialValue: title,
+              inputFormatters: [limit('title', Transaction.titleLimit)],
+              forceErrorText: limits['title'],
               enabled: !saving,
               decoration: const InputDecoration(
                 labelText: 'Title',
@@ -121,18 +155,18 @@ class _TransactionFormState extends State<_TransactionForm> {
             ),
             TextFormField(
               initialValue: amount,
+              inputFormatters: [limit('amount', Transaction.amountLimit)],
+              forceErrorText: limits['amount'],
               enabled: !saving,
               decoration: const InputDecoration(
                 labelText: 'Amount',
                 errorMaxLines: 4,
               ),
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
-              ),
+              keyboardType: TextInputType.text,
               onChanged: (value) => amount = value,
               validator: (_) =>
                   Transaction.parseAmount(amount, currency) == null
-                  ? 'Enter a positive ${currency.code} amount (max ${currency.minorUnitDigits} decimal places) within range.'
+                  ? 'Enter a positive ${currency.code} amount (${currency.minorUnitDigits == 0 ? 'whole amounts only' : 'use . and up to ${currency.minorUnitDigits} decimal places'}) within range.'
                   : null,
             ),
             DropdownButtonFormField<CurrencyCode>(
@@ -147,6 +181,8 @@ class _TransactionFormState extends State<_TransactionForm> {
             ),
             TextFormField(
               initialValue: date,
+              inputFormatters: [limit('date', 10)],
+              forceErrorText: limits['date'],
               enabled: !saving,
               decoration: const InputDecoration(
                 labelText: 'Date',
@@ -158,6 +194,8 @@ class _TransactionFormState extends State<_TransactionForm> {
             ),
             TextFormField(
               initialValue: category,
+              inputFormatters: [limit('category', Transaction.categoryLimit)],
+              forceErrorText: limits['category'],
               enabled: !saving,
               decoration: const InputDecoration(labelText: 'Category'),
               onChanged: (value) => category = value,
@@ -165,6 +203,8 @@ class _TransactionFormState extends State<_TransactionForm> {
             ),
             TextFormField(
               initialValue: notes,
+              inputFormatters: [limit('notes', Transaction.notesLimit)],
+              forceErrorText: limits['notes'],
               enabled: !saving,
               decoration: const InputDecoration(labelText: 'Notes (optional)'),
               maxLines: 3,
@@ -183,12 +223,18 @@ class _TransactionFormState extends State<_TransactionForm> {
               spacing: tokens.spacingSm,
               children: [
                 TextButton(
-                  onPressed: saving ? null : () => Navigator.pop(context),
+                  onPressed: saving ? null : cancel,
                   child: const Text('Cancel'),
                 ),
                 FilledButton(
                   onPressed: saving ? null : save,
-                  child: Text(failed ? 'Retry' : 'Save'),
+                  child: Text(
+                    saving
+                        ? 'Saving…'
+                        : failed
+                        ? 'Retry'
+                        : 'Save',
+                  ),
                 ),
               ],
             ),
@@ -196,8 +242,11 @@ class _TransactionFormState extends State<_TransactionForm> {
         ),
       ),
     );
-    return PopScope(
-      canPop: !saving,
+    return PopScope<void>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) cancel();
+      },
       child: widget.dialog
           ? Dialog(child: SizedBox(width: 480, child: content))
           : Scaffold(
