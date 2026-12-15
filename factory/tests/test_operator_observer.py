@@ -1427,6 +1427,26 @@ class TestOperatorObserverSlice1(unittest.TestCase):
         self.assertTrue(parse_cost_impact(quoted).valid)
         self.assertFalse(parse_cost_impact(quoted + "- Cost-Spike Risk: spike-risk\n").valid)
 
+    def test_block_openers_interrupt_inline_spans_even_without_a_closer(self):
+        for opening, closing in (("<!--", ""), ("<pre>", "</pre>\n"), ("   <PRE>", "</PRE>\n")):
+            with self.subTest(opening=opening):
+                hidden = f"Example `\n{opening}\n`\n\n{PLAIN_COST_BODY}{closing}"
+                self.assertFalse(parse_cost_impact(hidden).valid)
+                if closing:
+                    self.assertTrue(parse_cost_impact(hidden + BOLD_COST_BODY).valid)
+        self.assertFalse(parse_cost_impact("Literal ``\n<!--\n``.\n\n" + BOLD_COST_BODY).valid)
+
+    def test_indented_cost_headings_and_section_boundaries(self):
+        fields = PLAIN_COST_BODY.split("\n", 1)[1]
+        for spaces in range(4):
+            indent = " " * spaces
+            with self.subTest(spaces=spaces):
+                self.assertTrue(parse_cost_impact(indent + PLAIN_COST_BODY).valid)
+            for heading in ("# Example", "## Example"):
+                with self.subTest(spaces=spaces, heading=heading):
+                    self.assertFalse(parse_cost_impact(f"## Cost Impact\n\n{indent}{heading}\n{fields}").valid)
+        self.assertFalse(parse_cost_impact("    " + PLAIN_COST_BODY).valid)
+
     def test_raw_html_blocks_cannot_supply_a_cost_disclosure(self):
         for opening, closing in (
             ("<div>", "</div>"), ("<DETAILS open>", "</DETAILS>"), ("  <table>", "</table>"),
@@ -1443,7 +1463,7 @@ class TestOperatorObserverSlice1(unittest.TestCase):
         self.assertTrue(parse_cost_impact("<div>\n\n" + PLAIN_COST_BODY + "\n</div>").valid)
 
     def test_quoted_comment_syntax_preserves_real_disclosures_and_conflicts(self):
-        for quote in ("Use `<!--` for comments.", "Use ``a ` <!-- example``.", "Literal ``\n<!--\n``."):
+        for quote in ("Use `<!--` for comments.", "Use ``a ` <!-- example``.", "Literal ``\nexample <!--\n``."):
             with self.subTest(quote=quote):
                 self.assertTrue(parse_cost_impact(quote + "\n\n" + BOLD_COST_BODY).valid)
                 duplicate = BOLD_COST_BODY + quote + "\n- Cost-Spike Risk: spike-risk\n"

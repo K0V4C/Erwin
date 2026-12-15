@@ -702,6 +702,106 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
                 reader_conn.commit()
                 reader_conn.close()
 
+    def test_one_success_slot_waiting_get_and_signed_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entered = threading.Event()
+            store = WebhookReceiverStore(Path(tmp) / "one.sqlite3")
+            srv = ReceiverHTTPServer(
+                host="127.0.0.1", port=0, store=store, webhook_secret=b"fixture",
+                expected_repo="K0V4C/Erwin", operator_tokens={"K0V4C": TOK_K},
+                max_requests=1, on_wait_enter=lambda _: entered.set(),
+            )
+
+            def waiting_get():
+                with closing(http.client.HTTPConnection(*srv.server_address, timeout=6)) as conn:
+                    conn.request("GET", "/wakes/next?wait_seconds=4", headers={"Authorization": f"Bearer {TOK_K}"})
+                    with conn.getresponse() as response:
+                        return response.status, json.loads(response.read())
+
+            with srv, ThreadPoolExecutor(max_workers=2) as pool:
+                serving = pool.submit(srv.serve_bounded, duration_seconds=5)
+                waiting = pool.submit(waiting_get)
+                self.assertTrue(entered.wait(2))
+                raw = _sample_issue_comment_payload()
+                with closing(http.client.HTTPConnection(*srv.server_address, timeout=3)) as conn:
+                    conn.request("POST", "/webhook", body=raw, headers={
+                        "X-Hub-Signature-256": sign_payload(b"fixture", raw),
+                        "X-GitHub-Delivery": "only-slot", "X-GitHub-Event": "issue_comment",
+                    })
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(json.loads(response.read())["status"], "accepted")
+                status, body = waiting.result(timeout=5)
+                self.assertEqual(status, 503)
+                self.assertEqual(body["status"], "busy")
+                self.assertEqual(serving.result(timeout=5), 1)
+                self.assertEqual(srv.handled_requests, 1)
+                self.assertEqual(store.read_next_wake("K0V4C", after_seq=0)["wake"]["delivery_id"], "only-slot")
+
+    def test_bounded_count_includes_waiter_finishing_during_drain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entered = threading.Event()
+            srv = ReceiverHTTPServer(
+                host="127.0.0.1", port=0, store=WebhookReceiverStore(Path(tmp) / "drain.sqlite3"),
+                webhook_secret=b"fixture", expected_repo="K0V4C/Erwin", operator_tokens={"K0V4C": TOK_K},
+                max_requests=1, on_wait_enter=lambda _: entered.set(),
+            )
+            with srv, ThreadPoolExecutor(max_workers=1) as pool, closing(
+                http.client.HTTPConnection(*srv.server_address, timeout=6)
+            ) as conn:
+                serving = pool.submit(srv.serve_bounded, duration_seconds=5)
+                conn.request("GET", "/wakes/next?wait_seconds=4", headers={"Authorization": f"Bearer {TOK_K}"})
+                self.assertTrue(entered.wait(2))
+                # Only the bounded loop's drain notification can release this waiter early.
+                with srv._wake_cond:
+                    srv._stopping = True
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertIsNone(json.loads(response.read())["wake"])
+                self.assertEqual(serving.result(timeout=5), 1)
+                self.assertEqual(srv.handled_requests, 1)
+
+    def test_inflight_delivery_reserves_last_slot_and_quota_failure_releases_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WebhookReceiverStore(Path(tmp) / "quota.sqlite3")
+            srv = ReceiverHTTPServer(
+                host="127.0.0.1", port=0, store=store, webhook_secret=b"fixture",
+                expected_repo="K0V4C/Erwin", operator_tokens={"K0V4C": TOK_K}, max_requests=1,
+            )
+            entered, release = threading.Event(), threading.Event()
+            enqueue = store.enqueue_delivery
+
+            def fail_first(envelope, operators):
+                if envelope.delivery_id == "first":
+                    entered.set()
+                    release.wait(4)
+                    raise StorageQuotaExceededError("fixture")
+                return enqueue(envelope, operators)
+
+            def post(delivery):
+                raw = _sample_issue_comment_payload()
+                with closing(http.client.HTTPConnection(*srv.server_address, timeout=6)) as conn:
+                    conn.request("POST", "/webhook", body=raw, headers={
+                        "X-Hub-Signature-256": sign_payload(b"fixture", raw),
+                        "X-GitHub-Delivery": delivery, "X-GitHub-Event": "issue_comment",
+                    })
+                    with conn.getresponse() as response:
+                        response.read()
+                        return response.status
+
+            with srv, mock.patch.object(store, "enqueue_delivery", side_effect=fail_first), ThreadPoolExecutor(2) as pool:
+                serving = pool.submit(srv.serve_bounded, duration_seconds=7)
+                first = pool.submit(post, "first")
+                try:
+                    self.assertTrue(entered.wait(2))
+                    self.assertEqual(post("second"), 503)
+                    self.assertIsNone(store.read_next_wake("K0V4C", after_seq=0)["wake"])
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=5), 507)
+                self.assertEqual(post("retry"), 200)
+                self.assertEqual(serving.result(timeout=5), 1)
+
     def test_bounded_concurrency_503_slow_deadline_max_requests_ipv6_and_response_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = WebhookReceiverStore(Path(tmp) / "conc.sqlite3")
