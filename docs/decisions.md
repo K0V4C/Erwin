@@ -47,7 +47,7 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Options:** A) Strip only fenced/blockquote markdown, reject all non-owner Co-authored-by trailers, and check only PR-level cost risk; B) Strip CommonMark variable-backtick inline/multiline code spans + require standalone hidden markers while preserving legacy Re:, allow only the exact official Copilot trailer alongside independent verified owner author/committer checks with noreply-only human trailers (zero substring trust), and require every core and inferred specialist slot to report cost_spike_risk with spike-risk propagating to human-only COMMENT.
 - **Choice:** B: prevents quoted/inline examples from spoofing markers without losing genuine markers after backticked prose, allows standard factory commits with verified owner identity while holding lookalikes/outsiders, and blocks auto-approval on incomplete or spike-risk per-slot cost evidence.
 
-## D-006: Bound local observer state and resume unfinished PR reads
+## D-009: Bound local observer state and resume unfinished PR reads
 - **Date:** 2026-12-14T02:08:10+00:00
 - **Job:** local-webhook-wakeup-prototype
 - **Status:** accepted
@@ -72,3 +72,11 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Options:** Launch workers directly and retry on timeout; or persist an owner-private intent, require a worker exit receipt, and reconcile remote state before releasing shared capacity.
 - **Choice:** Use the trusted Foreman as worker host, private completion receipts and shared Git leases. Keep unconfirmed effects reserved for reconciliation rather than repeating a write. Keep live mode disabled by default.
 - **Review Note (2026-12-14T21:28:03+00:00):** Owner approved separating effects into host.py and worker and reply policy into writer.py. This keeps github_client.py read-only and leaves comments.py responsible for inbound reconciliation, not publishing. No rollout or merge authorization.
+
+## D-006: Offline-first atomic JSON-envelope LocalStore with thin StorageBackend adapters and InheritedWidget DI
+- **Date:** 2026-12-12T22:04:40+00:00
+- **Job:** issue-19-6e24044dbdb7416cac564bdae19a3fc9
+- **Status:** accepted
+- **Context:** Issue #19 required an offline-first local storage engine, deterministic forward schema migrations, atomic persistence, typed corruption/permission errors, and DI wiring working across all 6 Flutter platforms (Android, iOS, macOS, Linux, Windows, Web) with minimal dependencies and Syncthing-safe future compatibility (#21).
+- **Options:** 1) Pure-Dart atomic JSON-envelope LocalStore behind a 2-method StorageBackend interface (FileStorageBackend + path_provider on native, dart:js_interop KeyValueStorageBackend on Web, InMemoryStorageBackend in tests) with AppStorage/StorageScope InheritedWidget DI; 2) SQLite/Drift with FFI + WASM workers and third-party DI (get_it/riverpod).
+- **Choice:** Option 1: Maximizes shared cross-platform Dart code, avoids native SQLite/WASM/codegen build complexity across 6 targets, guarantees atomic temp-file+flush+rename commits without raw live SQLite WAL files, adds only first-party path_provider, and keeps DI zero-dependency and widget-tree scoped. Native filesystem tests are split between cross-platform `file_storage_backend_test.dart` (all OSes, including injectable permission/alias/traversal/payload-cap coverage) and `@TestOn('posix')` `file_storage_backend_posix_test.dart` (real POSIX symlinks and `chmod 000` with hard non-root preconditions and zero runtime `markTestSkipped`).

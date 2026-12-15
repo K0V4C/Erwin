@@ -1,0 +1,182 @@
+"""Run the installed slash-command contract through the real CLI with offline transports."""
+
+import io
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+from factory.operator import cli, host
+from factory.tests import test_operator_host as fixtures
+from factory.tests import test_pr_monitor_skill as legacy
+from factory.tests.test_pr_monitor_skill import SKILL_PATH, extract_snapshot_script
+
+
+class OperatorInvocationTests(unittest.TestCase):
+    def setUp(self):
+        skill = SKILL_PATH.read_text(encoding="utf-8")
+        self.code = {"__name__": "monitor"}
+        exec(extract_snapshot_script(skill), self.code)
+        exec(re.search(r"```python\n(# pr-monitor-pass:.*?)```", skill, re.S)[1], self.code)
+        self.h = fixtures.HostTests()
+        self.h.setUp()
+        self.addCleanup(self.h.doCleanups)
+        self.repo = self.h.root
+        factory = self.repo / "factory"
+        raw = dict(self.h.fx.raw, escalation={"owners": ["K0V4C", "TeodorDjelic"]})
+        (factory / "config.json").write_text(json.dumps(raw))
+        self.local = factory / "config.local.json"
+        self.local.write_text('{"operator":{"enabled":true,"monitor_cutover":true}}')
+        self.state = factory / "jobs/pr-monitor/state.json"
+        self.enterContext(patch.object(host, "__file__", str(factory / "operator/host.py")))
+        self.enterContext(patch.dict(os.environ, GH_HOST="github.com"))
+        self.enterContext(patch.object(cli, "SubprocessGitHubReadClient", return_value=self.h.gh))
+        self.enterContext(patch("factory.operator.state.GitRefSharedStateStore", return_value=self.h.fx.shared))
+        self.enterContext(patch("factory.operator.github_client.read_remote_claims", return_value={}))
+        self.enterContext(patch.object(host.OwnerHost, "scan", side_effect=AssertionError("unexpected scan")))
+        self.enterContext(patch("subprocess.run", side_effect=self.offline))
+        self.code["pickup"] = self.code["compute_snapshot"] = self.fail
+        self.ready = dict(rollout=True, cost=True, disposable=True, shadow=True, exclusive=True)
+        self.calls = []
+        self.login = "K0V4C"
+
+    def offline(self, cmd, **kwargs):
+        if cmd[:3] != [sys.executable, "-m", "factory.operator"]:
+            return self.h.offline(cmd, **kwargs)
+        self.assertEqual(kwargs["cwd"], self.repo)
+        self.assertEqual(cmd[-6:], ["--repo", str(self.repo), "--operator", self.login, "--mode", "live"])
+        self.calls.append(cmd[3])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(cmd[3:])
+        self.assertEqual(code, 0, out.getvalue())
+        return subprocess.CompletedProcess(cmd, code, out.getvalue())
+
+    def foreman(self, stage, item=None):
+        if stage == "identity":
+            return self.login
+        if stage == "operator_ready":
+            return self.ready
+        self.calls.append(stage)
+        custody = json.loads(self.state.read_text())["operator_custody"][item["token"]]
+        self.assertEqual(custody["actor"], self.login)
+        if stage == "operator_launch":
+            self.assertEqual(item["skills"], {"gemini": "/ponytail-review"})
+            self.assertEqual(set(item["slots"]), {"gemini", "terra", "sol", "haiku", "security"})
+            return {slot: "worker-" + slot for slot in item["slots"]}
+        self.assertEqual(stage, "operator_wait")
+        self.assertEqual(item["agent_ids"], custody["agent_ids"])
+        return dict(exited=True, results={
+            slot: dict(slot=slot, model=model, pin=item["pin"], verdict="PASS", cost_risk="low")
+            for slot, model in item["slots"].items()
+        })
+
+    def invoke(self, mode="operator once"):
+        return self.code["monitor_pass"](self.repo, mode, self.foreman)
+
+    def test_installed_mode_executes_tick_custody_workers_and_completion_once(self):
+        self.invoke()
+        self.assertEqual(self.calls, ["tick", "ack-handoff", "operator_launch", "operator_wait", "complete-handoff"])
+        self.assertEqual(self.h.fx.events, ["APPROVE"])
+        self.assertFalse(self.h.fx.shared.read("capacity")[1])
+        self.invoke()
+        self.assertEqual(self.calls.count("operator_launch"), 1)
+        self.assertEqual(self.h.fx.events, ["APPROVE"])
+
+    def test_no_fallback_or_overlap_when_cutover_or_approval_is_missing(self):
+        for mode in ("once", "5m", "operator", "operator 5m"):
+            with self.assertRaises(RuntimeError):
+                self.invoke(mode)
+        for gate in self.ready:
+            with patch.dict(self.ready, {gate: False}), self.assertRaises(RuntimeError):
+                self.invoke()
+        self.login = "outside"
+        with self.assertRaises(RuntimeError):
+            self.invoke()
+        self.login = "K0V4C"
+        with self.code["locked_state"](self.state) as state:
+            state["worktrees"] = {"busy": {"token": "in-flight"}}
+        with self.assertRaises(RuntimeError):
+            self.invoke()
+        self.local.write_text('{"operator":{"enabled":true}}')
+        with self.assertRaises(RuntimeError):
+            self.invoke()
+        self.assertFalse(self.calls)
+
+    def test_invalid_telemetry_stops_before_tick(self):
+        self.h.fx.db.unlink()
+        with self.assertRaises(sqlite3.OperationalError):
+            self.invoke()
+        self.assertFalse(self.calls)
+
+    def test_unknown_exit_never_completes_or_relaunches(self):
+        def uncertain(stage, item=None):
+            if stage == "operator_wait":
+                self.addCleanup(self.h.original, ["git", "-C", str(self.repo), "worktree", "remove", item["path"]],
+                                capture_output=True, check=True)
+                return {"exited": False}
+            return self.foreman(stage, item)
+
+        with self.assertRaisesRegex(RuntimeError, "exit unconfirmed"):
+            self.code["monitor_pass"](self.repo, "operator once", uncertain)
+        self.invoke()
+        self.assertEqual(self.calls.count("operator_launch"), 1)
+        self.assertNotIn("complete-handoff", self.calls)
+        self.assertTrue(self.h.fx.shared.read("capacity")[1])
+        self.assertFalse(self.h.calls)
+
+    def test_refused_ack_leaves_custody_without_launch(self):
+        token = "b" * 32
+        ticket = dict(lane="intake", job_id="issue-11-" + "a"*32, token=token,
+                      deadline_at=int(time.time()) + 60)
+        calls = []
+
+        def refused(repo, me, command, *args):
+            calls.append(command)
+            return {"planned_actions": [ticket]} if command == "tick" else {"accepted": False}
+
+        self.code["operator_call"] = refused
+        with self.assertRaisesRegex(RuntimeError, "Unconfirmed operator custody"):
+            self.invoke()
+        with self.assertRaisesRegex(RuntimeError, "Existing custody"):
+            self.invoke()
+        self.assertEqual(calls, ["tick", "ack-handoff", "tick"])
+        self.assertFalse(self.calls)
+
+
+class OperatorIntakeTests(unittest.TestCase):
+    def test_consumes_bound_dispatch_intake_without_another_scan(self):
+        fixture = legacy.MonitorPassTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        ticket, = [e for e in fixture.code["scan"](fixture.repo) if e["event"] == "intake"]
+        ticket.update(lane="intake", token="c"*32, author=fixture.author, deadline_at=int(time.time()) + 60)
+        config = fixture.repo / "factory/config.local.json"
+        raw = json.loads(config.read_text())
+        raw["operator"] = dict(enabled=True, monitor_cutover=True)
+        config.write_text(json.dumps(raw))
+        fixture.stop = "spec_gate"
+
+        def foreman(stage, item=None):
+            if stage == "operator_ready":
+                return dict(rollout=True, cost=True, shadow=True, disposable=True, exclusive=True)
+            return fixture.foreman(stage, item)
+
+        def operator(repo, me, command, *args):
+            if command == "tick":
+                return {"planned_actions": [ticket]}
+            self.assertEqual((command, args), ("ack-handoff", ("--handoff-id", ticket["token"])))
+            return {"accepted": True}
+
+        fixture.code["operator_call"] = operator
+        fixture.code["monitor_pass"](fixture.repo, "operator once", foreman)
+        self.assertEqual(fixture.calls.count("dispatch"), 1)
+        self.assertEqual(fixture.calls.count("intake"), 1)
+        self.assertEqual(fixture.calls[-1], "spec_gate")
+        self.assertNotIn("build", fixture.calls)

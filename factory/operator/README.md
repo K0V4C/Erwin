@@ -4,7 +4,7 @@ This package implements **Slice 1** of Issue `#100` (`Refs #100`): a **disabled-
 
 ## Scope & Safety Boundaries
 - **Disabled by default:** `operator.enabled` defaults to `false` and `operator.mode` defaults to `disabled`. Every CLI subcommand returns a confirmed no-op JSON (`writes: 0`) without binding sockets, running `gh`/`git`, or touching disk unless explicitly opted into `--mode shadow --allow-shadow` (or boolean `operator.enabled: true` in gitignored `factory/config.local.json`).
-- **Strictly read-only observation:** `observe`, `status` and `serve-receiver` still reject live mode. The receiver never acknowledges writer work. The coordinator uses the same D-005 attribution and cost rules and D-006 bounded observer, with independent `planner/` and `writer/` state.
+- **Strictly read-only observation:** `observe`, `status` and `serve-receiver` still reject live mode. The receiver never acknowledges writer work. The coordinator uses the same D-005 attribution and cost rules and D-009 bounded observer, with independent `planner/` and `writer/` state.
 
 ## Coordination (Part A, not activated)
 
