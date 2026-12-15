@@ -309,18 +309,27 @@ Enforce these bounds across every tick:
 
    def report_pauses(repo, issues, claims, runner):
        keys = ("external", "external_contributor")
-       warning = re.compile(r'external[-_ ]contribut|"external"\s*:\s*true', re.I)
-       denial = re.compile(r'\b(?:the external contributor rule does not trigger|'
-                           r'not an external contributor, so no external-contributor escalation)\b', re.I)
-       caveat = re.compile(r'\?|\b(?:unless|if|except|but|however|yet|although|provided|assuming|'
-                           r'possibly|maybe|uncertain|unclear|unverified|pending|actually|instead|'
-                           r'not true|false|incorrect|external)\b', re.I)
+       warning = re.compile(r'external(?:[-_]|\s+)contribut|"external"\s*:\s*true', re.I)
+       denial = re.compile(r'^[ \t]*(?:verified owner:[ \t]*)?'
+                           r'(?:the external contributor rule does not trigger|'
+                           r'not an external contributor, so no external-contributor escalation)'
+                           r'\.?[ \t]*$', re.I | re.M)
+
+       def invalid_constant(value):
+           raise ValueError(value)
 
        def unique_fields(pairs):
-           fields = dict(pairs)
-           if len(fields) != len(pairs):
-               raise ValueError
+           fields = {}
+           for key, value in pairs:
+               if key.casefold() in keys:
+                   key = key.casefold()
+               if key in fields:
+                   raise ValueError
+               fields[key] = value
            return fields
+
+       def decode(text):
+           return json.loads(text, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
 
        def flagged(fields):
            return any(fields.get(k, False) is not False for k in keys)
@@ -381,15 +390,12 @@ Enforce these bounds across every tick:
                if (issue["author"] not in owners or any(prior.get(k) for k in ("external","labeled","owner_notified"))
                        or {"suspicious","factory:needs-human","needs-human","factory:parked"} & set(issue["labels"])):
                    continue
-               # A repeated key must not hide an earlier warning behind a final false.
-               fields = json.loads(contents["job.json"], object_pairs_hook=unique_fields)
-               if flagged(fields):
+               if flagged(decode(contents["job.json"])):
                    continue
-               risk = json.loads(contents["risk.json"] or "{}", object_pairs_hook=unique_fields)
+               risk = decode(contents["risk.json"] or "{}")
                if not isinstance(risk, dict) or risk_warning(risk):
                    continue
-               intake, denials = denial.subn(" ", contents["intake.md"])
-               if warning.search(intake) or (denials and caveat.search(intake)):
+               if warning.search(denial.sub("", contents["intake.md"])):
                    continue
                report["reason"] = "current pause or request unverifiable"
                entry = job["history"][-1]

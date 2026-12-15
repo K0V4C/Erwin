@@ -456,6 +456,28 @@ class PrMonitorSkillTests(unittest.TestCase):
             (directory/"intake.md").write_text(f"Verified owner: {note}.\nScope: reporting only.")
         self.assertEqual(self.spec_results(fixture), (reports, queries))
 
+    def test_spec_status_denial_context(self):
+        fixture = self.spec_fixture()
+        denial = "the External Contributor Rule does not trigger."
+        for n, note in enumerate((
+            "Verified owner: " + denial + "\nScope: retry if offline.",
+            denial + "\nImplementation pending spec approval.",
+            denial + "\nExternal contributor warning",
+            denial,
+        ), 101):
+            pause(self.work_dir, fixture, n)
+            directory = next((self.work_dir/"factory/jobs").glob(f"issue-{n}-*"))
+            (directory/"intake.md").write_text(note)
+            if n == 104:
+                (directory/"risk.json").write_text('{"External_Contributor":false}')
+        reports, queries = self.spec_results(fixture)
+        self.assertEqual(reports[103], ("unknown", "issue ownership or external hold"))
+        for n in (101, 102, 104):
+            with self.subTest(issue=n):
+                self.assertEqual(reports[n], ("approved", "owner approval by label"))
+        self.assertEqual(len(queries), 1)
+        self.assertEqual([arg for arg in queries[0] if arg.startswith("n")], ["n101=101", "n102=102", "n104=104"])
+
     def test_spec_status_denial_preserves_verification(self):
         fixture = self.spec_fixture()
         node = pause(self.work_dir, fixture)
@@ -492,8 +514,24 @@ class PrMonitorSkillTests(unittest.TestCase):
             (denial + ". However, ownership is uncertain.", {}, ""),
             (denial + "?", {}, ""),
             ("It is false that " + denial, {}, ""),
+            ("Cannot confirm that " + denial + ".", {}, ""),
+            ("It is not the case that " + denial + ".", {}, ""),
+            ("Unconfirmed: " + denial + ".", {}, ""),
+            (denial + " is wrong.", {}, ""),
+            ("Unconfirmed: not an external contributor, so no external-contributor escalation.", {}, ""),
             (denial, {"external_contributor": True}, ""),
+            (denial, {"External": True}, ""),
+            (denial, {"External_Contributor": 0}, ""),
+            (denial, {"external": False, "EXTERNAL": False}, ""),
             (denial, {}, '{"external": true}'),
+            (denial, {}, '{"External": true}'),
+            (denial, {}, '{"external": false, "External": true}'),
+            (denial, {}, '{"External": true, "external": false}'),
+            (denial, {}, '{"External": false, "external": false}'),
+            (denial, {}, '{"EXTERNAL": null}'),
+            (denial, {}, '{"score": NaN}'),
+            (denial, {}, '{"score": Infinity}'),
+            (denial, {}, '{"score": -Infinity}'),
             (denial, {}, '{"external_contributor":true,"external_contributor":false}'),
             (denial, {}, json.dumps({"note": '"external": true'})),
             (denial, {}, '{"notes":[{"external":true}]}'),
@@ -515,11 +553,12 @@ class PrMonitorSkillTests(unittest.TestCase):
             path = directory/"job.json"
             path.write_text(json.dumps(dict(json.loads(path.read_text()), **flags)))
         for n, change in enumerate(({"user": {}}, {"user": {"login":"other"}},
-                                    {"labels": [{"name":"suspicious"}]}, {}), 201):
+                                    {"labels": [{"name":"suspicious"}]}, {}, {}, {}), 201):
             pause(self.work_dir, fixture, n)
             fixture["issues"][-1].update(change)
         (jobs/"pr-monitor").mkdir()
-        (jobs/"pr-monitor/state.json").write_text('{"issues":{"204":{"owner_notified":true}}}')
+        prior = {n: {key: True} for n, key in enumerate(("owner_notified", "external", "labeled"), 204)}
+        (jobs/"pr-monitor/state.json").write_text(json.dumps({"issues": prior}))
         reports, queries = self.spec_results(fixture)
         for issue in fixture["issues"]:
             with self.subTest(issue=issue["number"]):
