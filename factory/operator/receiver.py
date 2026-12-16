@@ -954,10 +954,17 @@ class WebhookReceiverStore:
         )
 
         for op in operators:
-            cur_ttl = conn.execute(
-                "DELETE FROM wake_queue WHERE operator = ? AND received_epoch < ?",
+            # Clock rollback can expire an interior sequence while an earlier wake survives.
+            expired_through = conn.execute(
+                "SELECT MAX(seq) FROM wake_queue WHERE operator = ? AND received_epoch < ?",
                 (op, cutoff),
-            )
+            ).fetchone()[0]
+            ttl_deleted = 0
+            if expired_through is not None:
+                ttl_deleted = conn.execute(
+                    "DELETE FROM wake_queue WHERE operator = ? AND received_epoch < ?",
+                    (op, cutoff),
+                ).rowcount
             cur_cap = conn.execute(
                 """
                 DELETE FROM wake_queue
@@ -970,7 +977,7 @@ class WebhookReceiverStore:
                 """,
                 (op, op, self.max_wake_targets_per_operator),
             )
-            op_deleted = (cur_ttl.rowcount or 0) + (cur_cap.rowcount or 0)
+            op_deleted = ttl_deleted + (cur_cap.rowcount or 0)
             deleted += op_deleted
             if op_deleted > 0:
                 meta = conn.execute(
@@ -986,7 +993,7 @@ class WebhookReceiverStore:
                 new_min = int(min_row["m"]) if (min_row and min_row["m"] is not None) else (latest_seq + 1)
                 conn.execute(
                     "UPDATE operator_meta SET min_available_seq = ? WHERE operator = ?",
-                    (max(prev_min, new_min), op),
+                    (max(prev_min, new_min, (expired_through or 0) + 1), op),
                 )
         return deleted
 
@@ -1000,7 +1007,6 @@ class WebhookReceiverStore:
         if not op_list:
             raise ValueError("At least one operator is required to enqueue wakes.")
 
-        now_epoch = float(self._now_fn())
         existed_before = validate_db_files(self.db_path)
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1013,6 +1019,7 @@ class WebhookReceiverStore:
                     conn.commit()
                     return ("duplicate", [])
 
+                now_epoch = float(self._now_fn())
                 prune_pages_before = int(conn.execute("PRAGMA page_count").fetchone()[0])
                 pruned_rows = self._prune_locked(conn, now_epoch, op_list)
                 if pruned_rows > 0 or self._projected_db_bytes(conn) > self.max_db_bytes:

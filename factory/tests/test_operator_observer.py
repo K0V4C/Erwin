@@ -49,6 +49,7 @@ from factory.operator.receiver import (
     WebhookReceiverStore,
     sign_payload,
     validate_private_dir,
+    validate_webhook_delivery,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -391,7 +392,7 @@ class TestCanonicalShadowReads(unittest.TestCase):
             self.cfg.repo, gh_executable=str(_write_readonly_stub_gh(root, self.state_file, self.log)),
         )
 
-    def tick(self, seq, *, wait=0):
+    def tick(self, seq, *, wait=0, idle=False):
         self.state_file.write_text(json.dumps(self.state), encoding="utf-8")
         observer = ShadowObserver(self.cfg, github_client=self.client, git_executable=str(self.git), clock=lambda: self.now)
 
@@ -400,7 +401,7 @@ class TestCanonicalShadowReads(unittest.TestCase):
             return {
                 "operator": self.cfg.operator, "receiver_generation": "test", "cursor_gap": False,
                 "latest_seq": seq, "min_available_seq": 1 if seq else 0,
-                "wake": None if not seq else {
+                "wake": None if idle or not seq else {
                     "operator": self.cfg.operator, "repo": self.cfg.repo, "dedup_key": f"{self.cfg.repo}:pr:104",
                     "seq": seq, "revision": seq, "target_kind": "pr", "target_number": 104, "head_sha": self.sha,
                 },
@@ -576,6 +577,26 @@ class TestCanonicalShadowReads(unittest.TestCase):
         with self.assertRaisesRegex(CanonicalReadError, "branch rules"):
             self.tick(1)
         self.assertEqual(ObserverStore(self.cfg.state_dir).get_after_seq(), 0)
+
+    def test_first_target_starts_timeout_interval_once_across_restarts(self):
+        self.assertFalse(self.tick(1)["sweep_ran"])
+        calls = self.log.read_bytes()
+        self.assertFalse(self.tick(1, idle=True)["sweep_ran"])
+        self.assertEqual(self.log.read_bytes(), calls)
+        self.now += dt.timedelta(seconds=120)
+        self.assertEqual(self.tick(2)["observer_cursor"]["after_seq"], 2)
+        calls = self.log.read_bytes()
+        self.now += dt.timedelta(seconds=179)
+        self.assertEqual(self.tick(2, idle=True)["api_requests_used"], 0)
+        self.assertEqual(self.log.read_bytes(), calls)
+        self.assertIsNone(ObserverStore(self.cfg.state_dir).get_last_sweep_at())
+        self.now += dt.timedelta(seconds=1)
+        due = self.tick(2, idle=True)
+        self.assertTrue(due["sweep_ran"])
+        self.assertEqual(due["observations"][0]["classification"], "no_change")
+        calls = self.log.read_bytes()
+        self.assertFalse(self.tick(2, idle=True)["sweep_ran"])
+        self.assertEqual(self.log.read_bytes(), calls)
 
     def test_slow_success_debounces_from_completion_and_rechecks_after_poll(self):
         self.cfg = replace(self.cfg, min_target_read_interval_seconds=15)
@@ -935,8 +956,9 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 # Receiver feed immutability proof: logical feed is identical before and after observation!
                 self.assertEqual(rx_store.snapshot_feed(), snap_before_read)
 
-                # First empty poll triggers initial due sweep (since last_sweep_at was None), emitting clean no_change!
-                obs_t_sweep = subprocess.run(
+                # Invocation two is an empty poll, not an implicit full read of the same PR.
+                calls = (gh_log.read_bytes(), git_log.read_bytes())
+                obs_t_idle = subprocess.run(
                     [
                         sys.executable,
                         "-m",
@@ -967,6 +989,17 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                     capture_output=True,
                     timeout=20,
                     check=False,
+                )
+                self.assertEqual(obs_t_idle.returncode, 0, obs_t_idle.stderr + obs_t_idle.stdout)
+                idle_data = json.loads(obs_t_idle.stdout)
+                self.assertFalse(idle_data["sweep_ran"])
+                self.assertEqual(idle_data["api_requests_used"], 0)
+                self.assertEqual((gh_log.read_bytes(), git_log.read_bytes()), calls)
+
+                # Explicit recovery remains available immediately after a targeted read.
+                obs_t_sweep = subprocess.run(
+                    [*obs_t_idle.args, "--sweep"], cwd=str(REPO_ROOT), env=env,
+                    text=True, encoding="utf-8", capture_output=True, timeout=20, check=False,
                 )
                 self.assertEqual(obs_t_sweep.returncode, 0, obs_t_sweep.stderr + obs_t_sweep.stdout)
                 sweep_data = json.loads(obs_t_sweep.stdout)
@@ -1078,6 +1111,54 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 srv.server_close()
                 srv_thread.join(timeout=5)
                 bt.join(timeout=5)
+
+    def test_non_prefix_ttl_expiry_signals_gap_and_recovers_before_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = OperatorConfig(mode="shadow", state_dir=root / "observer")
+            gh = _FakeReadClient(auth_login=cfg.operator, prs={n: _make_pr(number=n) for n in (101, 102, 103)})
+            epoch = 100
+            rx = WebhookReceiverStore(root / "rx.sqlite3", delivery_ttl_seconds=60, now_fn=lambda: epoch)
+
+            def enqueue(number):
+                raw = json.dumps({"repository": {"full_name": cfg.repo}, "number": number}).encode()
+                status, _, envelope = validate_webhook_delivery(
+                    {"X-GitHub-Delivery": f"delivery-{number}", "X-GitHub-Event": "pull_request",
+                     "X-Hub-Signature-256": sign_payload(b"fixture", raw)},
+                    raw, secret=b"fixture", expected_repo=cfg.repo,
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(rx.enqueue_delivery(envelope, [cfg.operator])[0], "accepted")
+
+            pull = mock.Mock(spec=ReceiverPullClient)
+            pull.poll_next.side_effect = lambda operator, after_seq, wait_seconds: rx.read_next_wake(
+                operator, after_seq=after_seq
+            )
+
+            def tick():
+                return ShadowObserver(cfg, github_client=gh, claims_reader=lambda: {}).observe(pull_client=pull)
+
+            enqueue(101)
+            self.assertEqual(tick()["observer_cursor"]["after_seq"], 1)
+            epoch = 50
+            enqueue(102)
+            self.assertEqual(rx.read_next_wake(cfg.operator, after_seq=1)["wake"]["seq"], 2)
+            epoch = 120
+            enqueue(103)
+            rx = WebhookReceiverStore(rx.db_path, delivery_ttl_seconds=60, now_fn=lambda: epoch)
+            snapshot = rx.snapshot_feed()
+            self.assertEqual([row["seq"] for row in snapshot], [1, 3])
+            gap = rx.read_next_wake(cfg.operator, after_seq=1)
+            self.assertTrue(gap["cursor_gap"])
+            self.assertIsNone(gap["wake"])
+            self.assertTrue(rx.read_next_wake(cfg.operator, after_seq=0)["cursor_gap"])
+            self.assertEqual(rx.read_next_wake(cfg.operator, after_seq=2)["wake"]["seq"], 3)
+            recovered = tick()
+            self.assertTrue(recovered["sweep_ran"])
+            self.assertEqual(recovered["observer_cursor"], {"before_seq": 1, "after_seq": 3, "cursor_gap": True})
+            self.assertEqual([o["number"] for o in recovered["observations"]], [101, 102, 103])
+            self.assertEqual(tick()["api_requests_used"], 0)
+            self.assertEqual(rx.snapshot_feed(), snapshot)
 
     def test_debounce_finite_sweep_cursor_gap_and_stop_preserves_cursor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1413,6 +1494,20 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 obs, _, _ = observer._classify_pr(pr, {})
                 self.assertEqual(obs["unanswered_peer_count"], 0 if answered else 1)
                 self.assertEqual(obs["classification"] == "own_pr_feedback_pending", not answered)
+
+    def test_four_space_fence_cannot_expose_cost_evidence(self):
+        for fence in ("~~~", "```"):
+            with self.subTest(fence=fence):
+                example = f"{fence}markdown\n    {fence}\n"
+                self.assertFalse(parse_cost_impact(example + PLAIN_COST_BODY + fence + "\n").valid)
+                self.assertTrue(parse_cost_impact(example + "   " + fence + "\n" + PLAIN_COST_BODY).valid)
+                self.assertTrue(parse_cost_impact(f"- {fence}md\n     {fence}\n" + PLAIN_COST_BODY).valid)
+                self.assertFalse(parse_cost_impact(f"- {fence}md\n      {fence}\n" + PLAIN_COST_BODY).valid)
+
+    def test_inline_comment_suffix_cannot_become_a_cost_heading(self):
+        note = "Editor note <!--\n-->"
+        self.assertFalse(parse_cost_impact(note + " " + PLAIN_COST_BODY).valid)
+        self.assertTrue(parse_cost_impact(note + "\n" + PLAIN_COST_BODY).valid)
 
     def test_indented_comment_opener_is_code_not_a_hidden_disclosure(self):
         self.assertTrue(parse_cost_impact("Example:\n\n    <!--\n\n" + PLAIN_COST_BODY).valid)

@@ -24,7 +24,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          fetch-depth: 2
+          # A stacked PR's immediate base may not be a direct parent of the CI merge.
+          fetch-depth: 0
 
       - name: Select platforms before allocating runners
         id: select

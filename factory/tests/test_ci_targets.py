@@ -14,7 +14,8 @@ from test_factory import clean_git_env
 class PlatformSelectionTests(unittest.TestCase):
     def test_factory_only_and_mixed_changes(self):
         workflow = Path(__file__).resolve().parents[2] / ".github/workflows/erwin-builds.yml"
-        block = workflow.read_text(encoding="utf-8").split("id: select\n", 1)[1]
+        source = workflow.read_text(encoding="utf-8")
+        block = source.split("id: select\n", 1)[1]
         code = textwrap.dedent(block.split("run: |\n", 1)[1].split("\n      - name:", 1)[0])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -27,9 +28,9 @@ class PlatformSelectionTests(unittest.TestCase):
                     cwd=root, env=env, text=True,
                 ).strip()
 
-            def select():
+            def select(checkout=root):
                 output.write_text("")
-                subprocess.run([sys.executable, "-c", code], cwd=root, env=env, check=True, capture_output=True)
+                subprocess.run([sys.executable, "-c", code], cwd=checkout, env=env, check=True, capture_output=True)
                 values = dict(line.split("=", 1) for line in output.read_text().splitlines())
                 return values["factory_only"], {row["target"] for row in json.loads(values["matrix"])["include"]}
 
@@ -47,6 +48,19 @@ class PlatformSelectionTests(unittest.TestCase):
             git("commit", "-qm", "factory")
             common = {"android", "linux", "web", "windows"}
             self.assertEqual(select(), ("true", common))
+            # A stack's synthetic merge has main and the upper head as parents, not the lower PR.
+            lower = git("rev-parse", "HEAD")
+            (root / "factory/operator/cli.py").write_text("upper layer")
+            git("commit", "-qam", "upper")
+            upper = git("rev-parse", "HEAD")
+            merge = git("commit-tree", "HEAD^{tree}", "-p", env["BASE_SHA"], "-p", upper, "-m", "stack")
+            git("branch", "stack", merge)
+            depth = int(source.split("fetch-depth:", 1)[1].splitlines()[0])
+            with tempfile.TemporaryDirectory() as checkout:
+                git("clone", "-q", "-b", "stack", *(["--depth", str(depth)] if depth else []),
+                    root.as_uri(), checkout)
+                env["BASE_SHA"] = lower
+                self.assertEqual(select(checkout), ("true", common))
             env["GITHUB_EVENT_NAME"] = "workflow_dispatch"
             self.assertEqual(select(), ("false", common | {"ios", "macos"}))
             env["GITHUB_EVENT_NAME"] = "pull_request"

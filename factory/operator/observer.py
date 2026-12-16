@@ -616,6 +616,11 @@ class ObserverStore:
             row = conn.execute("SELECT value FROM meta WHERE key = 'last_sweep_at'").fetchone()
             return str(row["value"]) if row else None
 
+    def get_first_target_at(self) -> str | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'first_target_at'").fetchone()
+            return str(row["value"]) if row else None
+
     def get_last_sweep_attempt_at(self) -> str | None:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT value FROM meta WHERE key = 'last_sweep_attempt_at'").fetchone()
@@ -747,6 +752,11 @@ class ObserverStore:
                             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                             (str(after_seq),),
                         )
+                        if after_seq > cur_seq and last_sweep_at is None and committed_at is not None:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO meta (key, value) VALUES ('first_target_at', ?)",
+                                (committed_at,),
+                            )
                     if receiver_generation is not None:
                         conn.execute(
                             "INSERT INTO meta (key, value) VALUES ('receiver_generation', ?) "
@@ -1381,11 +1391,6 @@ class ShadowObserver:
 
             # Determine whether a sweep should start or resume.
             now = self._now()
-            effective_last = max(
-                (t for t in (last_sweep_at, last_attempt_at) if t is not None),
-                key=_parse_iso_utc,
-                default=None,
-            )
             resuming_sweep = False
             if pending_sweep is not None:
                 # Restart sweep from scratch if receiver generation changed or watermark moved backward (reset).
@@ -1408,7 +1413,10 @@ class ShadowObserver:
 
             should_sweep = resuming_sweep
             if not should_sweep and (cursor_gap or force_sweep or (wake is None and pull_client is not None)):
-                should_sweep = self._sweep_due(now, effective_last)
+                baseline = last_sweep_at
+                if baseline is None and not cursor_gap and not force_sweep:
+                    baseline = store.get_first_target_at()
+                should_sweep = self._sweep_due(now, baseline) and self._sweep_due(now, last_attempt_at)
 
             if not should_sweep and (wake is None or cursor_gap or force_sweep or pending_sweep is not None):
                 return _finalize(
