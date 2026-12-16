@@ -16,6 +16,7 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from textwrap import indent
 from typing import Any
 from unittest import mock
 
@@ -1494,6 +1495,21 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 obs, _, _ = observer._classify_pr(pr, {})
                 self.assertEqual(obs["unanswered_peer_count"], 0 if answered else 1)
                 self.assertEqual(obs["classification"] == "own_pr_feedback_pending", not answered)
+
+    def test_list_continuation_fences_bound_cost_evidence(self):
+        start = "- Example:\n\n    ~~~markdown\n"
+        end = "    ~~~\n"
+        example = start + indent(PLAIN_COST_BODY, "  ") + end
+        self.assertFalse(parse_cost_impact(example).valid)
+        self.assertTrue(parse_cost_impact(example + PLAIN_COST_BODY).valid)
+        continuation = "- Example:\n  ~~~text\n  sample\n    ~~~\n\n"
+        self.assertTrue(parse_cost_impact(continuation + PLAIN_COST_BODY).valid)
+
+    def test_nested_list_fence_closes_relative_to_item_not_opener(self):
+        start = "1. Outer\n   - Inner\n\n        ```md\n     sample\n"
+        self.assertTrue(parse_cost_impact(start + "     ```\n\n" + PLAIN_COST_BODY).valid)
+        self.assertTrue(parse_cost_impact(start + "        ```\n\n" + PLAIN_COST_BODY).valid)
+        self.assertFalse(parse_cost_impact(start + "         ```\n\n" + PLAIN_COST_BODY).valid)
 
     def test_four_space_fence_cannot_expose_cost_evidence(self):
         for fence in ("~~~", "```"):

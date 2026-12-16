@@ -47,6 +47,21 @@ def _make_pr(
 
 
 class TestOperatorCommentsReadOnly(unittest.TestCase):
+    def test_list_continuation_fences_hide_examples_but_not_later_replies(self):
+        example = "- Example:\n\n    ~~~markdown\n  Re: IC_1\n    ~~~\n"
+        self.assertEqual(extract_reply_targets(example), [])
+        self.assertEqual(extract_reply_targets(example + "Re: IC_2\n"), ["IC_2"])
+        continuation = "- Example:\n  ~~~text\n  sample\n    ~~~\n\n"
+        self.assertEqual(extract_reply_targets(continuation + "Re: IC_1\n"), ["IC_1"])
+
+    def test_nested_fence_dedent_restores_parent_then_top_level(self):
+        body = (
+            "- Outer\n  1. Inner\n\n       ```md\n     sample\n\n        ```\n"
+            "  Parent again\n\n    ~~~\n  Re: IC_parent_example\n    ~~~\n"
+            "Outside\n\n    ```\nRe: IC_real\n"
+        )
+        self.assertEqual(extract_reply_targets(body), ["IC_real"])
+
     def test_four_space_fence_is_literal_outside_a_list(self):
         for fence in ("~~~", "```"):
             with self.subTest(fence=fence):

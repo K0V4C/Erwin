@@ -19,8 +19,9 @@ LEGACY_MARKER_RE = re.compile(
     r"(?m)^ {0,3}Re:[ \t]+([A-Za-z0-9_+/=-]{3,128})(?=$|[\s—–:;,.)\]!])"
 )
 
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}((?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+_LIST_ITEM_RE = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])( {1,4}(?=\S)| |$)")
+_FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ *(`{3,}|~{3,}) *$")
 _BLOCKQUOTE_OPEN_RE = re.compile(r"^ {0,3}>")
 _INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
 _BACKTICK_RUN_RE = re.compile(r"`+")
@@ -90,15 +91,15 @@ def _strip_raw_blocks(body: str, *, strip_html_comments: bool) -> str:
     kept_lines: list[str] = []
     fence_char: str | None = None
     fence_len = 0
-    container_indent = 0
+    list_indents = [0]
     raw_end = None
 
     for line in body.split("\n"):
+        expanded = line.expandtabs(4)
         if fence_char is not None:
-            close_m = _FENCE_CLOSE_RE.match(line)
+            close_m = _FENCE_CLOSE_RE.match(expanded)
             if close_m:
-                indent = len(line[:close_m.start(1)].expandtabs(4))
-                if not container_indent <= indent <= container_indent + 3:
+                if not 0 <= close_m.start(1) - list_indents[-1] <= 3:
                     continue
                 marker = close_m.group(1)
                 if marker[0] != fence_char or len(marker) < fence_len:
@@ -109,6 +110,14 @@ def _strip_raw_blocks(body: str, *, strip_html_comments: bool) -> str:
             continue
 
         if raw_end is None:
+            # Blank lines preserve the enclosing item. A dedent can return to an outer item.
+            if expanded.strip():
+                indent = len(expanded) - len(expanded.lstrip(" "))
+                while list_indents[-1] > indent:
+                    list_indents.pop()
+                while item := _LIST_ITEM_RE.match(expanded, list_indents[-1]):
+                    list_indents.append(item.end() if item.group(1) else item.end() + 1)
+
             if opening := _RAW_HTML_OPEN.match(line):
                 raw_end = f"</{opening[1].lower()}>"
             elif strip_html_comments and re.match(r"^ {0,3}<!--", line):
@@ -129,10 +138,9 @@ def _strip_raw_blocks(body: str, *, strip_html_comments: bool) -> str:
                 kept_lines.append("")
             continue
 
-        if open_m := _FENCE_OPEN_RE.match(line):
-            list_prefix, marker, info = open_m.groups()
+        if open_m := _FENCE_OPEN_RE.match(expanded, list_indents[-1]):
+            marker, info = open_m.groups()
             if marker[0] == "~" or "`" not in info:
-                container_indent = len(line[:open_m.start(2)].expandtabs(4)) if list_prefix else 0
                 fence_char = marker[0]
                 fence_len = len(marker)
                 continue
