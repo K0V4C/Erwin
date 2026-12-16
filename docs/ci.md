@@ -1,13 +1,27 @@
 # Continuous Integration & Branch Protection
 
-Erwin validates cross-platform Flutter compilation on every pull request targeting `main` via `.github/workflows/erwin-builds.yml` (`Erwin Platform Builds`).
+Every pull request targeting `main` runs `.github/workflows/erwin-builds.yml` (`Erwin Platform Builds`). Only verified Markdown-only PRs can skip compilation.
 
 ## Workflow Triggers & Scope
 
 - **Triggers:** `pull_request` (targeting `branches: [main]`) and `workflow_dispatch`.
 - **No path filters:** The workflow intentionally omits `paths` and `paths-ignore` filters so the required status check runs on every PR targeting `main` and avoids skipped or pending required checks caused by path filtering.
 - **Concurrency:** Uses `group: ${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` to cancel superseded PR runs automatically.
-- **Build-only CI vs. local quality gate:** GitHub Actions is strictly **build-only** — it compiles all 6 targets and verifies each expected output on disk. It does **not** run `dart format`, `flutter analyze`, `flutter test`, factory Python tests, security scanners, deployments, releases, or code signing. Local formatting, strict analysis (`flutter analyze --fatal-infos`), Flutter widget/unit tests, and factory unit tests remain enforced locally by `./factory/checks.sh`.
+- **Build-only CI:** The matrix verifies each expected output on disk. Local `./factory/checks.sh` still requires formatting, strict analysis, Flutter tests and factory tests even when compilation is skipped.
+
+## Markdown-only PRs
+
+`detect-changes` uses one read-only full-history checkout on `ubuntu-latest` (5-minute timeout).
+It requires exactly one best ancestor from `git merge-base --all`, then compares
+that ancestor to the PR head with `git diff --raw --no-renames -z`.
+Only a nonempty list of additions or modifications (`A`/`M`, new mode `100644`)
+to root `*.md` or `docs/**/*.md` (including directly under `docs/`) sets `run_builds=false`.
+The suffix is case-sensitive; hidden components, traversal and control characters are excluded.
+Renames, deletions, symlinks, executables, submodules, `docs/cloud-setup.html`, `app/README.md`
+and mixed changes require all six builds. Empty diffs, invalid SHAs, incomplete records,
+detector failures, missing output and `workflow_dispatch` also default to all six unless cancelled.
+Standard free GitHub-hosted runners keep this public-repo workflow at `$0`: no new actions,
+paid add-ons or extra macOS/Windows minutes. Verified skips avoid all six matrix jobs.
 
 ## 6-Output Platform Build Matrix
 
@@ -26,9 +40,11 @@ All 6 matrix entries run with `fail-fast: false`, `timeout-minutes: 45`, and Flu
 
 The `all-platform-builds` job exposes a single stable required status check named **`All platform builds`**:
 
-- Runs on `ubuntu-latest` with `timeout-minutes: 5`, `needs: [build]`, and `if: always()`.
-- Reads `needs.build.result` via a step `env:` variable (`BUILD_RESULT`) and exits non-zero unless `BUILD_RESULT` is strictly `success`.
-- Any `failure`, `cancelled`, or `skipped` matrix result causes `All platform builds` to fail.
+- Runs on `ubuntu-latest` with `timeout-minutes: 5`, `needs: [detect-changes, build]`, and `if: always()`.
+- `effective_skip` requires `EVENT_NAME=pull_request`, `DETECT_RESULT=success` and `RUN_BUILDS=false` together.
+  Only then must `BUILD_RESULT` be `skipped`; otherwise it must be `success`.
+  Workflow cancellation fails even if the matrix was skipped after successful docs detection.
+  A failed or cancelled matrix or an unverified skip never passes. A verified skip is not compilation proof.
 
 ## Security Posture
 

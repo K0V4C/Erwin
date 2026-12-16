@@ -46,3 +46,11 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Context:** Issue #19 required an offline-first local storage engine, deterministic forward schema migrations, atomic persistence, typed corruption/permission errors, and DI wiring working across all 6 Flutter platforms (Android, iOS, macOS, Linux, Windows, Web) with minimal dependencies and Syncthing-safe future compatibility (#21).
 - **Options:** 1) Pure-Dart atomic JSON-envelope LocalStore behind a 2-method StorageBackend interface (FileStorageBackend + path_provider on native, dart:js_interop KeyValueStorageBackend on Web, InMemoryStorageBackend in tests) with AppStorage/StorageScope InheritedWidget DI; 2) SQLite/Drift with FFI + WASM workers and third-party DI (get_it/riverpod).
 - **Choice:** Option 1: Maximizes shared cross-platform Dart code, avoids native SQLite/WASM/codegen build complexity across 6 targets, guarantees atomic temp-file+flush+rename commits without raw live SQLite WAL files, adds only first-party path_provider, and keeps DI zero-dependency and widget-tree scoped. Native filesystem tests are split between cross-platform `file_storage_backend_test.dart` (all OSes, including injectable permission/alias/traversal/payload-cap coverage) and `@TestOn('posix')` `file_storage_backend_posix_test.dart` (real POSIX symlinks and `chmod 000` with hard non-root preconditions and zero runtime `markTestSkipped`).
+
+## D-009: Verified Markdown skips and terminal review failures
+- **Date:** 2026-12-14T21:51:01+00:00
+- **Job:** issue-90-49c93c8178e04b1baad81a27d711cb3b
+- **Status:** proposed
+- **Context:** Avoid unnecessary platform builds and reviewer calls without losing required status or authorizing a fourth round.
+- **Options:** Path-only filtering vs merge-base raw mode/status checks; approver detour vs direct escalation.
+- **Choice:** Use git diff --raw --no-renames -z and require A or M with 100644 on every allowed path. Even docs renames rebuild, but deletes and links cannot hide. Route max-round failures directly to needs-human: validate and critic cannot transition to approve, and review reserves it for unanimous success. No protected script changes.

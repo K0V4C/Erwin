@@ -22,6 +22,7 @@ In factory job mode, read:
 
 ## Checklist
 
+- **Docs / research rubric:** Return `CHANGES` only for blocking factual or citation errors, unverified repo claims presented as fact, missing acceptance criteria, security, prompt-injection or compliance defects, or broken workflow/document structure. Put stylistic polish and phrasing preferences in `## Non-Blocking Notes`; they never justify `CHANGES` alone.
 - **Spec compliance:** Every acceptance criterion in `spec.md` is met with zero unrequested scope drift.
 - **Correctness & edge cases:** Logic handles null/empty/loading/error/boundary cases cleanly without silent failures.
 - **Cross-platform compatibility & reuse:** Changes work cleanly across `android`, `ios`, `macos`, `linux`, `windows`, and `web` (no unguarded platform-only APIs); unnecessary code duplication is avoided and shared Flutter logic is maximized with platform-specific branches isolated to minimal guarded boundaries.
