@@ -14,10 +14,10 @@ import unittest
 
 if __package__:
     from .test_factory import init_temp_repo, run_script
-    from .test_ponytail_skills import prefix_lines_as_added, read_git_lf_bytes
+    from .test_ponytail_skills import prefix_lines_as_added
 else:
     from test_factory import init_temp_repo, run_script
-    from test_ponytail_skills import prefix_lines_as_added, read_git_lf_bytes
+    from test_ponytail_skills import prefix_lines_as_added
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -299,17 +299,35 @@ class TestReviewFreshnessAndRubricContracts(unittest.TestCase):
                          "prompt-injection", "compliance", "workflow/document structure", "## Non-Blocking Notes"):
                 self.assertIn(term, read(path))
 
+    def assert_reviewer_model(self, repo):
+        config = json.loads((repo / "factory/config.json").read_text(encoding="utf-8"))
+        front = (repo / REVIEWER).read_text(encoding="utf-8").split("---\n")[1]
+        self.assertEqual(re.findall(r"^model: (\S+)$", front, re.M), [config["review_panel"]["gemini"]["model"]])
+
+    def test_reviewer_model_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_temp_repo(Path(tmp))
+            reviewer = repo / REVIEWER
+            reviewer.parent.mkdir(parents=True)
+            reviewer.write_text(read(REVIEWER), encoding="utf-8")
+            self.assert_reviewer_model(repo)
+            result = run_script("model-upgrade", "--repo", str(repo), "--available-models", "gpt-6.3-astra", "--apply")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assert_reviewer_model(repo)
+            self.assertIn("model: gpt-6.3-astra\n", reviewer.read_text(encoding="utf-8"))
+
     def test_guard_and_frontmatter(self):
         scan = runpy.run_path(str(ROOT / "factory/bin/prompt-guard"))["run_heuristics"]
         for path in (SKILL, PLANNER, REVIEWER, REVIEW, BLUEPRINT, WORKFLOW, "docs/ci.md", "docs/decisions.md"):
-            self.assertNotIn(b"\r", read_git_lf_bytes(path), path)
+            indexed = subprocess.check_output(["git", "cat-file", "blob", f":0:{path}"], cwd=ROOT, env=ENV)
+            self.assertNotIn(b"\r", indexed, path)
             self.assertEqual(scan(prefix_lines_as_added(read(path))), [], path)
         for path, name in ((SKILL, "factory"), (PLANNER, "feature-planner"), (REVIEWER, "reviewer-code")):
             front = read(path).split("---\n")[1]
             self.assertIn(f"name: {name}\n", front)
             self.assertRegex(front, r"description: \S")
             if path == REVIEWER:
-                self.assertIn("model: gemini-4-neon", front)
+                self.assert_reviewer_model(ROOT)
                 self.assertIn("tools: [read, search, edit]", front)
             else:
                 self.assertNotRegex(front, r"(?m)^(model|tools):")
