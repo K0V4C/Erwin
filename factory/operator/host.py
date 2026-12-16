@@ -176,7 +176,10 @@ class OwnerHost:
                 or not all(expected[k] == event[k] for k in ("job_id", "issue", "run", "claim_sha"))
                 or not self.local_claim(job["issue"], expected["claim_sha"], job["id"], expected["run"])):
             return None
-        return [stage, entry["at"]]
+        proof_id = [stage, entry["at"]]
+        if job.get("pr_number") is not None:
+            proof_id.append(job["pr_number"])
+        return proof_id
 
     @staticmethod
     def acquired(status, sha, job):
@@ -198,6 +201,16 @@ class OwnerHost:
                                 guard_acknowledged=False) and receipt["exited"] is True
                 and receipt["guard_acknowledged"] is False, "unverified abandoned worker")
         return "abandoned"
+
+    def unlaunched(self, token, lane, target):
+        path = self.writer_dir / f"{token}.unlaunched.json"
+        if not os.path.lexists(path):
+            return False
+        proof = json.loads(read_private_secret_file(path))
+        require(proof == dict(actor=self.me, token=token, lane=lane, target=target, launched=False)
+                and proof["launched"] is False and not os.path.lexists(self.writer_dir / f"{token}.json"),
+                "unverified pre-launch failure")
+        return True
 
     def verify_claim(self, issue, sha, branch):
         self.jobs.pop(branch, None)
@@ -293,6 +306,7 @@ class OwnerHost:
 
     def existing_writer(self, pr, claim):
         if not claim:
+            require(not pr.head_ref.startswith("factory/"), "unverified factory branch")
             require(f"branch refs/heads/{pr.head_ref}" not in self.git("worktree", "list", "--porcelain").splitlines(),
                     "branch already has a local writer")
             return self.root.parent / "Erwin-pr-monitor-worktrees" / f"pr-{pr.number}-{pr.head_sha[:8]}-reply"

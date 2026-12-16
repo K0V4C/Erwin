@@ -103,6 +103,31 @@ class DeliveryTests(TestCase):
         self.assertFalse(c.journal.get("ack:T"))
         self.assertIsNotNone(c.journal.get("delivery:T"))
 
+    def test_known_unlaunched_intake_settles_once_without_releasing_claim(self):
+        self.h.gh.prs.clear()
+        self.h.gh.issues[16] = IssueRecord(16, "Build", self.pr.author, "OPEN", (), self.fx.time.isoformat())
+        c = self.fx.coordinator(self.pr.author)
+        delivery, = [a for a in c.tick()["planned_actions"] if a["lane"] == "intake"]
+        token = delivery["token"]
+        self.assertTrue(c.tick(acknowledge=token)["accepted"])
+        c.effects = self.adapter(self.pr.author)
+        c.effects.writer_dir = c.store.state_dir
+        path = c.store.state_dir / f"{token}.unlaunched.json"
+        proof = dict(actor=self.pr.author, token=token, lane="intake", target=delivery["job_id"], launched=False)
+        for change in (dict(launched=True), dict(actor="K0V4C"), dict(token="wrong"), dict(target="another")):
+            path.write_text(json.dumps(dict(proof, **change)))
+            ensure_private_file(path)
+            with self.assertRaises(host.WriteBlockedError):
+                c.tick(completion=token)
+            self.assertIn(token, self.shared.read("capacity")[1])
+        path.write_text(json.dumps(proof))
+        with patch.object(c.effects, "release_claim", side_effect=AssertionError("claim released")):
+            for _ in range(2):
+                self.assertEqual(c.tick(completion=token)["unlaunched"], token)
+        self.assertFalse(self.shared.read("capacity")[1])
+        self.assertEqual(self.fx.claims[16], delivery["claim_sha"])
+        self.assertFalse(self.fx.calls)
+
     def test_real_parked_job_requires_bound_exit_and_capacity_before_resume(self):
         self.h.gh.prs.clear()
         self.h.gh.issues[16] = IssueRecord(16, "Build", self.pr.author, "OPEN", (), self.fx.time.isoformat())
@@ -166,6 +191,40 @@ class DeliveryTests(TestCase):
             self.h.tick(self.pr.author, acknowledge=delivery["token"])
             self.h.tick(self.pr.author)
             self.assertIn(delivery["token"], self.shared.read("capacity")[1])
+            token = delivery["token"]
+            self.fx.time += timedelta(minutes=145)
+            passed = replace(self.pr.checks[0], completed_at=self.fx.time.isoformat())
+            self.h.gh.prs[104] = replace(self.h.gh.prs[104], checks=(passed,))
+            self.h.tick(extension=104)
+            status.update(stage="needs-human", history=[dict(stage="needs-human", at="paused")])
+            proof = {k: delivery[k] for k in ("token", "issue", "job_id", "claim_sha", "run")}
+            proof.update(actor=self.pr.author, stage="needs-human", at="paused", exited=True)
+            receipt = self.h.root / self.pr.author / "writer" / f"{token}.pause.json"
+
+            def restart(**options):
+                c = self.fx.coordinator(self.pr.author)
+                c.effects = self.adapter(self.pr.author)
+                c.effects.writer_dir = receipt.parent
+                return c.tick(**options)
+
+            receipt.write_text(json.dumps(proof))
+            ensure_private_file(receipt)
+            restart(completion=token)
+            self.assertFalse(self.shared.read("capacity")[1])
+            self.fx.time += timedelta(minutes=6)
+            rev, binding = self.shared.read("pr-104")
+            changed = self.shared.cas("pr-104", rev, dict(binding, claim_sha="a"*40))
+            with self.assertRaises(host.WriteBlockedError):
+                restart(resume_build=token)
+            self.shared.cas("pr-104", changed, binding)
+            self.assertTrue(restart(resume_build=token)["reacquired"])
+            status["history"][-1]["at"] = proof["at"] = "paused-again"
+            receipt.write_text(json.dumps(proof))
+            restart(completion=token)
+            self.fx.time += timedelta(minutes=29)
+            with self.assertRaises(host.WriteBlockedError):
+                restart(resume_build=token)
+            self.assertFalse(self.shared.read("capacity")[1])
         self.assertFalse(self.h.calls)
 
     def test_deadline_during_active_review_preserves_checkout_and_human_hold(self):

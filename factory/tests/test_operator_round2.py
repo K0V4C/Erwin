@@ -112,13 +112,65 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse(self.fx.coordinator(self.pr.author).tick()["planned_actions"])
             self.assertEqual(scan.call_count, 1)
 
+    def test_large_eligible_queue_yields_to_peer_after_bounded_restart(self):
+        self.gh.issues = {n: IssueRecord(n, "Task", self.pr.author, "OPEN", (), self.fx.time.isoformat())
+                          for n in range(200, 321)}
+        read = self.gh.get_issue
+        visited = []
+
+        def bounded(n):
+            if self.gh.requests_used >= 120:
+                raise TickBudgetExhaustedError("tick cap")
+            visited.append(n)
+            return read(n)
+
+        with patch.object(self.gh, "get_issue", side_effect=bounded), \
+                patch.object(self.fx, "scan", return_value=None) as scan:
+            for _ in range(4):
+                result = self.fx.coordinator().tick()
+                self.assertLessEqual(result["api_requests_used"], 120)
+                if not result.get("deferred"):
+                    break
+            self.assertEqual(self.fx.events, ["APPROVE"])
+            self.assertEqual(scan.call_count, 1)
+            self.assertEqual(visited, list(self.gh.issues))
+
+    def test_inline_correction_after_rejection_requires_fresh_judgment(self):
+        self.fx.coordinator().tick()
+        root = ReviewThreadComment("PRRC_root", 91, "K0V4C", "Required question: why?", "2026-12-11")
+        first = ReviewThreadComment("PRRC_answer", 92, self.pr.author, "Not sure.", "2026-12-12")
+        thread = ReviewThreadRecord("PRRT_thread", False, False, "a.dart", 1, (root, first))
+        self.gh.prs[104] = replace(self.gh.prs[104], review_threads=(thread,))
+        with patch.object(self.fx, "worker", return_value=False) as judge:
+            self.fx.coordinator().tick(freed=True)
+            self.assertEqual(judge.call_count, 1)
+        corrected = replace(first, id="PRRC_corrected", database_id=93, body="Local only.", created_at="2026-12-13")
+        self.gh.prs[104] = replace(self.gh.prs[104], review_threads=(replace(thread, comments=(root, first, corrected)),))
+        self.fx.coordinator(self.pr.author).tick(freed=True)
+        self.assertEqual(self.fx.events, ["APPROVE"])
+        self.fx.time += timedelta(minutes=1)
+        self.fx.coordinator().tick(freed=True)
+        self.assertEqual(self.fx.events, ["APPROVE", "APPROVE"])
+        self.assertEqual([c[0] for c in self.fx.calls[5:]], ["questions"])
+
+    def test_factory_branch_without_claim_link_is_held_on_both_pcs(self):
+        self.fx.claims[16] = "c"*40
+        q = CommentRecord("IC_need", 1, "K0V4C", "Why?", "2026-12-11")
+        self.gh.prs[104] = replace(self.pr, head_ref="factory/issue-16-"+"f"*32, comments=(q,))
+        for actor in (self.pr.author, "K0V4C"):
+            actions = self.fx.coordinator(actor).tick()["planned_actions"]
+            self.assertEqual([item["lane"] for item in actions], ["hold"])
+        self.assertFalse(self.fx.calls)
+        self.assertFalse(self.fx.events)
+
     def test_crash_between_deadline_and_pr_deletion_releases_landing_once(self):
         issue = IssueRecord(16, "Report", self.pr.author, "OPEN", (), self.fx.time.isoformat())
         self.gh.prs.clear()
         self.gh.issues[16] = issue
         intake, = [a for a in self.fx.coordinator(self.pr.author).tick()["planned_actions"] if a["lane"] == "intake"]
         self.assertTrue(self.fx.coordinator(self.pr.author).tick(acknowledge=intake["token"])["accepted"])
-        self.gh.prs[104] = replace(self.pr, linked_issue_numbers=(16,), linked_issue_authors={16: issue.author},
+        self.gh.prs[104] = replace(self.pr, head_ref="factory/" + intake["job_id"],
+                                    linked_issue_numbers=(16,), linked_issue_authors={16: issue.author},
                                     body=self.pr.body + f"\n<!-- erwin-claim:{self.fx.claims[16]} -->")
         self.fx.coordinator().tick()
         self.gh.issues[16] = replace(issue, state="CLOSED")
@@ -410,6 +462,7 @@ class HostRecoveryTests(unittest.TestCase):
         pr = self.pr
         state_file = self.h.root / "read.json"
         fixture = dict(title=pr.title, body=pr.body, author=pr.author, base_sha=pr.base_sha,
+                       override_meta={"headRefName": pr.head_ref},
                        head_sha=pr.head_sha, commits=[dict(commit=dict(
                            oid=pr.head_sha, message="change", author=dict(user=dict(login=pr.author)),
                            committer=dict(user=dict(login="web-flow"))))])
@@ -489,6 +542,7 @@ class HostRecoveryTests(unittest.TestCase):
         thread = dict(id="PRRT_target", isResolved=False, isOutdated=False, path="a.dart", line=8,
                       comments=dict(nodes=[root], pageInfo=dict(hasNextPage=True, endCursor="next")))
         row = dict(title=pr.title, body=pr.body, author=pr.author, base_sha=pr.base_sha, head_sha=pr.head_sha,
+                   override_meta={"headRefName": pr.head_ref},
                    review_threads=[thread], commits=[dict(commit=dict(oid=pr.head_sha, message="change",
                        author=dict(user=dict(login=pr.author)), committer=dict(user=dict(login="web-flow"))))])
         page = [previous]

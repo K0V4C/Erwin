@@ -88,7 +88,7 @@ class CoordinatorTests(unittest.TestCase):
         git(self.root, "add", "factory/operator/coordinator.py")
         git(self.root, "commit", "-m", "head")
         head = git(self.root, "rev-parse", "HEAD")
-        pr = _make_pr()
+        pr = _make_pr(head_ref="feature/export")
         self.pr = replace(pr, head_sha=head, base_sha=base, linked_issue_numbers=(),
                           changed_files=("factory/operator/coordinator.py",),
                           commits=(replace(pr.commits[0], sha=head),),
@@ -106,7 +106,7 @@ class CoordinatorTests(unittest.TestCase):
                         review_panel={key: dict(model=model) for key, model in CORE.items()},
                         surface_reviewers={"security": {"security": TERRA}})
         self.summary = dict(budgets={"daily_usd": 5}, alerts=[], by_day=[])
-        self.fail = False
+        self.worker_timeout = False
         self.ask = False
         self.interrupt = False
 
@@ -162,7 +162,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(git(path, "rev-parse", "HEAD"), kwargs["pin"][2])
         self.assertEqual(git(path, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD")
         git(path, "cat-file", "-e", kwargs["pin"][1])
-        if self.fail:
+        if self.worker_timeout:
             raise TimeoutError()
         return dict(slot=slot, model=model, pin=kwargs["pin"], verdict="PASS", cost_risk="none",
                     question="Where is it stored?" if self.ask and slot == "sol" else None)
@@ -222,6 +222,9 @@ class CoordinatorTests(unittest.TestCase):
     def pause_proof(self, token, event):
         return None
 
+    def unlaunched(self, token, lane, target):
+        return False
+
     def release_claim(self, issue, sha, number, reviewed):
         self.assertEqual(number, self.pr.number)
         self.assertEqual(reviewed, gates.pin(self.pr))
@@ -247,7 +250,8 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(list(self.claims), [16])
         admitted = self.shared.read("issue-16")[1]["clock"]
         self.time += timedelta(minutes=35)
-        self.gh.prs[104] = replace(self.pr, linked_issue_numbers=(16,), linked_issue_authors={16: issue.author},
+        self.gh.prs[104] = replace(self.pr, head_ref="factory/" + intake["job_id"],
+                                   linked_issue_numbers=(16,), linked_issue_authors={16: issue.author},
                                    body=self.pr.body + f"\n<!-- erwin-claim:{self.claims[16]} -->")
         self.coordinator().tick()
         data = self.shared.read("pr-104")[1]
@@ -368,7 +372,7 @@ class CoordinatorTests(unittest.TestCase):
             self.coordinator(self.pr.author).tick()
         slots = self.shared.read("capacity")[1]
         self.assertEqual(len(slots), 1)
-        self.gh.prs[104] = replace(self.pr, head_sha=intended, commits=self.pr.commits + (
+        self.gh.prs[104] = replace(self.pr, base_sha="e"*40, head_sha=intended, commits=self.pr.commits + (
             CommitAuthorRecord(intended, self.pr.author, self.pr.author),))
         self.coordinator(self.pr.author).tick(completion=next(iter(slots)))
         self.assertEqual(self.shared.read("capacity")[1], {})
@@ -472,7 +476,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertTrue(shadow.tick()["sweep_ran"])
 
     def test_retry_due_and_two_total_attempts_across_restart(self):
-        self.fail = True
+        self.worker_timeout = True
         self.coordinator().tick()
         self.assertFalse(self.last_path.exists())
         self.assertEqual(len(self.calls), 1)
@@ -521,6 +525,17 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(self.events, ["COMMENT", "reply", "APPROVE"])
         self.assertEqual(self.calls[-1][0], "questions")
         self.assertEqual(len(self.calls), 7)
+        self.time += timedelta(seconds=10)
+        pr = self.gh.prs[104]
+        correction = CommentRecord("IC_correction", 55, pr.author,
+                                   "Correction: it syncs.\n\n<!-- erwin: Re: PRR_0001 -->", self.time.isoformat())
+        self.gh.prs[104] = replace(pr, comments=pr.comments + (correction,))
+        self.coordinator(pr.author).tick(freed=True)
+        self.assertNotIn("merge", self.events)
+        self.time += timedelta(seconds=10)
+        self.coordinator().tick(freed=True)
+        self.assertEqual([c[0] for c in self.calls[6:]], ["questions", "questions"])
+        self.assertEqual(self.events[-1], "APPROVE")
         self.coordinator("TeodorDjelic").tick(freed=True)
         self.assertEqual(self.events[-1], "merge")
         self.assertIsNone(self.shared.read("pr-104")[1])

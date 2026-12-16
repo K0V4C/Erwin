@@ -6,7 +6,7 @@ import re
 from dataclasses import asdict, replace
 from datetime import datetime
 
-from .comments import reconcile_comment_targets, strip_non_authoritative_markdown
+from .comments import extract_reply_targets, reconcile_comment_targets, strip_non_authoritative_markdown
 from .config import normalize_owner, resolve_me_and_peer
 from .github_client import OID_RE
 from .observer import CLAIM_MARKER_RE, evaluate_ci_terminal_pass, evaluate_trust_and_holds, parse_cost_impact
@@ -38,6 +38,8 @@ def ownership(pr, claims, verify_claim):
         return None
     linked = set(pr.linked_issue_numbers)
     if not markers and "erwin-claim" not in pr.body and not linked.intersection(claims):
+        if pr.head_ref.startswith("factory/"):
+            return None
         return normalize_owner(pr.author), None, None
     if len(markers) != 1 or pr.body.count("erwin-claim") != 1 or len(linked) != 1:
         return None
@@ -164,7 +166,14 @@ def feedback(pr, writer):
     pending, answers = {}, {}
     decision = active_review(pr, resolve_me_and_peer(writer)[1])
     threads = blocking_threads(pr, writer)
-    for target in reconcile_comment_targets(decision_inputs(pr, writer), writer).targets:
+    inputs = decision_inputs(pr, writer)
+    marked = {}
+    for reply in (*inputs.comments, *inputs.reviews):
+        if normalize_owner(reply.author) == writer:
+            for key in extract_reply_targets(reply.body):
+                marked.setdefault(key, []).append(reply)
+    inline = {thread.id: thread.comments for thread in inputs.review_threads}
+    for target in reconcile_comment_targets(inputs, writer).targets:
         if target.kind == "thread" and target.target_id not in threads:
             continue
         question = items[target.latest_peer_comment_id]
@@ -183,7 +192,16 @@ def feedback(pr, writer):
         if not target.answered:
             pending[key] = digest(context)
         else:
-            answers[key] = digest([context, asdict(items[target.answered_by_id])])
+            # An acknowledgment proves a reply exists, not that later corrections are accepted.
+            if target.kind == "thread":
+                rows = inline[key]
+                first = next(i for i, row in enumerate(rows) if row.id == target.answered_by_id)
+                replies = [row for row in rows[first:] if normalize_owner(row.author) == writer]
+            else:
+                after = max(target.created_at, question.last_edited_at or "")
+                replies = [row for row in marked[key]
+                           if (row.created_at if hasattr(row, "created_at") else row.submitted_at) > after]
+            answers[key] = digest([context, [asdict(row) for row in replies]])
     return pending, answers
 
 

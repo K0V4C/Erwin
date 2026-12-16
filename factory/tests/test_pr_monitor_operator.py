@@ -208,6 +208,44 @@ class OperatorInvocationTests(unittest.TestCase):
         self.assertTrue(self.h.fx.shared.read("capacity")[1])
         self.assertFalse(self.h.calls)
 
+    def test_exhausted_budget_after_ack_settles_without_launch(self):
+        call = self.code["operator_call"]
+        def exhaust(repo, me, command, *args):
+            result = call(repo, me, command, *args)
+            if command == "ack-handoff":
+                self.h.fx.summary["budgets"]["daily_usd"] = 0
+            return result
+
+        with patch.dict(self.code, operator_call=exhaust), self.assertRaisesRegex(RuntimeError, "budget"):
+            self.invoke()
+        self.assertFalse(self.h.fx.shared.read("capacity")[1])
+        self.h.fx.summary["budgets"]["daily_usd"] = 5
+        self.invoke()
+        self.assertNotIn("operator_launch", self.calls)
+        self.assertFalse(self.h.calls)
+
+    def test_deadline_after_ack_recovers_private_unlaunched_proof_after_restart(self):
+        call = self.code["operator_call"]
+        clock = self.code["datetime"]
+        token = []
+        def expire(repo, me, command, *args):
+            if command == "complete-handoff":
+                raise InterruptedError("lost call before settlement")
+            result = call(repo, me, command, *args)
+            if command == "ack-handoff":
+                token.append(args[-1])
+                self.code["datetime"] = type("Expired", (), {"now": lambda tz: clock.fromtimestamp(2200000000, tz)})
+            return result
+
+        with patch.dict(self.code, operator_call=expire), self.assertRaises(InterruptedError):
+            self.invoke()
+        self.assertIn(token[0], self.h.fx.shared.read("capacity")[1])
+        self.invoke()
+        self.assertFalse(self.h.fx.shared.read("capacity")[1])
+        self.invoke()
+        self.assertNotIn("operator_launch", self.calls)
+        self.assertFalse(self.h.calls)
+
     def test_refused_ack_leaves_custody_without_launch(self):
         token = "b" * 32
         ticket = dict(lane="intake", job_id="issue-11-" + "a"*32, token=token,

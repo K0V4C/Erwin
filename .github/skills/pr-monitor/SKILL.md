@@ -1038,6 +1038,10 @@ def operator_pass(repo, me, foreman):
 
     # Settle a private exit receipt before requesting another paid pass.
     for token, entry in custody.items():
+        if (entry.get("actor") == me and not entry.get("completed") and not entry.get("agent_ids")
+                and not entry.get("uncertain") and re.fullmatch("[0-9a-f]{32}", token)
+                and os.path.lexists(writer / (token + ".unlaunched.json"))):
+            return complete(token)
         if (entry.get("actor") == me and entry.get("lane") == "handoff" and not entry.get("completed")
                 and not entry.get("submitted")
                 and re.fullmatch("[0-9a-f]{32}", token) and os.path.lexists(writer / (token + ".json"))):
@@ -1079,9 +1083,20 @@ def operator_pass(repo, me, foreman):
                                   "target": item.get("job_id") or item["number"]}
             if operator_call(repo, me, "ack-handoff", "--handoff-id", token).get("accepted") is not True:
                 raise RuntimeError("Unconfirmed operator custody")
-            budget(repo)
-            if datetime.now(timezone.utc).timestamp() >= item["deadline_at"]:
-                raise RuntimeError("Expired delivery")
+            # Only these checks are known to precede every launch. Never infer non-launch
+            # from a missing agent ID, an interrupted launch or an uncertain worker exit.
+            try:
+                budget(repo)
+                if datetime.now(timezone.utc).timestamp() >= item["deadline_at"]:
+                    raise RuntimeError("Expired delivery")
+            except Exception:
+                validate_private_dir(writer)
+                proof = writer / (token + ".unlaunched.json")
+                atomic_write_json(proof, dict(actor=me, token=token, lane=item["lane"], launched=False,
+                                              target=item.get("job_id") or item["number"]))
+                ensure_private_file(proof)
+                complete(token)
+                raise
         if item["lane"] in ("intake", "factory_rework"):
             if item["lane"] == "intake":
                 ticket = verified_ticket(repo, item)

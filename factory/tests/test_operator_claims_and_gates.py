@@ -74,7 +74,7 @@ class GateTests(unittest.TestCase):
 
     def test_exact_cost_and_feedback_through_landing_gate(self):
         review = ReviewRecord("PRR_pass", "K0V4C", "APPROVED", "", "b" * 40, "2026-01-01")
-        pr = _make_pr(reviews=(review,), review_decision="APPROVED")
+        pr = _make_pr(head_ref="feature/export", reviews=(review,), review_decision="APPROVED")
         identity = gates.ownership(pr, {}, None)
         evidence = dict(pin=gates.pin(pr), reviewer="K0V4C", verdict="PASS", required_edits=[],
                         slots={k: dict(model=v, verdict="PASS", cost_risk="low") for k, v in CORE.items()},

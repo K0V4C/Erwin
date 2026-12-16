@@ -111,8 +111,27 @@ class OperatorCoordinator:
         event = intent["intake"]
         admission = matching_admission(self.shared, event["issue"], event["claim_sha"], intent["lease"]["branch"])
         if (not admission or admission["run"] != event["run"] or admission["writer_owner"] != self.me
-                or admission["clock"]["deadline_at"] <= self.now()
-                or self.effects.pause_proof(token, event) != intent["pause"]):
+                or admission["job"] != event["job_id"]):
+            raise WriteBlockedError("parked admission changed")
+        proof = self.effects.pause_proof(token, event)
+        if not proof or proof[:len(intent["pause"])] != intent["pause"]:
+            raise WriteBlockedError("parked checkpoint changed")
+        deadline = admission["clock"]["deadline_at"]
+        number = proof[2] if len(proof) > 2 else intent.get("rework", {}).get("number")
+        if number is not None:
+            if type(number) is not int or number <= 0 or intent.get("rework", {}).get("number", number) != number:
+                raise WriteBlockedError("parked PR changed")
+            pr = self.reads.get_pr_bundle(number)
+            _, record = self.shared.read(f"pr-{number}")
+            identity = (self.me, event["claim_sha"], event["issue"])
+            if (not record or pr.number != number or pr.head_ref != intent["lease"]["branch"]
+                    or self.identity(pr) != identity or record["number"] != number
+                    or (record["writer_owner"], record["claim_sha"], record["issue_number"]) != identity
+                    or record["admitted_at"] != admission["clock"]["admitted_at"]
+                    or record["stall"] or record["merge_intent"]):
+                raise WriteBlockedError("unverified parked PR")
+            deadline = record["deadline_at"]
+        if deadline <= self.now():
             raise WriteBlockedError("parked job changed or expired")
         self.require_budget()
         oid, slots = self.shared.read("capacity")
@@ -153,6 +172,9 @@ class OperatorCoordinator:
                     self.recover(key, intent, complete=bool(completion))
                     if completion and self.journal.get(key) is None:
                         freed = True
+            if completion and self.journal.get("unlaunched:" + completion):
+                result["unlaunched"] = completion
+                return
             if completion and not matched:
                 raise ValueError("unknown handoff")
         if completion and not freed:
@@ -167,23 +189,30 @@ class OperatorCoordinator:
             targets.extend(("pr", n) for n in self.reads.list_open_prs())
             targets.extend(("issue", i.number) for i in self.reads.list_open_issues())
         targets = list(dict.fromkeys(targets))
-        if runs or freed or batch:
+        batch = dict(ready=not partial, scan=scan, targets=targets, offset=batch.get("offset", 0))
+        if runs or freed or targets:
             # Transfer routing only. Do not choose the peer slot until all pages are known.
-            self.journal.put("batch", dict(ready=not partial, scan=scan, targets=targets))
+            self.journal.put("batch", batch)
             self.store.mark_runs_flushed([rid for rid, _ in runs])
         if partial:
             return
         # Persist only routing data. Never trust an observation as authority for an effect.
         queue = self.journal.get("queue", [])
         seen = {item["target"] for item in queue}
-        for kind, number in targets:
+        for index in range(batch["offset"], len(targets)):
+            kind, number = targets[index]
             key = f"{kind}-{number}"
             if key in seen:
                 continue
             if self.store.is_stop_requested():
+                self.journal.put("batch", dict(batch, offset=index))
                 return
             try:
                 item = self.plan(kind, number, key)
+            except CanonicalReadError:
+                # The queue coalesces eligible issues, so it cannot identify the first unfinished row.
+                self.journal.put("batch", dict(batch, offset=index))
+                raise
             except Conflict:
                 item = dict(target=key, number=number, lane="defer", priority=0, order=[number])
             if item["lane"] == "build":
@@ -772,6 +801,13 @@ class OperatorCoordinator:
         if slots[token] != lease or lease["owner"] != self.me:
             raise Conflict("reservation mismatch")
         stage = intent["stage"]
+        if complete and stage in ("waiting", "building") and self.journal.get("ack:" + token):
+            lane = "handoff" if stage == "waiting" else ("factory_rework" if intent.get("rework") else "intake")
+            target = intent["number"] if stage == "waiting" else intent["intake"]["job_id"]
+            if self.effects.unlaunched(token, lane, target):
+                self.journal.put("unlaunched:" + token, True)
+                self.finish(intent, "failed" if stage == "waiting" else "done")
+                return
         if stage == "finished":
             if "request" in intent:
                 published = intent.get("sha") if intent["state"]["status"] == "done" else None
@@ -873,7 +909,7 @@ class OperatorCoordinator:
         if pr.number != n or (not same_branch and kind not in ("review", "reply")):
             return False
         if kind == "push":
-            return (pr.head_sha == intent["sha"] and gates.pin(pr)[:2] == intent["pin"][:2]
+            return (pr.head_sha == intent["sha"]
                     and (self.identity(pr) or (None,))[0] == self.me
                     and pr.commits and normalize_owner(pr.commits[-1].author_login) == self.me
                     and self.effects.verify_push(pr, intent["pin"][2], self.me) is True)
