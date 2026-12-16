@@ -19,8 +19,8 @@ LEGACY_MARKER_RE = re.compile(
     r"(?m)^ {0,3}Re:[ \t]+([A-Za-z0-9_+/=-]{3,128})(?=$|[\s—–:;,.)\]!])"
 )
 
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^ {0,6}(`{3,}|~{3,})[ \t]*$")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}((?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
 _BLOCKQUOTE_OPEN_RE = re.compile(r"^ {0,3}>")
 _INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
 _BACKTICK_RUN_RE = re.compile(r"`+")
@@ -90,12 +90,19 @@ def _strip_raw_blocks(body: str, *, strip_html_comments: bool) -> str:
     kept_lines: list[str] = []
     fence_char: str | None = None
     fence_len = 0
+    container_indent = 0
     raw_end = None
 
     for line in body.split("\n"):
         if fence_char is not None:
             close_m = _FENCE_CLOSE_RE.match(line)
-            if close_m and close_m.group(1)[0] == fence_char and len(close_m.group(1)) >= fence_len:
+            if close_m:
+                indent = len(line[:close_m.start(1)].expandtabs(4))
+                if not container_indent <= indent <= container_indent + 3:
+                    continue
+                marker = close_m.group(1)
+                if marker[0] != fence_char or len(marker) < fence_len:
+                    continue
                 fence_char = None
                 fence_len = 0
                 kept_lines.append("")
@@ -123,8 +130,9 @@ def _strip_raw_blocks(body: str, *, strip_html_comments: bool) -> str:
             continue
 
         if open_m := _FENCE_OPEN_RE.match(line):
-            marker, info = open_m.group(1), open_m.group(2)
+            list_prefix, marker, info = open_m.groups()
             if marker[0] == "~" or "`" not in info:
+                container_indent = len(line[:open_m.start(2)].expandtabs(4)) if list_prefix else 0
                 fence_char = marker[0]
                 fence_len = len(marker)
                 continue
@@ -160,7 +168,8 @@ def strip_non_authoritative_markdown(
                 end_idx = line.find("-->")
                 if end_idx == -1:
                     continue
-                line = line[end_idx + 3 :]
+                # The suffix continues a paragraph; it cannot start a heading or standalone reply.
+                line = _CODE_SPAN_SENTINEL + line[end_idx + 3 :]
                 in_html_comment = False
             line = _HTML_COMMENT_RE.sub("", line)
             start_idx = line.find("<!--")

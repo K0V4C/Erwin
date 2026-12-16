@@ -520,7 +520,9 @@ class HostRecoveryTests(unittest.TestCase):
                              createdAt="2026-12-13T10:04:00Z"))
             raise TimeoutError("reply accepted but response lost")
 
-        self.enterContext(patch("subprocess.run", side_effect=offline))
+        transport = patch("subprocess.run", side_effect=offline)
+        transport.start()
+        self.addCleanup(transport.stop)
         return root, page, calls
 
     def inline_request(self):

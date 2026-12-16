@@ -47,6 +47,18 @@ def _make_pr(
 
 
 class TestOperatorCommentsReadOnly(unittest.TestCase):
+    def test_four_space_fence_is_literal_outside_a_list(self):
+        for fence in ("~~~", "```"):
+            with self.subTest(fence=fence):
+                example = f"{fence}markdown\n    {fence}\nRe: IC_1\n{fence}\n"
+                self.assertEqual(extract_reply_targets(example), [])
+                self.assertEqual(extract_reply_targets(example + "Re: IC_2"), ["IC_2"])
+                self.assertEqual(extract_reply_targets(f"- {fence}\n    {fence}\nRe: IC_3"), ["IC_3"])
+
+    def test_inline_comment_suffix_is_not_a_standalone_reply(self):
+        self.assertEqual(extract_reply_targets("Editor note <!--\n--> Re: IC_1\n"), [])
+        self.assertEqual(extract_reply_targets("Editor note <!--\n-->\nRe: IC_1\n"), ["IC_1"])
+
     def test_pre_interrupts_quoted_example_before_hidden_marker(self):
         example = "Example `\n<pre>\n`\n\n<!-- erwin: Re: IC_1 -->\n</pre>"
         self.assertEqual(extract_reply_targets(example), [])

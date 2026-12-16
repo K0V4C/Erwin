@@ -10,7 +10,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from unittest.mock import patch
 
 from factory.operator import cli, host
@@ -35,13 +35,15 @@ class OperatorInvocationTests(unittest.TestCase):
         self.local = factory / "config.local.json"
         self.local.write_text('{"operator":{"enabled":true,"monitor_cutover":true}}')
         self.state = factory / "jobs/pr-monitor/state.json"
-        self.enterContext(patch.object(host, "__file__", str(factory / "operator/host.py")))
-        self.enterContext(patch.dict(os.environ, GH_HOST="github.com"))
-        self.enterContext(patch.object(cli, "SubprocessGitHubReadClient", return_value=self.h.gh))
-        self.enterContext(patch("factory.operator.state.GitRefSharedStateStore", return_value=self.h.fx.shared))
-        self.enterContext(patch("factory.operator.github_client.read_remote_claims", return_value={}))
-        self.enterContext(patch.object(host.OwnerHost, "scan", side_effect=AssertionError("unexpected scan")))
-        self.enterContext(patch("subprocess.run", side_effect=self.offline))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(host, "__file__", str(factory / "operator/host.py")))
+        stack.enter_context(patch.dict(os.environ, GH_HOST="github.com"))
+        stack.enter_context(patch.object(cli, "SubprocessGitHubReadClient", return_value=self.h.gh))
+        stack.enter_context(patch("factory.operator.state.GitRefSharedStateStore", return_value=self.h.fx.shared))
+        stack.enter_context(patch("factory.operator.github_client.read_remote_claims", return_value={}))
+        stack.enter_context(patch.object(host.OwnerHost, "scan", side_effect=AssertionError("unexpected scan")))
+        stack.enter_context(patch("subprocess.run", side_effect=self.offline))
         self.code["pickup"] = self.code["compute_snapshot"] = self.fail
         self.ready = dict(rollout=True, cost=True, disposable=True, shadow=True, exclusive=True)
         self.calls = []

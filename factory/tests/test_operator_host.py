@@ -78,7 +78,9 @@ class HostTests(unittest.TestCase):
         self.gh._consume_request = lambda: None
         self.gh.prs[104] = replace(self.fx.pr, linked_issue_numbers=(), linked_issue_authors={}, changed_files=())
         self.original = subprocess.run
-        self.enterContext(patch("subprocess.run", side_effect=self.offline))
+        transport = patch("subprocess.run", side_effect=self.offline)
+        transport.start()
+        self.addCleanup(transport.stop)
 
     def offline(self, args, **kwargs):
         def ok(value):
