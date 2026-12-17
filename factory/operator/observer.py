@@ -34,6 +34,7 @@ from factory.operator.github_client import (
     CheckRecord,
     GitHubReadClient,
     IssueRecord,
+    PrBudgetExceededError,
     PrBundle,
     SubprocessGitHubReadClient,
     TickBudgetExhaustedError,
@@ -162,7 +163,10 @@ def evaluate_trust_and_holds(
     """Read-only PR trust/hold classifier preserving D-005 exact Copilot & noreply human rules."""
     owners = tuple(o.strip().lstrip("@") for o in trusted_owners if o.strip())
     pr_author = normalize_owner(pr.author, owners)
-    outsider_comments = tuple(c.id for c in pr.comments if normalize_owner(c.author, owners) is None)
+    interactions = (pr.comments, pr.reviews, *(thread.comments for thread in pr.review_threads))
+    outsider_comments = tuple(
+        item.id for group in interactions for item in group if normalize_owner(item.author, owners) is None
+    )
 
     if pr_author is None:
         return TrustDecision(
@@ -541,13 +545,16 @@ class ObserverStore:
                     last_head_sha TEXT,
                     last_read_at TEXT NOT NULL,
                     canonical_fingerprint TEXT NOT NULL,
-                    last_feedback_fingerprint TEXT
+                    last_feedback_fingerprint TEXT,
+                    pr_closed INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(target_state)").fetchall()}
             if "last_feedback_fingerprint" not in cols:
                 conn.execute("ALTER TABLE target_state ADD COLUMN last_feedback_fingerprint TEXT")
+            if "pr_closed" not in cols:
+                conn.execute("ALTER TABLE target_state ADD COLUMN pr_closed INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS target_failures (
@@ -639,6 +646,20 @@ class ObserverStore:
             ).fetchone()
             return dict(row) if row else None
 
+    def tracked_prs(self, repo: str) -> list[int]:
+        prefix = f"{repo}:pr:"
+        with closing(self._connect()) as conn:
+            keys = conn.execute("SELECT dedup_key FROM target_state WHERE pr_closed = 0 ORDER BY rowid")
+            return [int(key[len(prefix):]) for (key,) in keys if key.startswith(prefix)]
+
+    def deferred_prs(self) -> dict[int, str]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT dedup_key, failed_at FROM target_failures WHERE dedup_key GLOB 'deferred:*' "
+                "ORDER BY failed_at, rowid"
+            )
+            return {int(key.split(':')[1]): ts for key, ts in rows}
+
     def get_pending_sweep(self) -> dict[str, Any] | None:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT value FROM meta WHERE key = 'pending_sweep'").fetchone()
@@ -673,7 +694,8 @@ class ObserverStore:
         if dedup_key:
             self.commit_progress(target_failure=(dedup_key, failed_at))
 
-    def get_unflushed_runs(self) -> list[tuple[str, list[dict[str, Any]]]]:
+    def get_unflushed_runs(self, *, include_deferred: bool = False) -> list[tuple[str, list[dict[str, Any]]]]:
+        """Return routable observations by default; shadow output also replays unverified holds."""
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT run_id, observations_json FROM observation_runs WHERE flushed = 0 ORDER BY rowid ASC"
@@ -685,6 +707,8 @@ class ObserverStore:
                 except ValueError:
                     obs = []
                 if isinstance(obs, list):
+                    if not include_deferred:
+                        obs = [row for row in obs if row.get("classification") != "pr_deferred"]
                     out.append((str(r["run_id"]), obs))
             return out
 
@@ -798,18 +822,21 @@ class ObserverStore:
                                 ("pending_commit:" + pending_commit["dedup_key"], json.dumps(pending_commit, sort_keys=True)),
                             )
                     for upd in target_updates or ():
+                        if "pr_number" in upd:
+                            conn.execute("DELETE FROM target_failures WHERE dedup_key = ?", (f"deferred:{upd['pr_number']}",))
                         conn.execute(
                             """
                             INSERT INTO target_state (
                                 dedup_key, last_revision, last_head_sha, last_read_at,
-                                canonical_fingerprint, last_feedback_fingerprint
-                            ) VALUES (?, ?, ?, ?, ?, ?)
+                                canonical_fingerprint, last_feedback_fingerprint, pr_closed
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(dedup_key) DO UPDATE SET
                                 last_revision = excluded.last_revision,
                                 last_head_sha = excluded.last_head_sha,
                                 last_read_at = excluded.last_read_at,
                                 canonical_fingerprint = excluded.canonical_fingerprint,
-                                last_feedback_fingerprint = excluded.last_feedback_fingerprint
+                                last_feedback_fingerprint = excluded.last_feedback_fingerprint,
+                                pr_closed = excluded.pr_closed
                             """,
                             (
                                 upd["dedup_key"],
@@ -818,6 +845,7 @@ class ObserverStore:
                                 upd["last_read_at"],
                                 upd["canonical_fingerprint"],
                                 upd.get("last_feedback_fingerprint"),
+                                upd.get("pr_closed", False),
                             ),
                         )
                     for fkey in clear_failure_keys:
@@ -830,6 +858,12 @@ class ObserverStore:
                             target_failure,
                         )
                     if observations_to_persist:
+                        for obs in observations_to_persist:
+                            if obs.get("classification") == "pr_deferred":
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO target_failures (dedup_key, failed_at) VALUES (?, ?)",
+                                    (f"deferred:{obs['number']}", committed_at),
+                                )
                         run_id = uuid.uuid4().hex
                         eff_seq = after_seq if after_seq is not None else cur_seq
                         conn.execute(
@@ -888,7 +922,7 @@ class ShadowObserver:
         self.github = github_client
         self.store = store
         self._claims_reader = claims_reader or (
-            lambda: read_remote_claims(config.repo_root, remote=remote, git_executable=git_executable)
+            lambda: read_remote_claims(config.repo_root, remote=remote, git_executable=git_executable, repo=config.repo)
         )
         self._pending_flush_run_ids: list[str] = []
 
@@ -940,7 +974,7 @@ class ShadowObserver:
             ]
         else:
             local_linked = list(pr.linked_issue_numbers)
-        linked_claim_sha = next((claims[n] for n in local_linked if n in claims), None)
+        linked_claims = {n: claims[n] for n in local_linked if n in claims}
         pr_author = normalize_owner(pr.author, self.config.trusted_owners)
 
         holds: list[str] = []
@@ -952,7 +986,7 @@ class ShadowObserver:
             holds.append("cost_spike_risk_human_review")
         if unverified:
             holds.append(f"required_checks_{pr.required_checks_status}")
-        if body_claim and body_claim not in claims.values():
+        if body_claim and body_claim not in linked_claims.values():
             holds.append("claim_marker_missing_remote_lease")
 
         unanswered_count = len(rec_me.unanswered_target_ids)
@@ -962,10 +996,10 @@ class ShadowObserver:
             classification = "pr_closed_or_merged"
         elif trust.hard_hold:
             classification = "hold_external_or_fork"
-        elif not cost.valid:
-            classification = "hold_cost_impact_invalid"
         elif pr_author == self.config.operator and unanswered_count > 0:
             classification = "own_pr_feedback_pending"
+        elif not cost.valid:
+            classification = "hold_cost_impact_invalid"
         elif holds:
             classification = "hold_requires_human"
         elif pr_author == self.config.peer and ci_passed and not pr.is_draft:
@@ -984,10 +1018,16 @@ class ShadowObserver:
                     unanswered.add(digest)
         feedback_fp = json.dumps({"peer_items": sorted(all_versions)}, separators=(",", ":"))
 
+        thread_ids = {t.target_id for t in rec_me.targets if t.kind == "thread"}
+        open_threads = thread_ids & rec_me.open_blocker_ids
+        awaiting_threads = thread_ids & rec_me.awaiting_peer_acceptance_ids
+        resolved_threads = thread_ids - open_threads - awaiting_threads
         fp = material_status_fingerprint(
             {
                 "kind": "pr",
                 "number": pr.number,
+                "state": pr.state,
+                "merged": pr.merged,
                 "base_sha": pr.base_sha,
                 "head_sha": pr.head_sha,
                 "classification": classification,
@@ -997,7 +1037,11 @@ class ShadowObserver:
                 "cost_risk": cost.risk_level,
                 "unanswered": sorted(unanswered),
                 "outsider_comments": list(trust.outsider_comment_ids),
-                "claim": linked_claim_sha or body_claim,
+                "claim": body_claim,
+                "linked_claims": linked_claims,
+                "open_threads": sorted(open_threads),
+                "awaiting_threads": sorted(awaiting_threads),
+                "resolved_threads": sorted(resolved_threads),
             }
         )
 
@@ -1046,6 +1090,11 @@ class ShadowObserver:
                 f"PR #{pr.number} ({short_sha}): {ci_txt}; no immediate action needed. "
                 "Shadow only — no GitHub reply, review, or merge performed."
             )
+        if thread_ids:
+            summary += (
+                f" Peer threads: {len(open_threads)} open, {len(awaiting_threads)} awaiting acceptance,"
+                f" {len(resolved_threads)} resolved."
+            )
         obs = {
             "target_kind": "pr",
             "number": pr.number,
@@ -1059,10 +1108,34 @@ class ShadowObserver:
                 "auto_merge_allowed": cost.auto_merge_allowed,
             },
             "unanswered_peer_count": unanswered_count,
+            "open_thread_count": len(open_threads),
+            "awaiting_acceptance_thread_count": len(awaiting_threads),
+            "resolved_thread_count": len(resolved_threads),
             "outsider_comment_count": len(trust.outsider_comment_ids),
             "summary": summary,
         }
         return (obs, fp, feedback_fp)
+
+    def _observe_pr(
+        self, store: ObserverStore, pr: PrBundle, claims: dict[int, str], revision: int | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        key = f"{self.config.repo}:pr:{pr.number}"
+        previous = store.get_target_state(key) or {}
+        obs, fp, feedback = self._classify_pr(
+            pr, claims, prev_feedback_fp=previous.get("last_feedback_fingerprint"),
+        )
+        if previous.get("canonical_fingerprint") == fp:
+            obs = self._make_no_change_obs(obs)
+        return obs, {
+            "dedup_key": key,
+            "pr_number": pr.number,
+            "pr_closed": pr.merged or pr.state.upper() != "OPEN",
+            "last_revision": previous.get("last_revision", 0) if revision is None else revision,
+            "last_head_sha": pr.head_sha,
+            "last_read_at": _format_iso_utc(self._now()),
+            "canonical_fingerprint": fp,
+            "last_feedback_fingerprint": feedback,
+        }
 
     def _classify_issue(self, issue: IssueRecord, claims: dict[int, str]) -> tuple[dict[str, Any], str]:
         dec = evaluate_issue_trust(
@@ -1112,6 +1185,15 @@ class ShadowObserver:
         return elapsed >= float(self.config.reconcile_interval_seconds)
 
     @staticmethod
+    def _deferred_pr(number: int) -> dict[str, Any]:
+        return {
+            "target_kind": "pr", "number": number, "head_sha": None,
+            "classification": "pr_deferred", "holds": ["canonical_read_budget"],
+            "ci_passed": False, "cost_impact": None, "unanswered_peer_count": 0,
+            "summary": f"PR #{number}: not verified within the read budget; deferred. Shadow only.",
+        }
+
+    @staticmethod
     def _make_no_change_obs(obs: dict[str, Any]) -> dict[str, Any]:
         kind = obs["target_kind"]
         num = obs["number"]
@@ -1136,6 +1218,7 @@ class ShadowObserver:
             "ci_passed": obs.get("ci_passed"),
             "cost_impact": obs.get("cost_impact"),
             "unanswered_peer_count": 0,
+            **{key: value for key, value in obs.items() if key.endswith("_thread_count")},
             "summary": summary,
         }
 
@@ -1337,7 +1420,7 @@ class ShadowObserver:
             stored_gen = store.get_receiver_generation()
             pending_sweep = store.get_pending_sweep()
 
-            unflushed = store.get_unflushed_runs()
+            unflushed = store.get_unflushed_runs(include_deferred=True)
             replayed_run_ids = [rid for rid, _ in unflushed]
             replayed_obs = [item for _, items in unflushed for item in items]
 
@@ -1411,14 +1494,26 @@ class ShadowObserver:
                     # A successful checkpoint atomically clears any earlier failure.
                     resuming_sweep = self._sweep_due(now, last_attempt_at)
 
-            should_sweep = resuming_sweep
-            if not should_sweep and (cursor_gap or force_sweep or (wake is None and pull_client is not None)):
-                baseline = last_sweep_at
-                if baseline is None and not cursor_gap and not force_sweep:
-                    baseline = store.get_first_target_at()
-                should_sweep = self._sweep_due(now, baseline) and self._sweep_due(now, last_attempt_at)
+            baseline = last_sweep_at
+            if not baseline and not cursor_gap and not force_sweep:
+                baseline = store.get_first_target_at()
+            scheduled = (pull_client is not None and wake is None) or (wake is not None and baseline is not None)
+            should_sweep = resuming_sweep or (
+                (cursor_gap or force_sweep or scheduled)
+                and self._sweep_due(now, baseline) and self._sweep_due(now, last_attempt_at)
+            )
 
-            if not should_sweep and (wake is None or cursor_gap or force_sweep or pending_sweep is not None):
+            # Retry one outstanding budget hold on an idle tick, never ahead of a queued wake.
+            retry_pr = None
+            if not should_sweep and not wake and not (cursor_gap or force_sweep or pending_sweep):
+                for num, failed in store.deferred_prs().items():
+                    if (now - _parse_iso_utc(failed)).total_seconds() >= self.config.min_target_read_interval_seconds:
+                        retry_pr = num
+                        wake = {"target_kind": "pr", "target_number": num, "seq": before_seq, "revision": 0,
+                                "dedup_key": f"{self.config.repo}:pr:{num}"}
+                        break
+
+            if not should_sweep and (wake is None or cursor_gap or force_sweep):
                 return _finalize(
                     self._base_result(
                         before_seq=before_seq,
@@ -1445,7 +1540,7 @@ class ShadowObserver:
                     ):
                         pending_commit = saved
                 if self.config.min_target_read_interval_seconds > 0 and dedup_key:
-                    prev = None if pending_commit else store.get_target_state(dedup_key)
+                    prev = None if pending_commit or retry_pr else store.get_target_state(dedup_key)
                     if prev is not None:
                         elapsed = (now - _parse_iso_utc(prev["last_read_at"])).total_seconds()
                         same_sha = (wake_head is None) or (wake_head == prev.get("last_head_sha"))
@@ -1483,6 +1578,17 @@ class ShadowObserver:
 
             # 3. Bounded resumable recovery sweep path.
             if should_sweep:
+                # A gap certifies only the lost prefix. Peek once, without waiting, before
+                # spending the canonical read budget; later arrivals must stay queued.
+                retained = None
+                floor = poll_data.get("min_available_seq") if poll_data else None
+                if cursor_gap and floor is not None:
+                    floor = max(0, floor - 1)
+                    if polled_from_client and not resuming_sweep and floor < latest_seq:
+                        page = pull_client.poll_next(operator=self.config.operator, after_seq=floor, wait_seconds=0)
+                        item, _, _, generation = self._validate_poll_data(page, require_operator=True, before_seq=floor)
+                        if generation == rx_gen and item and item["seq"] <= latest_seq:
+                            retained = item
                 try:
                     self._verify_identity()
                     claims = self._claims_reader()
@@ -1495,10 +1601,18 @@ class ShadowObserver:
                         target_after_seq = int(pending_sweep.get("target_after_seq", before_seq))
                         target_rx_gen = pending_sweep.get("target_rx_gen")
                         sweep_cursor_gap = bool(pending_sweep.get("cursor_gap"))
+                        if not sweep_cursor_gap:
+                            target_after_seq = before_seq
+                        elif cursor_gap and floor is not None:
+                            target_after_seq = min(target_after_seq, floor)
                     else:
                         pr_nums = self.github.list_open_prs()
+                        # A PR missing from the open list may have closed while its webhook was lost.
+                        pr_nums = list(dict.fromkeys([*pr_nums, *store.tracked_prs(self.config.repo), *store.deferred_prs()]))
                         pr_index = 0
-                        target_after_seq = latest_seq if cursor_gap else before_seq
+                        target_after_seq = before_seq
+                        if cursor_gap:
+                            target_after_seq = floor if floor is not None else latest_seq
                         target_rx_gen = (
                             rx_gen
                             if isinstance(rx_gen, str) and rx_gen
@@ -1511,7 +1625,6 @@ class ShadowObserver:
 
                 observations: list[dict[str, Any]] = []
                 target_updates: list[dict[str, Any]] = []
-                min_pr_cost = 9 if isinstance(self.github, SubprocessGitHubReadClient) else 1
                 processed_this_tick = 0
 
                 def _checkpoint_partial_sweep(failure: CanonicalReadError | None = None) -> dict[str, Any]:
@@ -1570,8 +1683,8 @@ class ShadowObserver:
                         return _finalize(stopped_res)
 
                     remaining_budget = self.config.max_requests_per_tick - self.github.requests_used
-                    if remaining_budget < min_pr_cost:
-                        if processed_this_tick > 0:
+                    if remaining_budget < 1:
+                        if processed_this_tick or not resuming_sweep:
                             return _checkpoint_partial_sweep()
                         store.record_sweep_attempt(_format_iso_utc(self._now()))
                         raise TickBudgetExhaustedError(
@@ -1581,35 +1694,22 @@ class ShadowObserver:
                     num = pr_nums[pr_index]
                     try:
                         pr = self.github.get_pr_bundle(num)
-                    except TickBudgetExhaustedError:
-                        # Mid-bundle pagination exhausted the tick budget: preserve all completed PRs and retry this PR next tick!
-                        if processed_this_tick > 0:
+                    except (TickBudgetExhaustedError, PrBudgetExceededError) as exc:
+                        # A tick shared with other reads is not evidence that this PR cannot fit.
+                        if isinstance(exc, TickBudgetExhaustedError) and (processed_this_tick or not resuming_sweep):
                             return _checkpoint_partial_sweep()
-                        store.record_sweep_attempt(_format_iso_utc(self._now()))
-                        raise
+                        observations.append(self._deferred_pr(num))
+                        pr_index += 1
+                        processed_this_tick += 1
+                        continue
                     except CanonicalReadError as exc:
                         if processed_this_tick:
                             return _checkpoint_partial_sweep(exc)
                         store.record_sweep_attempt(_format_iso_utc(self._now()))
                         raise
-                    dkey = f"{self.config.repo}:pr:{num}"
-                    prev = store.get_target_state(dkey)
-                    obs, fp, fb_fp = self._classify_pr(
-                        pr, claims, prev_feedback_fp=(prev.get("last_feedback_fingerprint") if prev is not None else None)
-                    )
-                    if prev is not None and prev["canonical_fingerprint"] == fp:
-                        obs = self._make_no_change_obs(obs)
+                    obs, update = self._observe_pr(store, pr, claims)
                     observations.append(obs)
-                    target_updates.append(
-                        {
-                            "dedup_key": dkey,
-                            "last_revision": prev["last_revision"] if prev else 0,
-                            "last_head_sha": pr.head_sha,
-                            "last_read_at": _format_iso_utc(self._now()),
-                            "canonical_fingerprint": fp,
-                            "last_feedback_fingerprint": fb_fp,
-                        }
-                    )
+                    target_updates.append(update)
                     pr_index += 1
                     processed_this_tick += 1
 
@@ -1648,6 +1748,9 @@ class ShadowObserver:
                             "canonical_fingerprint": fp,
                         }
                     )
+
+                if retained and any(update["dedup_key"] == retained["dedup_key"] for update in target_updates):
+                    target_after_seq = retained["seq"]
 
                 # Atomically check stop + commit sweep progress under stop_commit.lock!
                 completed_at = _format_iso_utc(self._now())
@@ -1708,24 +1811,17 @@ class ShadowObserver:
 
                 if tkind == "pr":
                     assert type(tnum) is int
-                    pr = self.github.get_pr_bundle(tnum)
-                    prev = store.get_target_state(effective_dkey)
-                    obs, fp, fb_fp = self._classify_pr(
-                        pr, claims, prev_feedback_fp=(prev.get("last_feedback_fingerprint") if prev is not None else None)
-                    )
-                    if prev is not None and prev["canonical_fingerprint"] == fp:
-                        obs = self._make_no_change_obs(obs)
-                    observations.append(obs)
-                    target_updates.append(
-                        {
-                            "dedup_key": effective_dkey,
-                            "last_revision": wrev,
-                            "last_head_sha": pr.head_sha,
-                            "last_read_at": _format_iso_utc(self._now()),
-                            "canonical_fingerprint": fp,
-                            "last_feedback_fingerprint": fb_fp,
-                        }
-                    )
+                    try:
+                        pr = self.github.get_pr_bundle(tnum)
+                    except (PrBudgetExceededError, TickBudgetExhaustedError):
+                        if retry_pr is None and tnum not in store.deferred_prs():
+                            raise
+                        observations.append(self._deferred_pr(tnum))
+                        pr = None
+                    if pr is not None:
+                        obs, update = self._observe_pr(store, pr, claims, None if retry_pr else wrev)
+                        observations.append(obs)
+                        target_updates.append(update)
                 elif tkind == "commit":
                     assert isinstance(tsha, str) and tsha
                     if pending_commit is not None:
@@ -1806,36 +1902,24 @@ class ShadowObserver:
                         num = pr_nums[pr_index]
                         try:
                             pr = self.github.get_pr_bundle(num)
-                        except TickBudgetExhaustedError:
-                            if processed_this_tick > 0:
+                        except (PrBudgetExceededError, TickBudgetExhaustedError) as exc:
+                            if isinstance(exc, TickBudgetExhaustedError) and (processed_this_tick or not pending_commit):
                                 return _checkpoint_partial_commit()
-                            raise
-                        pr_dkey = f"{self.config.repo}:pr:{num}"
-                        prev = store.get_target_state(pr_dkey)
-                        obs, fp, fb_fp = self._classify_pr(
-                            pr, claims, prev_feedback_fp=(prev.get("last_feedback_fingerprint") if prev is not None else None)
-                        )
-                        if prev is not None and prev["canonical_fingerprint"] == fp:
-                            obs = self._make_no_change_obs(obs)
+                            observations.append(self._deferred_pr(num))
+                            pr_index += 1
+                            processed_this_tick += 1
+                            continue
+                        obs, update = self._observe_pr(store, pr, claims, wrev)
                         observations.append(obs)
-                        pr_fps.append(f"{num}:{fp}")
-                        target_updates.append(
-                            {
-                                "dedup_key": pr_dkey,
-                                "last_revision": wrev,
-                                "last_head_sha": pr.head_sha,
-                                "last_read_at": _format_iso_utc(self._now()),
-                                "canonical_fingerprint": fp,
-                                "last_feedback_fingerprint": fb_fp,
-                            }
-                        )
+                        pr_fps.append(f"{num}:{update['canonical_fingerprint']}")
+                        target_updates.append(update)
                         pr_index += 1
                         processed_this_tick += 1
 
                     if (wseq, wrev) != (wake["seq"], wake["revision"]):
                         # Leave the replacement queued for a fresh association list and full PR reads.
                         wseq = before_seq
-                    else:
+                    elif len(pr_fps) == len(pr_nums):
                         target_updates.append({
                             "dedup_key": effective_dkey,
                             "last_revision": wrev,
@@ -1861,9 +1945,10 @@ class ShadowObserver:
                         }
                     )
             except CanonicalReadError as exc:
-                if tkind == "commit" and target_updates:
+                if tkind == "commit" and observations:
                     return _checkpoint_partial_commit(exc)
-                store.record_target_failure(effective_dkey, _format_iso_utc(self._now()))
+                failure_key = f"deferred:{retry_pr}" if retry_pr else effective_dkey
+                store.record_target_failure(failure_key, _format_iso_utc(self._now()))
                 raise
 
             # Atomically check stop + commit targeted progress under stop_commit.lock!

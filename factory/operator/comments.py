@@ -20,6 +20,7 @@ LEGACY_MARKER_RE = re.compile(
 )
 
 _LIST_ITEM_RE = re.compile(r" {0,3}(?:[-*+]|\d{1,9}[.)])( {1,4}(?=\S)| |$)")
+_DIVIDER_RE = re.compile(r" {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$")
 _FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^ *(`{3,}|~{3,}) *$")
 _BLOCKQUOTE_OPEN_RE = re.compile(r"^ {0,3}>")
@@ -96,6 +97,11 @@ def _strip_raw_blocks(body: str, *, strip_html_comments: bool) -> str:
 
     for line in body.split("\n"):
         expanded = line.expandtabs(4)
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        if fence_char is not None and expanded.strip() and indent < list_indents[-1]:
+            # Leaving the containing item implicitly ends its fence. Reprocess this line.
+            fence_char = None
+            kept_lines.append("")
         if fence_char is not None:
             close_m = _FENCE_CLOSE_RE.match(expanded)
             if close_m:
@@ -112,10 +118,12 @@ def _strip_raw_blocks(body: str, *, strip_html_comments: bool) -> str:
         if raw_end is None:
             # Blank lines preserve the enclosing item. A dedent can return to an outer item.
             if expanded.strip():
-                indent = len(expanded) - len(expanded.lstrip(" "))
                 while list_indents[-1] > indent:
                     list_indents.pop()
-                while item := _LIST_ITEM_RE.match(expanded, list_indents[-1]):
+                while not _DIVIDER_RE.match(expanded, list_indents[-1]):
+                    item = _LIST_ITEM_RE.match(expanded, list_indents[-1])
+                    if not item:
+                        break
                     list_indents.append(item.end() if item.group(1) else item.end() + 1)
 
             if opening := _RAW_HTML_OPEN.match(line):
@@ -285,29 +293,36 @@ def reconcile_comment_targets(
     if responder is None:
         raise ValueError(f"expected_responder {expected_responder!r} is not a trusted owner")
 
-    responder_top_replies: list[tuple[str, str, list[str]]] = []
-    for c in pr.comments:
-        if normalize_owner(c.author, owners) == responder:
-            targets = extract_reply_targets(c.body)
-            if targets:
-                responder_top_replies.append((c.id, c.created_at, targets))
-    for r in pr.reviews:
-        if normalize_owner(r.author, owners) == responder and r.body:
-            targets = extract_reply_targets(r.body)
-            if targets:
-                responder_top_replies.append((r.id, r.submitted_at, targets))
+    replies: dict[str, list[tuple[str, str, str, int]]] = {}
+    ordered = set()
+    for kind, rows in (("comment", pr.comments), ("review", pr.reviews)):
+        times = [row.created_at if kind == "comment" else row.submitted_at for row in rows]
+        if all(times) and all(a <= b for a, b in zip(times, times[1:])):
+            ordered.add(kind)
+        for index, row in enumerate(rows):
+            if normalize_owner(row.author, owners) != responder:
+                continue
+            for target in extract_reply_targets(row.body):
+                replies.setdefault(target, []).append((row.id, times[index], kind, index))
+
+    def answer(target: str, created: str, edited: str | None, kind: str, index: int) -> str | None:
+        for reply_id, timestamp, source, position in replies.get(target, ()):
+            if reply_id == target or not timestamp or not created:
+                continue
+            if timestamp > max(created, edited or ""):
+                return reply_id
+            # Connection order breaks creation ties only within the same list, never an edit tie.
+            if not edited and timestamp == created and source == kind and kind in ordered and position > index:
+                return reply_id
+        return None
 
     reconciled: list[ReconciledTarget] = []
 
-    for c in pr.comments:
+    for index, c in enumerate(pr.comments):
         c_owner = normalize_owner(c.author, owners)
         if c_owner is None or c_owner == responder:
             continue
-        matched_reply_id: str | None = None
-        for reply_id, reply_ts, reply_targets in responder_top_replies:
-            if reply_id != c.id and reply_ts > max(c.created_at, c.last_edited_at or "") and c.id in reply_targets:
-                matched_reply_id = reply_id
-                break
+        matched_reply_id = answer(c.id, c.created_at, c.last_edited_at, "comment", index)
         is_blocker = _is_required_question(c.body)
         blocker_status = (
             "awaiting_peer_acceptance"
@@ -328,17 +343,13 @@ def reconcile_comment_targets(
             )
         )
 
-    for r in pr.reviews:
+    for index, r in enumerate(pr.reviews):
         r_owner = normalize_owner(r.author, owners)
         if r_owner is None or r_owner == responder:
             continue
         if not r.body.strip() and r.state != "CHANGES_REQUESTED":
             continue
-        matched_reply_id = None
-        for reply_id, reply_ts, reply_targets in responder_top_replies:
-            if reply_id != r.id and reply_ts > max(r.submitted_at, r.last_edited_at or "") and r.id in reply_targets:
-                matched_reply_id = reply_id
-                break
+        matched_reply_id = answer(r.id, r.submitted_at, r.last_edited_at, "review", index)
         is_blocker = r.state == "CHANGES_REQUESTED" or _is_required_question(r.body)
         blocker_status = (
             "awaiting_peer_acceptance"

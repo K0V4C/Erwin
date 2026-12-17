@@ -13,6 +13,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from factory.operator.config import load_config
+from issue_claim import endpoint as claim_endpoint
+
 OID_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _CLAIM_REF_RE = re.compile(r"^refs/heads/factory-claims/issue-(\d+)$")
 
@@ -33,6 +36,10 @@ class CanonicalReadError(RuntimeError):
 
 class TickBudgetExhaustedError(CanonicalReadError):
     """Raised specifically when max_requests_per_tick is reached so sweeps can checkpoint completed progress."""
+
+
+class PrBudgetExceededError(CanonicalReadError):
+    """A single PR exceeded its fixed read allowance, not a transient transport failure."""
 
 
 class _ReadAccessDenied(CanonicalReadError):
@@ -193,12 +200,17 @@ def read_remote_claims(
     remote: str = "origin",
     git_executable: str = "git",
     timeout_seconds: float = 30.0,
+    repo: str | None = None,
 ) -> dict[int, str]:
     """Strictly read-only claim lookup via git ls-remote (zero git fetch/push/FETCH_HEAD writes)."""
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if remote != "origin":
+        raise CanonicalReadError("Factory claims must use the validated origin push endpoint")
     try:
+        # The writer's endpoint check reads local Git configuration only.
+        url = claim_endpoint(repo_root, {"repo": repo} if repo else load_config(repo_root))
         res = subprocess.run(
-            [git_executable, "-C", str(Path(repo_root).resolve()), "ls-remote", "--refs", remote, "refs/heads/factory-claims/issue-*"],
+            [git_executable, "-C", str(Path(repo_root).resolve()), "ls-remote", "--refs", url, "refs/heads/factory-claims/issue-*"],
             text=True,
             encoding="utf-8",
             capture_output=True,
@@ -206,10 +218,10 @@ def read_remote_claims(
             timeout=timeout_seconds,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CanonicalReadError(f"git ls-remote failed: {exc}") from exc
+    except (OSError, subprocess.TimeoutExpired, SystemExit, KeyError, ValueError) as exc:
+        raise CanonicalReadError("Cannot validate or read the factory claim endpoint") from exc
     if res.returncode != 0:
-        raise CanonicalReadError(f"Remote claim lookup failed: {res.stderr.strip() or res.returncode}")
+        raise CanonicalReadError(f"Remote claim lookup failed (exit {res.returncode})")
 
     claims: dict[int, str] = {}
     for line in res.stdout.splitlines():
@@ -263,7 +275,7 @@ class SubprocessGitHubReadClient:
                 f"Exceeded max_requests_per_tick budget ({self.max_requests_per_tick})"
             )
         if self._pr_requests is not None and self._pr_requests >= self.max_requests_per_pr:
-            raise CanonicalReadError(
+            raise PrBudgetExceededError(
                 f"Exceeded max_requests_per_pr budget ({self.max_requests_per_pr})"
             )
         self._tick_requests += 1
@@ -352,7 +364,7 @@ class SubprocessGitHubReadClient:
                 raise CanonicalReadError("Stalled or duplicate GraphQL pagination cursor")
             seen_cursors.add(next_cursor)
             cursor = next_cursor
-        raise CanonicalReadError(f"Exceeded max_pages_per_query ({self.max_pages_per_query})")
+        raise PrBudgetExceededError(f"Exceeded max_pages_per_query ({self.max_pages_per_query})")
 
     def _paginate_rest_list(self, base_endpoint: str, *, extra_query: tuple[tuple[str, str], ...] = ()) -> list[dict[str, Any]]:
         """Bounded page-by-page REST list fetch (never unbounded --paginate)."""
@@ -370,7 +382,8 @@ class SubprocessGitHubReadClient:
                 items.append(row)
             if len(payload) < 100:
                 return items
-        raise CanonicalReadError(f"Exceeded max_pages_per_query ({self.max_pages_per_query}) on {base_endpoint}")
+        error = PrBudgetExceededError if self._pr_requests is not None else CanonicalReadError
+        raise error(f"Exceeded max_pages_per_query ({self.max_pages_per_query}) on {base_endpoint}")
 
     def get_authenticated_login(self) -> str:
         data = self._run_gh_json(["api", "user"])
@@ -668,7 +681,8 @@ class SubprocessGitHubReadClient:
                 "pullRequest(number:$n){commits(first:100,after:$c){pageInfo{hasNextPage endCursor}"
                 "nodes{commit{oid message author{user{login}} committer{user{login}}}}}}}}"
             )
-            raw_commits = self._paginate_graphql(
+            closed = meta_before["merged"] or meta_before["state"] != "OPEN"
+            raw_commits = [] if closed else self._paginate_graphql(
                 commits_query,
                 lambda d: _nested_get(d, "repository", "pullRequest", "commits"),
                 o=self.owner,
@@ -691,7 +705,7 @@ class SubprocessGitHubReadClient:
                     )
                 )
 
-            if head_owner is None or not commits:
+            if closed or head_owner is None or not commits:
                 meta_after, labels_after = self._fetch_pr_meta_and_labels(pr_number)
                 if self._safety_snapshot(meta_before, labels_before) != self._safety_snapshot(meta_after, labels_after):
                     raise CanonicalReadError(f"PR #{pr_number} safety-relevant metadata drifted mid-read")

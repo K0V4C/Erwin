@@ -153,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "stop":
         try:
             store = ObserverStore(cfg.state_dir, max_db_bytes=cfg.max_db_bytes)
+            store.ensure_identity(cfg.repo, cfg.operator)
             sentinel = store.write_stop_sentinel(reason=args.reason)
             print(json.dumps({"status": "stop_requested", "scope": "next_run_only", "sentinel": str(sentinel), "writes": 0}, sort_keys=True))
             return 0
