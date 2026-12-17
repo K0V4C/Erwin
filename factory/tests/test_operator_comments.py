@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 
 from factory.operator.comments import (
     extract_reply_targets,
@@ -47,6 +48,44 @@ def _make_pr(
 
 
 class TestOperatorCommentsReadOnly(unittest.TestCase):
+    def test_unclosed_list_fence_ends_on_nonblank_dedent(self):
+        for marker in ("~~~", "```"):
+            with self.subTest(marker=marker):
+                body = f"- Example\n\n  {marker}md\n  Re: IC_hidden\n\n  sample\nRe: IC_real"
+                self.assertEqual(extract_reply_targets(body), ["IC_real"])
+                nested = f"1. Outer\n   - {marker}\n     Re: IC_hidden\n   Re: IC_parent"
+                self.assertEqual(extract_reply_targets(nested), ["IC_parent"])
+                self.assertEqual(extract_reply_targets(f"{marker}\nRe: IC_hidden"), [])
+
+    def test_thematic_break_does_not_open_list_containers(self):
+        for divider in ("- - -", "* * *", "   -  -  -  ", "_ _ _"):
+            with self.subTest(divider=divider):
+                example = f"{divider}\n\n    ~~~\nRe: IC_visible\n"
+                self.assertEqual(extract_reply_targets(example), ["IC_visible"])
+                self.assertEqual(extract_reply_targets(f"{divider}\n~~~\n    ~~~\nRe: IC_hidden\n~~~"), [])
+                self.assertEqual(extract_reply_targets(f"{divider}\n  ~~~\n    ~~~\n  Re: IC_hidden\n  ~~~"), [])
+        self.assertEqual(extract_reply_targets("- - -\n  ~~~\n      ~~~\n  Re: IC_hidden\n  ~~~\nRe: IC_visible"), ["IC_visible"])
+
+    def test_same_second_replies_require_order_in_same_connection_without_edit(self):
+        stamp = "2026-12-14T01:00:00Z"
+        comment = CommentRecord("IC_peer", 1, "K0V4C", "Question?", stamp)
+        review = ReviewRecord("PRR_peer", "K0V4C", "COMMENTED", "Question?", None, stamp)
+        for key, peer in (("comments", comment), ("reviews", review)):
+            reply = replace(peer, id="IC_reply", author="TeodorDjelic", body=f"Re: {peer.id}")
+            for rows, answered in (((peer, reply), True), ((reply, peer), False),
+                                    ((replace(peer, last_edited_at=stamp), reply), False)):
+                with self.subTest(kind=key, rows=rows):
+                    pr = _make_pr(**{key: rows})
+                    result = reconcile_comment_targets(pr, "TeodorDjelic")
+                    self.assertEqual(peer.id in result.answered_target_ids, answered)
+        cross = replace(review, author="TeodorDjelic", body="Re: IC_peer")
+        pr = _make_pr(comments=(comment,), reviews=(cross,))
+        self.assertIn("IC_peer", reconcile_comment_targets(pr, "TeodorDjelic").unanswered_target_ids)
+        earlier = replace(comment, id="IC_earlier", created_at="2026-12-13T00:00:00Z")
+        reply = replace(comment, id="IC_reply", author="TeodorDjelic", body="Re: IC_peer")
+        pr = _make_pr(comments=(comment, reply, earlier))
+        self.assertIn("IC_peer", reconcile_comment_targets(pr, "TeodorDjelic").unanswered_target_ids)
+
     def test_list_continuation_fences_hide_examples_but_not_later_replies(self):
         example = "- Example:\n\n    ~~~markdown\n  Re: IC_1\n    ~~~\n"
         self.assertEqual(extract_reply_targets(example), [])

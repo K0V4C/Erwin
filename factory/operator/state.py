@@ -181,6 +181,14 @@ class Journal:
             db.execute("DELETE FROM entries WHERE key=?", ("delivery:" + token,))
             return added.rowcount == 1
 
+    def redeliver(self, old_token, intent, delivery):
+        """Replace proven non-launch custody and its delivery in one durable transaction."""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT INTO entries VALUES (?,?)", ("intent:" + intent["token"], json.dumps(intent)))
+            db.execute("INSERT INTO entries VALUES (?,?)", ("delivery:" + intent["token"], json.dumps(delivery)))
+            db.execute("DELETE FROM entries WHERE key=?", ("intent:" + old_token,))
+
     def pending(self):
         with closing(self.connect()) as db:
             return [(k, json.loads(v)) for k, v in db.execute(

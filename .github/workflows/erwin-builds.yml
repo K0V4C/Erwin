@@ -35,17 +35,18 @@ jobs:
         run: |
           import json, os, subprocess
 
-          factory_only = False
+          factory_changes = []
           if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
               # Compare the tested merge tree with its base. A failed comparison stops the build.
               paths = subprocess.check_output([
                   "git", "diff", "--no-renames", "--name-only", "-z", os.environ["BASE_SHA"], "HEAD", "--"
               ]).rstrip(b"\0").split(b"\0")
-              factory_only = all(
+              factory_changes = [
                   path.startswith((b"factory/", b".github/skills/"))
                   or path in (b"docs/decisions.md", b".github/workflows/erwin-builds.yml")
                   for path in paths
-              )
+              ]
+          factory_only = bool(factory_changes) and all(factory_changes)
           targets = [
               ("android", "Android APK (debug)", "ubuntu-latest"),
               ("linux", "Linux (release)", "ubuntu-latest"),
@@ -60,10 +61,10 @@ jobs:
           matrix = {"include": [dict(target=t, label=l, os=o) for t, l, o in targets]}
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("matrix=" + json.dumps(matrix), file=output)
-              print("factory_only=" + str(factory_only).lower(), file=output)
+              print("run_factory_tests=" + str(any(factory_changes)).lower(), file=output)
 
-      - name: Run factory tests (Apple platforms not scheduled for factory-only changes)
-        if: steps.select.outputs.factory_only == 'true'
+      - name: Run factory tests for factory and mixed changes
+        if: steps.select.outputs.run_factory_tests == 'true'
         run: python3 -m unittest discover -s factory/tests -p 'test_*.py'
 
   build:

@@ -552,6 +552,7 @@ class HostRecoveryTests(unittest.TestCase):
         stub = str(_write_readonly_stub_gh(self.h.root, source, log))
         self.fx.gh = self.h.gh = SubprocessGitHubReadClient("K0V4C/Erwin", gh_executable=stub)
         calls = []
+        self.inline_flags = []
 
         def offline(args, **kwargs):
             if args[0] == stub:
@@ -565,6 +566,9 @@ class HostRecoveryTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, stop.exception.code, output.getvalue(), "")
             if args[0] != "gh":
                 return self.h.offline(args, **kwargs)
+            if args[5:] == ["POST", "repos/K0V4C/Erwin/issues/104/labels", "--input", "-"]:
+                self.inline_flags.append(json.loads(kwargs["input"])["labels"])
+                return subprocess.CompletedProcess(args, 0, "[]", "")
             self.assertEqual(args[5:], ["POST", "repos/K0V4C/Erwin/pulls/104/comments/9000000001/replies",
                                         "--input", "-"])
             body = json.loads(kwargs["input"])["body"]
@@ -649,6 +653,7 @@ class HostRecoveryTests(unittest.TestCase):
         self.assertNotEqual(request["targets"], second["targets"])
         self.assertNotIn(request["token"], self.fx.shared.read("capacity")[1])
         self.assertEqual(len(calls), 1)
+        self.assertEqual(self.inline_flags, [["suspicious_comment"]])
 
     def test_verified_exit_with_missing_checkout_releases_for_bounded_retry(self):
         request = self.request()

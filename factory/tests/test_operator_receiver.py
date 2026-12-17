@@ -279,6 +279,64 @@ class TestWebhookReceiverSlice1(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertIsNone(env)
 
+    def test_signed_thread_resolution_and_reopening_route_to_same_pr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = WebhookReceiverStore(Path(tmp) / "rx.sqlite3")
+            for seq, action in enumerate(("resolved", "unresolved"), 1):
+                payload = {
+                    "action": action, "repository": {"full_name": "K0V4C/Erwin"},
+                    "pull_request": {"number": 104, "head": {"sha": "b" * 40}},
+                    "thread": {"id": 123, "node_id": "PRRT_root", "body": "not for storage"},
+                }
+                raw = json.dumps(payload).encode()
+                headers = {"X-GitHub-Event": "pull_request_review_thread", "X-GitHub-Delivery": action,
+                           "X-Hub-Signature-256": sign_payload(b"fixture", raw)}
+                status, _, env = validate_webhook_delivery(headers, raw, secret=b"fixture", expected_repo="K0V4C/Erwin")
+                self.assertEqual(status, 200)
+                self.assertEqual(store.enqueue_delivery(env, ["K0V4C"])[0], "accepted")
+                wake = store.read_next_wake("K0V4C", after_seq=seq - 1)["wake"]
+                self.assertEqual((wake["seq"], wake["revision"], wake["action"]), (seq, seq, action))
+                self.assertEqual((wake["target_kind"], wake["target_number"], wake["item_id"]), ("pr", 104, "PRRT_root"))
+                self.assertEqual(wake["head_sha"], "b" * 40)
+                self.assertNotIn("not for storage", repr(store.snapshot_feed()))
+            self.assertEqual(len(store.snapshot_feed()), 1)
+
+    def test_quiet_ttl_restart_is_read_only_and_duplicate_post_reclaims_expired_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rx.sqlite3"
+            epoch = 100
+            store = WebhookReceiverStore(path, delivery_ttl_seconds=60, now_fn=lambda: epoch)
+
+            def enqueue(number):
+                raw = _sample_issue_comment_payload(pr_number=number)
+                headers = {"X-GitHub-Event": "issue_comment", "X-GitHub-Delivery": f"delivery-{number}",
+                           "X-Hub-Signature-256": sign_payload(b"fixture", raw)}
+                _, _, env = validate_webhook_delivery(headers, raw, secret=b"fixture", expected_repo="K0V4C/Erwin")
+                return store.enqueue_delivery(env, ["K0V4C"])[0]
+
+            self.assertEqual(enqueue(101), "accepted")
+            epoch = 130
+            self.assertEqual(enqueue(102), "accepted")
+            epoch = 160
+            self.assertEqual(store.read_next_wake("K0V4C")["wake"]["seq"], 1)
+            epoch = 161
+            before = store.snapshot_feed()
+            gap = store.read_next_wake("K0V4C")
+            self.assertEqual((gap["cursor_gap"], gap["min_available_seq"], gap["wake"]), (True, 2, None))
+            self.assertEqual(store.read_next_wake("K0V4C", after_seq=1)["wake"]["seq"], 2)
+            self.assertEqual(store.snapshot_feed(), before)
+            self.assertEqual(enqueue(102), "duplicate")
+            self.assertEqual([row["seq"] for row in store.snapshot_feed()], [2])
+            epoch = 191
+            all_expired = store.read_next_wake("K0V4C", after_seq=1)
+            self.assertEqual((all_expired["cursor_gap"], all_expired["min_available_seq"]), (True, 3))
+            self.assertIsNone(all_expired["wake"])
+            self.assertFalse(store.read_next_wake("K0V4C", after_seq=2)["cursor_gap"])
+            self.assertEqual(len(store.snapshot_feed()), 1)
+            restarted = WebhookReceiverStore(path, delivery_ttl_seconds=60, now_fn=lambda: epoch)
+            self.assertEqual(restarted.snapshot_feed(), [])
+            self.assertEqual(restarted.read_next_wake("K0V4C", after_seq=1), all_expired)
+
     def test_durable_enqueue_zero_body_retention_monotonic_seq_retention_gap_and_quota(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "receiver.sqlite3"

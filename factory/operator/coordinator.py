@@ -39,14 +39,16 @@ class OperatorCoordinator:
             raise WriteBlockedError("owner mismatch")
 
     def tick(self, *, pull_client=None, wait_seconds=0, wake_response=None, freed=False,
-             completion=None, extension=None, sweep=False, acknowledge=None, resume_build=None):
+             completion=None, extension=None, sweep=False, acknowledge=None, resume_build=None, build_deadline=None):
         if self.cfg.mode == "disabled":
             return {"mode": "disabled", "enabled": False, "writes": 0, "actions": []}
         if extension is not None and (type(extension) is not int or extension <= 0):
             raise ValueError("positive extension PR required")
-        if resume_build is not None and (not resume_build or extension is not None or completion or acknowledge
-                                         or freed or sweep or pull_client or wake_response):
-            raise ValueError("resume-build requires one token and no other operation")
+        if resume_build is not None or build_deadline is not None:
+            if (not self.live or not (resume_build or build_deadline)
+                    or (resume_build is not None and build_deadline is not None)
+                    or extension is not None or completion or acknowledge or freed or sweep or pull_client or wake_response):
+                raise ValueError("build control requires one live token and no other operation")
         if self.live and (not self.shared or isinstance(self.effects, BlockedEffects)):
             raise WriteBlockedError("shared authority and owner effect adapter required")
         if not self.live and (extension or completion or acknowledge or resume_build):
@@ -66,7 +68,11 @@ class OperatorCoordinator:
             if not self.live:
                 result["writes"] = 0
             try:
-                if resume_build:
+                if build_deadline:
+                    self.reads.reset_tick_budget()
+                    self.authenticate()
+                    result.update(self.active_deadline(build_deadline))
+                elif resume_build:
                     self.reads.reset_tick_budget()
                     self.authenticate()
                     self.resume_build(resume_build)
@@ -104,45 +110,106 @@ class OperatorCoordinator:
                 raise Conflict("factory rework inputs changed")
         return self.journal.acknowledge(token)
 
-    def resume_build(self, token):
+    def active_deadline(self, token):
         intent = self.journal.get("intent:" + token)
-        if not intent or intent["stage"] != "parked" or intent["lease"]["owner"] != self.me:
-            raise WriteBlockedError("no verified parked job")
+        _, slots = self.shared.read("capacity")
+        if (not intent or intent["stage"] != "building" or intent["lease"]["owner"] != self.me
+                or not self.journal.get("ack:" + token) or (slots or {}).get(token) != intent["lease"]):
+            raise WriteBlockedError("no active build custody")
+        event = intent["intake"]
+        status = self.effects.build_status(event)
+        if (status["branch"] != intent["lease"]["branch"]
+                or not self.effects.local_claim(event["issue"], event["claim_sha"], event["job_id"], event["run"])):
+            raise WriteBlockedError("active build claim changed")
+        number = status.get("pr_number")
+        deadline = self.verified_deadline(intent, number, bind=True)
+        return dict(job_id=event["job_id"], issue=event["issue"], claim_sha=event["claim_sha"],
+                    run=event["run"], pr_number=number, deadline_at=deadline)
+
+    def verified_deadline(self, intent, number, *, bind=False):
         event = intent["intake"]
         admission = matching_admission(self.shared, event["issue"], event["claim_sha"], intent["lease"]["branch"])
         if (not admission or admission["run"] != event["run"] or admission["writer_owner"] != self.me
                 or admission["job"] != event["job_id"]):
             raise WriteBlockedError("parked admission changed")
-        proof = self.effects.pause_proof(token, event)
-        if not proof or proof[:len(intent["pause"])] != intent["pause"]:
-            raise WriteBlockedError("parked checkpoint changed")
         deadline = admission["clock"]["deadline_at"]
-        number = proof[2] if len(proof) > 2 else intent.get("rework", {}).get("number")
+        if intent.get("rework") and number != intent["rework"]["number"]:
+            raise WriteBlockedError("bound PR changed")
         if number is not None:
-            if type(number) is not int or number <= 0 or intent.get("rework", {}).get("number", number) != number:
+            if type(number) is not int or number <= 0:
                 raise WriteBlockedError("parked PR changed")
             pr = self.reads.get_pr_bundle(number)
-            _, record = self.shared.read(f"pr-{number}")
             identity = (self.me, event["claim_sha"], event["issue"])
-            if (not record or pr.number != number or pr.head_ref != intent["lease"]["branch"]
-                    or self.identity(pr) != identity or record["number"] != number
+            if pr.number != number or pr.head_ref != intent["lease"]["branch"] or self.identity(pr) != identity:
+                raise WriteBlockedError("unverified bound PR")
+            _, record = self.shared.read(f"pr-{number}")
+            if record is None and bind:
+                _, bound = self.record(pr, identity)
+                record = asdict(bound)
+            if (not record or record["number"] != number
                     or (record["writer_owner"], record["claim_sha"], record["issue_number"]) != identity
                     or record["admitted_at"] != admission["clock"]["admitted_at"]
                     or record["stall"] or record["merge_intent"]):
                 raise WriteBlockedError("unverified parked PR")
             deadline = record["deadline_at"]
+        return deadline
+
+    def resume_build(self, token):
+        intent = self.journal.get("intent:" + token)
+        if not intent or intent["stage"] not in ("parked", "unlaunched") or intent["lease"]["owner"] != self.me:
+            raise WriteBlockedError("no verified parked job")
+        event = intent["intake"]
+        retry = intent["stage"] == "unlaunched"
+        number = intent.get("rework", {}).get("number")
+        if retry:
+            if not self.effects.unlaunched(token, intent["delivery"]["lane"], event["job_id"]):
+                raise WriteBlockedError("non-launch not proven")
+            if number is None:
+                issue = self.reads.get_issue(event["issue"])
+                if (not self.effects.admitted(event) or issue.number != event["issue"] or issue.is_pull_request
+                        or issue.state != "OPEN" or normalize_owner(issue.author) != intent["delivery"]["author"]
+                        or set(issue.labels).intersection(gates.HOLDS | {"suspicious", "factory:needs-info"})):
+                    raise WriteBlockedError("unverified intake")
+            else:
+                pr, _, record = self.refresh(intent["item"])
+                if (gates.feedback(pr, self.me)[0] != intent["rework"]["targets"]
+                        or self.effects.rework_job(pr, record) != event):
+                    raise WriteBlockedError("rework changed")
+        else:
+            proof = self.effects.pause_proof(token, event)
+            if not proof or proof[:len(intent["pause"])] != intent["pause"]:
+                raise WriteBlockedError("parked checkpoint changed")
+            if len(proof) > 2:
+                number = proof[2]
+        deadline = self.verified_deadline(intent, number)
         if deadline <= self.now():
             raise WriteBlockedError("parked job changed or expired")
         self.require_budget()
         oid, slots = self.shared.read("capacity")
-        updated = gates.reserve(slots or {}, token, intent["lease"])
+        next_token = uuid.uuid4().hex if retry else token
+        updated = gates.reserve(slots or {}, next_token, intent["lease"])
         if updated is None:
             raise WriteBlockedError("builder capacity unavailable")
-        intent["stage"] = "reacquiring"
+        if retry:
+            intent.update(stage="redelivering", next_token=next_token, deadline=deadline)
+        else:
+            intent["stage"] = "reacquiring"
         self.save(intent)
         self.shared.cas("capacity", oid, updated)
+        if retry:
+            self.redeliver(intent)
+            return
         intent["stage"] = "building"
         self.save(intent)
+
+    def redeliver(self, intent):
+        old = intent["token"]
+        intent.update(stage="building", token=intent.pop("next_token"))
+        delivery = dict(intent["delivery"], token=intent["token"], deadline_at=intent.pop("deadline"))
+        intent["delivery"] = delivery
+        if "rework" in intent:
+            intent["rework"] = delivery
+        self.journal.redeliver(old, intent, delivery)
 
     def run(self, result, pull, wait, wake, freed, completion, sweep):
         runs = self.store.get_unflushed_runs()
@@ -770,10 +837,20 @@ class OperatorCoordinator:
     def recover(self, key, intent, *, complete=False):
         token, lease = intent["token"], intent["lease"]
         oid, slots = self.shared.read("capacity")
+        if intent["stage"] == "redelivering":
+            if intent["next_token"] in (slots or {}):
+                if slots[intent["next_token"]] != lease or lease["owner"] != self.me:
+                    raise Conflict("redelivery lease changed")
+                self.redeliver(intent)
+                token = intent["token"]
+                key = "intent:" + token
+            else:
+                intent["stage"] = "unlaunched"
+                self.save(intent)
         if intent["stage"] == "reacquiring":
             intent["stage"] = "building" if token in (slots or {}) else "parked"
             self.save(intent)
-        if intent["stage"] == "parked":
+        if intent["stage"] in ("parked", "unlaunched"):
             if token in (slots or {}):
                 if slots[token] != lease or lease["owner"] != self.me:
                     raise Conflict("parked lease changed")
@@ -806,7 +883,12 @@ class OperatorCoordinator:
             target = intent["number"] if stage == "waiting" else intent["intake"]["job_id"]
             if self.effects.unlaunched(token, lane, target):
                 self.journal.put("unlaunched:" + token, True)
-                self.finish(intent, "failed" if stage == "waiting" else "done")
+                if stage == "waiting":
+                    self.finish(intent, "failed")
+                else:
+                    intent.update(stage="unlaunched")
+                    self.save(intent)
+                    self.recover(key, intent)
                 return
         if stage == "finished":
             if "request" in intent:
@@ -842,11 +924,16 @@ class OperatorCoordinator:
                 lane = "awaiting_completion" if acknowledged else "handoff"
                 self.actions.append(dict(lane=lane, **intent["request"]))
         elif stage == "building":
-            self.journal.put(intent["key"], dict(status="done", attempts=0, cycle=intent["cycle"]))
+            # Only the queue scan is done. Rework stays reserved through handback.
+            status = "active" if intent.get("rework") else "done"
+            self.journal.put(intent["key"], dict(status=status, attempts=0, cycle=intent["cycle"]))
             delivery = self.journal.get("delivery:" + token)
             if intent.get("rework") and not delivery and not self.journal.get("ack:" + token):
                 delivery = intent["rework"]
                 self.journal.put("delivery:" + token, delivery)
+            if delivery and intent.get("delivery") != delivery:
+                intent["delivery"] = delivery
+                self.save(intent)
             if delivery and self.journal.get("ack:" + token):
                 self.journal.acknowledge(token)
                 delivery = None

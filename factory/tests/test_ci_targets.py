@@ -32,7 +32,8 @@ class PlatformSelectionTests(unittest.TestCase):
                 output.write_text("")
                 subprocess.run([sys.executable, "-c", code], cwd=checkout, env=env, check=True, capture_output=True)
                 values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-                return values["factory_only"], {row["target"] for row in json.loads(values["matrix"])["include"]}
+                condition = source.split("name: Run factory tests", 1)[1].split("steps.select.outputs.", 1)[1]
+                return values[condition.split()[0]], {row["target"] for row in json.loads(values["matrix"])["include"]}
 
             git("init", "-q")
             (root / "app").mkdir()
@@ -64,8 +65,15 @@ class PlatformSelectionTests(unittest.TestCase):
             env["GITHUB_EVENT_NAME"] = "workflow_dispatch"
             self.assertEqual(select(), ("false", common | {"ios", "macos"}))
             env["GITHUB_EVENT_NAME"] = "pull_request"
+            env["BASE_SHA"] = upper
             git("mv", "app/input", "factory/input")
             git("commit", "-qm", "also remove an app input")
+            self.assertEqual(select(), ("true", common | {"ios", "macos"}))
+            env["BASE_SHA"] = git("rev-parse", "HEAD")
+            (root / "app").mkdir(exist_ok=True)
+            (root / "app/only").write_text("app-only")
+            git("add", "app")
+            git("commit", "-qm", "app only")
             self.assertEqual(select(), ("false", common | {"ios", "macos"}))
             env["BASE_SHA"] = "0" * 40
             with self.assertRaises(subprocess.CalledProcessError):

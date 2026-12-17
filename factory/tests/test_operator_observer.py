@@ -29,6 +29,7 @@ from factory.operator.github_client import (
     CommitAuthorRecord,
     IssueRecord,
     PrBundle,
+    ReviewRecord,
     ReviewThreadComment,
     ReviewThreadRecord,
     SubprocessGitHubReadClient,
@@ -269,6 +270,19 @@ sys.exit(1)
     return wrapper
 
 
+def _claim_git_env(root: Path) -> dict[str, str]:
+    # Real local endpoint validation, but only the stub below ever reads remote refs.
+    directory = root / "fixture.git"
+    subprocess.run(["git", "init", "--bare", str(directory)], capture_output=True, check=True)
+    subprocess.run(["git", "--git-dir", str(directory), "config", "--local", "remote.origin.url",
+                    "https://github.com/fixture/fork.git"], capture_output=True, check=True)
+    return {
+        "GIT_DIR": str(directory), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "remote.origin.pushurl",
+        "GIT_CONFIG_VALUE_0": "https://github.com/K0V4C/Erwin.git",
+    }
+
+
 def _write_readonly_stub_git(tmp_path: Path, log_file: Path, *, fail: bool = False) -> Path:
     py_driver = tmp_path / ("stub_git_fail.py" if fail else "stub_git.py")
     py_driver.write_text(
@@ -389,6 +403,7 @@ class TestCanonicalShadowReads(unittest.TestCase):
         self.state_file = root / "state.json"
         self.log = root / "calls.jsonl"
         self.git = _write_readonly_stub_git(root, self.log)
+        self.git_env = _claim_git_env(root)
         self.client = SubprocessGitHubReadClient(
             self.cfg.repo, gh_executable=str(_write_readonly_stub_gh(root, self.state_file, self.log)),
         )
@@ -410,7 +425,35 @@ class TestCanonicalShadowReads(unittest.TestCase):
 
         pull = mock.Mock(spec=ReceiverPullClient)
         pull.poll_next.side_effect = poll
-        return observer.observe(pull_client=pull, wait_seconds=wait)
+        with mock.patch.dict(os.environ, self.git_env):
+            return observer.observe(pull_client=pull, wait_seconds=wait)
+
+    def test_claim_lookup_uses_validated_push_endpoint_not_fetch_fork(self):
+        with mock.patch.dict(os.environ, self.git_env):
+            read_remote_claims(REPO_ROOT, git_executable=str(self.git))
+            call = json.loads(self.log.read_text().strip())
+            self.assertEqual(call[call.index("--refs") + 1], self.git_env["GIT_CONFIG_VALUE_0"])
+            for override in (
+                {"GIT_CONFIG_VALUE_0": "https://github.com/not/erwin.git"},
+                {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_1": "remote.origin.pushurl",
+                 "GIT_CONFIG_VALUE_1": "https://github.com/second/fork.git"},
+            ):
+                with self.subTest(override=override), mock.patch.dict(os.environ, override):
+                    with self.assertRaises(CanonicalReadError):
+                        read_remote_claims(REPO_ROOT, git_executable=str(self.git))
+            self.assertEqual(len(self.log.read_text().splitlines()), 1)
+
+    def test_closed_and_merged_pr_skip_deleted_base_and_advance(self):
+        self.state["required_checks_error"] = "HTTP 404: Not Found"
+        for seq, state in enumerate(("CLOSED", "MERGED"), 1):
+            self.pr["override_meta"] = {"state": state, "merged": state == "MERGED", "baseRefName": "deleted"}
+            result = self.tick(seq)
+            self.assertEqual(result["observer_cursor"]["after_seq"], seq)
+            self.assertEqual(result["api_requests_used"], 3)
+            self.assertEqual(result["observations"][0]["classification"], "pr_closed_or_merged")
+            self.assertIn(state.lower(), result["observations"][0]["summary"])
+        self.assertNotIn("/branches/", self.log.read_text())
+        self.assertNotIn("commits(first:", self.log.read_text())
 
     def comment(self, cid, minute, body, *, mine=False):
         return {
@@ -579,6 +622,50 @@ class TestCanonicalShadowReads(unittest.TestCase):
             self.tick(1)
         self.assertEqual(ObserverStore(self.cfg.state_dir).get_after_seq(), 0)
 
+    def test_per_pr_limit_defers_only_oversized_bundle_across_restarts(self):
+        self.cfg = replace(self.cfg, min_target_read_interval_seconds=15, max_requests_per_tick=13, max_requests_per_pr=10)
+        self.client.max_requests_per_pr = 10
+        self.client.max_requests_per_tick = 13
+        self.state["prs"]["105"] = dict(self.pr)
+        self.pr["labels"] = [f"label-{i}" for i in range(51)]
+        self.state["issues"] = {"106": {
+            "number": 106, "title": "eligible", "state": "open", "labels": [],
+            "user": {"login": self.cfg.operator}, "created_at": "2026-12-13T00:00:00Z",
+        }}
+        store = ObserverStore(self.cfg.state_dir)
+        first = self.tick(0)
+        self.assertLessEqual(first["api_requests_used"], 13)
+        self.assertTrue(first["sweep_partial"])
+        self.assertEqual(first["observations"][0]["classification"], "pr_deferred")
+        self.assertEqual(first["observations"][0]["holds"], ["canonical_read_budget"])
+        self.assertIn(104, store.deferred_prs())
+        self.assertFalse(first["observations"][0]["ci_passed"])
+        self.assertIsNone(store.get_target_state(f"{self.cfg.repo}:pr:104"))
+        self.assertIsNone(store.get_last_sweep_at())
+        self.assertEqual(store.get_pending_sweep()["pr_index"], 1)
+        second = self.tick(0)
+        self.assertLessEqual(second["api_requests_used"], 13)
+        self.assertEqual([o["number"] for o in second["observations"]], [105, 106])
+        self.assertIsNone(store.get_pending_sweep())
+        self.assertIsNotNone(store.get_last_sweep_at())
+        self.assertEqual(self.tick(0)["api_requests_used"], 0)
+        self.now += dt.timedelta(seconds=15)
+        deferred = self.tick(0)
+        self.assertFalse(deferred["sweep_ran"])
+        self.assertEqual(deferred["observations"][0]["classification"], "pr_deferred")
+        self.assertIsNone(store.get_target_state(f"{self.cfg.repo}:pr:104"))
+        self.assertEqual(self.tick(0)["api_requests_used"], 0)
+        self.now += dt.timedelta(seconds=15)
+        self.pr["labels"] = []
+        retried = self.tick(0)
+        self.assertEqual([o["number"] for o in retried["observations"]], [104])
+        self.assertEqual(retried["observations"][0]["classification"], "peer_pr_ready_for_review")
+        self.assertIsNotNone(store.get_target_state(f"{self.cfg.repo}:pr:104"))
+        self.assertEqual(store.deferred_prs(), {})
+        self.assertEqual(store.get_after_seq(), 0)
+        self.now += dt.timedelta(seconds=15)
+        self.assertEqual(self.tick(0)["api_requests_used"], 0)
+
     def test_first_target_starts_timeout_interval_once_across_restarts(self):
         self.assertFalse(self.tick(1)["sweep_ran"])
         calls = self.log.read_bytes()
@@ -679,6 +766,93 @@ class TestOperatorObserverSlice1(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             assert_valid_interval(299)
+
+    def test_stop_rejects_wrong_owner_or_repository_without_writing_sentinel(self):
+        from factory.operator import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, repo, operator in (("other", "other/repo", "K0V4C"), ("peer", "K0V4C/Erwin", "TeodorDjelic"),
+                                         ("own", "K0V4C/Erwin", "K0V4C")):
+                with self.subTest(name=name), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                    store = ObserverStore(Path(tmp) / name)
+                    store.ensure_identity(repo, operator)
+                    code = cli.main(["stop", "--mode", "shadow", "--allow-shadow", "--operator", "K0V4C",
+                                     "--state-dir", str(store.state_dir), "--repo", str(REPO_ROOT)])
+                    self.assertEqual(code, 0 if name == "own" else 2)
+                    self.assertEqual(json.loads(out.getvalue())["status"], "stop_requested" if name == "own" else "error")
+                    self.assertEqual(store.is_stop_requested(), name == "own")
+                    store.ensure_identity(repo, operator)
+
+    def test_outsider_reviews_and_inline_comments_are_non_veto_signals(self):
+        cfg = OperatorConfig(mode="shadow")
+        observer = ShadowObserver(cfg, github_client=_FakeReadClient(auth_login=cfg.operator))
+        review = ReviewRecord("PRR_external", "third", "CHANGES_REQUESTED", "why?", None, "1")
+        thread = ReviewThreadRecord("PRRT_1", False, False, "a.py", 1, (
+            ReviewThreadComment("PRRC_external", 10, "other", "why?", "2"),
+        ))
+        pr = _make_pr(reviews=(review,), review_threads=(thread,))
+        trust = evaluate_trust_and_holds(pr)
+        self.assertEqual(trust.outsider_comment_ids, ("PRR_external", "PRRC_external"))
+        self.assertFalse(trust.hard_hold)
+        obs, fp, _ = observer._classify_pr(pr, {})
+        self.assertEqual(obs["outsider_comment_count"], 2)
+        self.assertEqual(obs["classification"], "peer_pr_ready_for_review")
+        self.assertNotEqual(fp, observer._classify_pr(_make_pr(), {})[1])
+
+    def test_claim_marker_matches_only_verified_local_closing_issue(self):
+        cfg = OperatorConfig(mode="shadow")
+        observer = ShadowObserver(cfg, github_client=_FakeReadClient(auth_login=cfg.operator))
+        sha = "c" * 40
+        pr = _make_pr(body=BOLD_COST_BODY + f"\n<!-- erwin-claim:{sha} -->",
+                      linked_issue_refs=((cfg.repo, 100, cfg.peer), ("other/repo", 101, cfg.peer)))
+        for claims in ({101: sha}, {100: "b" * 40, 101: sha}, {}):
+            with self.subTest(claims=claims):
+                obs, _, _ = observer._classify_pr(pr, claims)
+                self.assertIn("claim_marker_missing_remote_lease", obs["holds"])
+                self.assertEqual(obs["classification"], "hold_requires_human")
+        matched = observer._classify_pr(pr, {100: sha})[0]
+        self.assertEqual(matched["classification"], "peer_pr_ready_for_review")
+
+    def test_own_new_feedback_remains_visible_with_invalid_cost(self):
+        cfg = OperatorConfig(mode="shadow")
+        observer = ShadowObserver(cfg, github_client=_FakeReadClient(auth_login=cfg.operator))
+        own = _make_pr(author=cfg.operator, body="missing disclosure")
+        initial, _, previous = observer._classify_pr(own, {})
+        self.assertEqual(initial["classification"], "hold_cost_impact_invalid")
+        question = CommentRecord("IC_peer", 1, cfg.peer, "Required question?", "1")
+        current = replace(own, comments=(question,))
+        obs, _, _ = observer._classify_pr(current, {}, prev_feedback_fp=previous)
+        self.assertEqual(obs["classification"], "own_pr_feedback_pending")
+        self.assertIn("new feedback", obs["summary"])
+        self.assertFalse(obs["cost_impact"]["valid"])
+        self.assertTrue(obs["holds"])
+        self.assertEqual(observer._classify_pr(replace(current, is_cross_repository=True), {})[0]["classification"],
+                         "hold_external_or_fork")
+
+    def test_thread_resolution_and_reopening_are_material_across_restarts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = OperatorConfig(mode="shadow", state_dir=Path(tmp) / "state", min_target_read_interval_seconds=0)
+            gh = _FakeReadClient(auth_login=cfg.operator)
+            peer = ReviewThreadComment("PRRC_1", 1, cfg.peer, "Question?", "1")
+            answer = ReviewThreadComment("PRRC_2", 2, cfg.operator, "Answered", "2")
+            thread = ReviewThreadRecord("PRRT_1", False, False, "a.py", 1, (peer,))
+            for seq, (replies, resolved, counts) in enumerate((
+                ((peer,), False, (1, 0, 0)), ((peer, answer), False, (0, 1, 0)),
+                ((peer, answer), True, (0, 0, 1)), ((peer, answer), False, (0, 1, 0)),
+            ), 1):
+                gh.prs[104] = _make_pr(author=cfg.operator, review_threads=(
+                    replace(thread, comments=replies, is_resolved=resolved),
+                ))
+                observer = ShadowObserver(cfg, github_client=gh, claims_reader=lambda: {})
+                result = observer.observe(wake_response={"latest_seq": seq, "wake": {
+                    "target_kind": "pr", "target_number": 104, "seq": seq, "revision": seq,
+                }})
+                obs = result["observations"][0]
+                self.assertNotEqual(obs["classification"], "no_change")
+                self.assertEqual(tuple(obs[k] for k in (
+                    "open_thread_count", "awaiting_acceptance_thread_count", "resolved_thread_count",
+                )), counts)
+                self.assertNotIn("PRRT_1", obs["summary"])
 
     def test_preflight_regressions_config_debounce_ci_closed_pr_and_state_dir_binding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -845,7 +1019,7 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                     os.chmod(f, 0o600)
 
             rx_db = root / "rx.sqlite3"
-            env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+            env = {**os.environ, **_claim_git_env(root), "PYTHONPATH": str(REPO_ROOT)}
 
             # Start independent in-flight builder holding synchronization barrier (no sleep race!)
             builder_entered = threading.Event()
@@ -1112,6 +1286,152 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 srv.server_close()
                 srv_thread.join(timeout=5)
                 bt.join(timeout=5)
+
+    def test_scheduled_sweep_runs_during_backlog_without_consuming_wake(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = OperatorConfig(mode="shadow", state_dir=Path(tmp) / "obs")
+            gh = _FakeReadClient(auth_login=cfg.operator, prs={101: _make_pr(number=101)})
+            now = dt.datetime(2026, 12, 13, tzinfo=dt.timezone.utc)
+
+            def tick(seq):
+                observer = ShadowObserver(cfg, github_client=gh, claims_reader=lambda: {}, clock=lambda: now)
+                return observer.observe(wake_response={"receiver_generation": "g", "latest_seq": seq + 10, "wake": {
+                    "target_kind": "pr", "target_number": 101, "dedup_key": f"{cfg.repo}:pr:101",
+                    "seq": seq, "revision": seq,
+                }})
+
+            self.assertFalse(tick(1)["sweep_ran"])
+            gh.prs[102] = _make_pr(number=102)
+            now += dt.timedelta(seconds=299)
+            self.assertFalse(tick(2)["sweep_ran"])
+            now += dt.timedelta(seconds=1)
+            due = tick(3)
+            self.assertTrue(due["sweep_ran"])
+            self.assertEqual(due["observer_cursor"]["after_seq"], 2)
+            self.assertEqual([obs["number"] for obs in due["observations"]], [101, 102])
+            now += dt.timedelta(seconds=15)
+            targeted = tick(3)
+            self.assertFalse(targeted["sweep_ran"])
+            self.assertEqual(targeted["observer_cursor"]["after_seq"], 3)
+
+    def test_gap_sweep_checks_missing_tracked_pr_and_preserves_unverified_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = OperatorConfig(mode="shadow", state_dir=Path(tmp) / "state", max_requests_per_tick=3)
+            gh = _FakeReadClient(auth_login=cfg.operator, prs={n: _make_pr(number=n) for n in (101, 102, 103)})
+            gh.list_open_prs = mock.Mock(return_value=[103])
+            gh.get_pr_bundle = mock.Mock(wraps=gh.get_pr_bundle)
+            feed = {"receiver_generation": "g", "operator": cfg.operator, "latest_seq": 1, "min_available_seq": 1,
+                    "cursor_gap": False, "wake": {"operator": cfg.operator, "repo": cfg.repo, "target_kind": "pr",
+                    "target_number": 101, "dedup_key": f"{cfg.repo}:pr:101", "seq": 1, "revision": 1}}
+            pull = mock.Mock(spec=ReceiverPullClient)
+            retained = dict(feed, latest_seq=3, min_available_seq=3, wake=dict(
+                feed["wake"], target_number=102, dedup_key=f"{cfg.repo}:pr:102", seq=3))
+
+            def tick():
+                return ShadowObserver(cfg, github_client=gh, claims_reader=lambda: {}).observe(pull_client=pull)
+
+            pull.poll_next.return_value = feed
+            self.assertEqual(tick()["observer_cursor"]["after_seq"], 1)
+            gh.prs[101] = replace(gh.prs[101], state="MERGED", merged=True)
+            gh.prs[102] = replace(gh.prs[102], state="CLOSED")
+            gap = dict(feed, latest_seq=3, min_available_seq=3, cursor_gap=True, wake=None)
+            pull.poll_next.side_effect = lambda after_seq, **kw: gap if after_seq < 2 else retained
+            first = tick()
+            self.assertTrue(first["sweep_partial"])
+            self.assertEqual(first["observer_cursor"]["after_seq"], 1)
+            finished = tick()
+            self.assertFalse(finished["sweep_partial"])
+            self.assertEqual(finished["observer_cursor"]["after_seq"], 2)
+            seen = {o["number"]: o["classification"] for o in first["observations"] + finished["observations"]}
+            self.assertEqual(seen[101], "pr_closed_or_merged")
+            self.assertNotIn(102, seen)
+            close = tick()
+            self.assertEqual(close["observer_cursor"]["after_seq"], 3)
+            self.assertEqual(close["observations"][0]["classification"], "pr_closed_or_merged")
+            self.assertEqual([c.args[0] for c in gh.get_pr_bundle.call_args_list], [101, 103, 101, 102])
+            self.assertEqual(ObserverStore(cfg.state_dir).tracked_prs(cfg.repo), [103])
+
+    def test_too_large_for_fresh_tick_does_not_pin_sweep_or_commit(self):
+        for commit in (False, True):
+            with self.subTest(commit=commit), tempfile.TemporaryDirectory() as tmp:
+                cfg = OperatorConfig(mode="shadow", state_dir=Path(tmp) / "obs", max_requests_per_tick=4)
+                gh = _FakeReadClient(auth_login=cfg.operator, prs={n: _make_pr(number=n) for n in (101, 102)})
+                now = dt.datetime(2026, 12, 14, tzinfo=dt.timezone.utc)
+                sha = "b" * 40
+                key = f"{cfg.repo}:commit:{sha}"
+                feed = {"receiver_generation": "g", "cursor_gap": not commit, "latest_seq": 1, "wake": None if not commit else {
+                    "target_kind": "commit", "head_sha": sha, "revision": 1, "seq": 1, "dedup_key": key,
+                }}
+                store = ObserverStore(cfg.state_dir)
+                calls = []
+                original = gh.get_pr_bundle
+
+                def read(number):
+                    calls.append(number)
+                    if number == 101:
+                        gh._req = cfg.max_requests_per_tick
+                        raise TickBudgetExhaustedError("exceeds even a fresh tick")
+                    return original(number)
+
+                def tick(*, auto_flush=True):
+                    return ShadowObserver(cfg, github_client=gh, claims_reader=lambda: {}, clock=lambda: now).observe(
+                        wake_response=feed, auto_flush=auto_flush,
+                    )
+
+                with mock.patch.object(gh, "get_pr_bundle", read):
+                    partial = "fanout_partial" if commit else "sweep_partial"
+                    self.assertTrue(tick()[partial])
+                    deferred = tick(auto_flush=False)
+                    self.assertTrue(deferred[partial])
+                    self.assertEqual(deferred["observations"][0]["classification"], "pr_deferred")
+                    self.assertEqual(store.get_after_seq(), 0)
+                    self.assertIsNone(store.get_target_state(f"{cfg.repo}:pr:101"))
+                    # Coordination receives no work for an unverified PR. CLI output still replays it.
+                    self.assertEqual(store.get_unflushed_runs()[0][1], [])
+                    resumed = tick()
+                    self.assertEqual(resumed["replayed_observations"], deferred["observations"])
+                    self.assertEqual(resumed["observations"][-1]["number"], 102)
+                    self.assertEqual(calls, [101, 101, 102])
+                    self.assertEqual(store.get_after_seq(), 1)
+                    self.assertIsNone(store.get_target_state(key))
+                # New PR work takes priority over the idle retry.
+                feed = {"receiver_generation": "g", "latest_seq": 2, "wake": {
+                    "target_kind": "pr", "target_number": 103, "revision": 1, "seq": 2,
+                    "dedup_key": f"{cfg.repo}:pr:103",
+                }}
+                gh.prs[103] = _make_pr(number=103)
+                now += dt.timedelta(seconds=16)
+                self.assertEqual(tick()["observations"][0]["number"], 103)
+                feed = {"receiver_generation": "g", "wake": None, "latest_seq": 2}
+                self.assertEqual(tick()["observations"][0]["number"], 101)
+                self.assertEqual(store.get_after_seq(), 2)
+                self.assertEqual(store.deferred_prs(), {})
+
+    def test_pending_sweep_failure_cooldown_allows_unrelated_target_without_cursor_rewind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = OperatorConfig(mode="shadow", state_dir=Path(tmp) / "obs")
+            gh = _FakeReadClient(auth_login=cfg.operator, prs={n: _make_pr(number=n) for n in (101, 102)})
+            now = dt.datetime(2026, 12, 14, tzinfo=dt.timezone.utc)
+            store = ObserverStore(cfg.state_dir)
+
+            def tick(**kwargs):
+                return ShadowObserver(cfg, github_client=gh, claims_reader=lambda: {}, clock=lambda: now).observe(**kwargs)
+
+            with mock.patch.object(gh, "get_pr_bundle", side_effect=[gh.prs[101], CanonicalReadError("fixture")]):
+                with self.assertRaises(CanonicalReadError):
+                    tick(force_sweep=True)
+            self.assertEqual(store.get_pending_sweep()["pr_index"], 1)
+            gh.prs[103] = _make_pr(number=103)
+            targeted = tick(wake_response={"latest_seq": 1, "wake": {
+                "target_kind": "pr", "target_number": 103, "revision": 1, "seq": 1,
+            }})
+            self.assertFalse(targeted["sweep_ran"])
+            self.assertEqual(targeted["observations"][-1]["number"], 103)
+            self.assertEqual(store.get_after_seq(), 1)
+            now += dt.timedelta(seconds=300)
+            resumed = tick(force_sweep=True)
+            self.assertEqual([o["number"] for o in resumed["observations"]], [102])
+            self.assertEqual(store.get_after_seq(), 1)
 
     def test_non_prefix_ttl_expiry_signals_gap_and_recovers_before_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1473,7 +1793,7 @@ class TestOperatorObserverSlice1(unittest.TestCase):
             # 11. Failing git ls-remote subprocess raises CanonicalReadError and preserves cursor!
             git_fail_log = root / "git_fail.log"
             stub_git_fail = _write_readonly_stub_git(root, git_fail_log, fail=True)
-            with self.assertRaises(CanonicalReadError):
+            with mock.patch.dict(os.environ, _claim_git_env(root)), self.assertRaises(CanonicalReadError):
                 read_remote_claims(REPO_ROOT, git_executable=str(stub_git_fail))
 
     def test_inline_reply_order_cannot_resolve_a_tied_peer_edit(self):
@@ -1509,7 +1829,9 @@ class TestOperatorObserverSlice1(unittest.TestCase):
         start = "1. Outer\n   - Inner\n\n        ```md\n     sample\n"
         self.assertTrue(parse_cost_impact(start + "     ```\n\n" + PLAIN_COST_BODY).valid)
         self.assertTrue(parse_cost_impact(start + "        ```\n\n" + PLAIN_COST_BODY).valid)
-        self.assertFalse(parse_cost_impact(start + "         ```\n\n" + PLAIN_COST_BODY).valid)
+        # A too-deep marker is literal inside the item; a real dedent ends the item itself.
+        self.assertFalse(parse_cost_impact(start + "         ```\n\n" + indent(PLAIN_COST_BODY, "     ")).valid)
+        self.assertTrue(parse_cost_impact(start + "         ```\n\n" + PLAIN_COST_BODY).valid)
 
     def test_four_space_fence_cannot_expose_cost_evidence(self):
         for fence in ("~~~", "```"):
@@ -1518,7 +1840,8 @@ class TestOperatorObserverSlice1(unittest.TestCase):
                 self.assertFalse(parse_cost_impact(example + PLAIN_COST_BODY + fence + "\n").valid)
                 self.assertTrue(parse_cost_impact(example + "   " + fence + "\n" + PLAIN_COST_BODY).valid)
                 self.assertTrue(parse_cost_impact(f"- {fence}md\n     {fence}\n" + PLAIN_COST_BODY).valid)
-                self.assertFalse(parse_cost_impact(f"- {fence}md\n      {fence}\n" + PLAIN_COST_BODY).valid)
+                self.assertFalse(parse_cost_impact(f"- {fence}md\n      {fence}\n" + indent(PLAIN_COST_BODY, "  ")).valid)
+                self.assertTrue(parse_cost_impact(f"- {fence}md\n      {fence}\n" + PLAIN_COST_BODY).valid)
 
     def test_inline_comment_suffix_cannot_become_a_cost_heading(self):
         note = "Editor note <!--\n-->"

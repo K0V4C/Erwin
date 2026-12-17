@@ -146,12 +146,17 @@ class OwnerHost:
                 and claim["sha"] == event["claim_sha"] and claim["run"] == event["run"]
                 and self.local_claim(n, claim["sha"], job, event["run"]))
 
-    def build_finished(self, event):
+    def build_status(self, event):
         n, job, sha = event["issue"], event["job_id"], event["claim_sha"]
         status = self.script("job", "status", job)
         claim = status["claim"]
         require((status["id"], status["issue"], claim["sha"], claim["run"]) ==
                 (job, n, sha, event["run"]), "builder identity changed")
+        return status
+
+    def build_finished(self, event):
+        n, job, sha = event["issue"], event["job_id"], event["claim_sha"]
+        status = self.build_status(event)
         if status["stage"] in ("merged", "rejected", "needs-info"):
             return status.get("teardown") == "done" and self.script("job", "claim-status", str(n))["sha"] != sha
         if event.get("checkpoint") and status["history"][-1]["at"] == event["checkpoint"]:

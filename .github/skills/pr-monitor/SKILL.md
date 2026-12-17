@@ -17,6 +17,8 @@ Periodic PR and issue monitoring skill for `K0V4C/Erwin` (`factory/config.json -
 
 ## Exclusive operator pass (not activated)
 
+Validate `github fetch` and the bound intake before accepting custody. Launch all eligible independent worker handoffs and persist their IDs **before** waiting for any worker. Never infer non-launch from an empty ID list. For a proven pre-launch budget or deadline failure on intake/rework, `tick --resume-build TOKEN` with the same live owner must recheck the claim, stage, budget, deadline and capacity. On success the next operator pass delivers the same job under a new custody token. Do not invoke dispatch or resume the old token as a launch. Refresh the verified active deadline with `tick --build-deadline TOKEN` before every factory stage.
+
 An `answer` slot is **read-only**: use `explore` in the verified existing writer checkout, no edits, commit, push, approval or job transition. Return only `{target, answer}` for a supplied target. Hand required changes back to the existing factory gates. Report `external` actions once to both named owners; never contact the outsider. On restart collect recorded agent IDs or submit the existing private exit receipt without relaunch. A verified receipt is settlement, not paid dispatch. Never infer exit from a deadline.
 
 `factory_rework` is a continuation of the bound factory job, never permission to start a fixer. `operator_writer_idle` must confirm the previous writer and its children have exited, with no unsettled publication or merge. `operator_rework` runs the existing `/ponytail` builder in that job's checkout and publishes only through the factory's governed rework path. Return `True` only for a verified publication; `finish_ticket` then repeats validation, critic, independent review and approval. `operator_rework_required` alerts owners that `/factory rework` needs their explicit decision; do not cross `needs-human` automatically. `operator_exit` must verify all workers and children exited and return the exact token and `exited: true`. On an expired stage stop and report the blocked job. After a verified pause releases capacity, **before** an authorized resume or `/factory rework`, require `tick --resume-build TOKEN` with the same live arguments and `reacquired: true`. This only reserves capacity; it cannot authorize a stage transition.
@@ -1048,7 +1050,9 @@ def operator_pass(repo, me, foreman):
             return complete(token)
 
     result = operator_call(repo, me, "tick", "--once")
-    for item in result["planned_actions"]:
+    waiting = []
+    # Start the asynchronous lanes before any synchronous factory continuation.
+    for item in sorted(result["planned_actions"], key=lambda a: a["lane"] in ("intake", "factory_rework")):
         resume = item["lane"] == "awaiting_completion"
         if not resume and item["lane"] not in ("handoff", "intake", "factory_rework"):
             continue
@@ -1072,6 +1076,11 @@ def operator_pass(repo, me, foreman):
                 raise RuntimeError("Unexpected receipt; reconcile")
             if datetime.now(timezone.utc).timestamp() >= item["deadline_at"]:
                 continue
+            if item["lane"] == "intake":
+                ticket = verified_ticket(repo, item)
+                if ticket["author"] != item["author"]:
+                    raise RuntimeError("Issue author changed")
+                ticket["actor"] = me
             if item["lane"] == "factory_rework" and (item["actor"] != me or
                     foreman("operator_writer_idle", item) is not True):
                 raise RuntimeError("Prior writer not confirmed idle")
@@ -1086,9 +1095,12 @@ def operator_pass(repo, me, foreman):
             # Only these checks are known to precede every launch. Never infer non-launch
             # from a missing agent ID, an interrupted launch or an uncertain worker exit.
             try:
-                budget(repo)
-                if datetime.now(timezone.utc).timestamp() >= item["deadline_at"]:
-                    raise RuntimeError("Expired delivery")
+                if item["lane"] in ("intake", "factory_rework"):
+                    check_deadline(repo, ticket if item["lane"] == "intake" else item)
+                else:
+                    budget(repo)
+                    if datetime.now(timezone.utc).timestamp() >= item["deadline_at"]:
+                        raise RuntimeError("Expired delivery")
             except Exception:
                 validate_private_dir(writer)
                 proof = writer / (token + ".unlaunched.json")
@@ -1099,10 +1111,7 @@ def operator_pass(repo, me, foreman):
                 raise
         if item["lane"] in ("intake", "factory_rework"):
             if item["lane"] == "intake":
-                ticket = verified_ticket(repo, item)
-                if ticket["author"] != item["author"]:
-                    raise RuntimeError("Issue author changed")
-                continue_ticket(repo, ticket, foreman, operator=True)
+                continue_ticket(repo, ticket, foreman, operator=True, intake_checked=True)
             else:
                 rework_ticket(repo, item, foreman)
             job = json.loads((repo / "factory/jobs" / item["job_id"] / "job.json").read_text(encoding="utf-8"))
@@ -1125,6 +1134,10 @@ def operator_pass(repo, me, foreman):
             raise RuntimeError("Unconfirmed worker launch; reconcile token")
         with locked_state(path) as state:
             state["operator_custody"][token]["agent_ids"] = ids
+        waiting.append((item, ids, receipt))
+
+    for item, ids, receipt in waiting:
+        token = item["token"]
         outcome = foreman("operator_wait", dict(item, agent_ids=ids))
         if outcome.get("exited") is not True:
             with locked_state(path) as state:
@@ -1137,7 +1150,13 @@ def operator_pass(repo, me, foreman):
         result.setdefault("completions", []).append(complete(token))
     return result
 
-def check_deadline(ticket):
+def check_deadline(repo, ticket):
+    current = operator_call(repo, ticket["actor"], "tick", "--build-deadline", ticket["token"])
+    if (any(current[k] != ticket[k] for k in ("job_id", "issue", "claim_sha", "run"))
+            or current["pr_number"] != ticket.get("pr_number", ticket.get("number"))
+            or type(current["deadline_at"]) is not int):
+        raise RuntimeError("Factory deadline binding changed")
+    ticket["deadline_at"] = current["deadline_at"]
     if datetime.now(timezone.utc).timestamp() >= ticket["deadline_at"]:
         raise RuntimeError("Expired factory stage; retain job and claim")
 
@@ -1150,7 +1169,7 @@ def rework_ticket(repo, item, foreman):
             or status["history"][-1]["at"] != item["checkpoint"] or status["stage"] != item["stage"]):
         raise RuntimeError("Existing job changed before rework")
     stage = status["stage"]
-    check_deadline(item)
+    check_deadline(repo, item)
     if stage in ("approve", "merging"):
         if stage == "merging" and factory(repo, "github", "merge-status", job) != "open":
             raise RuntimeError("Reconcile prior landing before rework")
@@ -1161,25 +1180,25 @@ def rework_ticket(repo, item, foreman):
         raise RuntimeError("No authorized rework transition")
     if stage != "build":
         factory(repo, "job", "transition", job, "build", "--note", "Required peer edits")
-    check_deadline(item)
+    check_deadline(repo, item)
     if foreman("operator_rework", item) is True:
-        finish_ticket(dict(item, pr_number=item["number"]), foreman, operator=True)
+        finish_ticket(repo, dict(item, pr_number=item["number"]), foreman, operator=True)
 
-def continue_ticket(repo, ticket, foreman, operator=False):
+def continue_ticket(repo, ticket, foreman, operator=False, intake_checked=False):
     for stage in ("intake", "route", "worktree", "spec", "spec_gate", "build"):
-        if operator:
-            check_deadline(ticket)
+        if operator and not (stage == "intake" and intake_checked):
+            check_deadline(repo, ticket)
         if foreman(stage, ticket) is not True:
             return
     if operator:
-        check_deadline(ticket)
+        check_deadline(repo, ticket)
     ticket["pr_number"] = publish(repo, ticket)
-    finish_ticket(ticket, foreman, operator)
+    finish_ticket(repo, ticket, foreman, operator)
 
-def finish_ticket(ticket, foreman, operator):
+def finish_ticket(repo, ticket, foreman, operator):
     for stage in ("validate", "critic", "reviews", "approval", "operator_return" if operator else "finish"):
         if operator:
-            check_deadline(ticket)
+            check_deadline(repo, ticket)
         if foreman(stage, ticket) is not True:
             return
 

@@ -19,6 +19,11 @@ from factory.tests import test_pr_monitor_skill as legacy
 from factory.tests.test_pr_monitor_skill import SKILL_PATH, extract_snapshot_script
 
 
+def deadline(ticket):
+    return dict(job_id=ticket["job_id"], issue=ticket["issue"], run=ticket["run"],
+                claim_sha=ticket["claim_sha"], pr_number=ticket.get("number"), deadline_at=ticket["deadline_at"])
+
+
 class OperatorInvocationTests(unittest.TestCase):
     def setUp(self):
         skill = SKILL_PATH.read_text(encoding="utf-8")
@@ -92,6 +97,47 @@ class OperatorInvocationTests(unittest.TestCase):
         self.assertEqual(self.calls.count("operator_launch"), 1)
         self.assertEqual(self.h.fx.events, ["APPROVE"])
 
+    def test_launch_independent_fix_and_review_before_first_wait(self):
+        from dataclasses import replace
+        from factory.operator.github_client import CommentRecord
+        pr = self.h.gh.prs[104]
+        self.h.gh.prs[105] = replace(pr, number=105, author=self.login, head_ref="feature/mine",
+                                    comments=(CommentRecord("IC_peer", 1, pr.author, "Why?", "2026-12-11"),))
+        order = []
+        def foreman(stage, item=None):
+            if stage not in ("operator_launch", "operator_wait"):
+                return self.foreman(stage, item)
+            order.append((stage, item["number"]))
+            if stage == "operator_launch":
+                self.addCleanup(self.h.original, ["git", "-C", str(self.repo), "worktree", "remove",
+                                                 item["path"]], capture_output=True)
+                return {slot: item["token"] + slot for slot in item["slots"]}
+            records = json.loads(self.state.read_text())["operator_custody"]
+            self.assertEqual(len([r for r in records.values() if r["agent_ids"]]), 2)
+            if item["number"] == 105:
+                return dict(exited=True, results={"rework": dict(target="IC_peer", answer="Local only.")})
+            return self.foreman(stage, item)
+
+        with patch.object(host.OwnerHost, "post_pr_comment", side_effect=self.h.fx.post_pr_comment):
+            self.code["monitor_pass"](self.repo, "operator once", foreman)
+        self.assertEqual(order, [("operator_launch", 105), ("operator_launch", 104),
+                                 ("operator_wait", 105), ("operator_wait", 104)])
+        self.assertFalse(self.h.fx.shared.read("capacity")[1])
+
+    def test_bound_stage_refreshes_deadline_after_peer_extension(self):
+        calls = []
+        ticket = dict(token="a"*32, job_id="job", issue=16, number=104, actor=self.login, run="r", claim_sha="b"*40,
+                      deadline_at=int(time.time()) - 5)
+        def current(repo, me, command, *args):
+            calls.append((me, command, args))
+            return dict(deadline(ticket), deadline_at=int(time.time()) + (60 if len(calls) < 3 else -1))
+        self.code["operator_call"] = current
+        stages = []
+        with self.assertRaisesRegex(RuntimeError, "Expired"):
+            self.code["continue_ticket"](self.repo, ticket, lambda stage, _: stages.append(stage) is None, operator=True)
+        self.assertEqual(stages, ["intake", "route"])
+        self.assertEqual(calls, [(self.login, "tick", ("--build-deadline", ticket["token"]))]*3)
+
     def test_no_fallback_or_overlap_when_cutover_or_approval_is_missing(self):
         for mode in ("once", "5m", "operator", "operator 5m"):
             with self.assertRaises(RuntimeError):
@@ -120,7 +166,9 @@ class OperatorInvocationTests(unittest.TestCase):
 
     def test_deadline_crossed_in_spec_gate_never_starts_build(self):
         stages = []
-        ticket = dict(deadline_at=int(time.time()) + 60)
+        ticket = dict(deadline_at=int(time.time()) + 60, token="a"*32, job_id="job", issue=16,
+                      actor=self.login, run="r", claim_sha="b"*40)
+        self.code["operator_call"] = lambda *_: deadline(ticket)
 
         def gate(stage, item):
             stages.append(stage)
@@ -135,7 +183,9 @@ class OperatorInvocationTests(unittest.TestCase):
     def test_rework_uses_legal_transition_or_explicit_owner_gate(self):
         for stage in ("validate", "critic", "review", "approve", "merging"):
             ticket = dict(job_id="existing", number=104, issue=16, path="tree", branch="factory/existing", claim_sha="c"*40,
-                          run="r", stage=stage, checkpoint="now", deadline_at=int(time.time()) + 60)
+                          run="r", stage=stage, checkpoint="now", deadline_at=int(time.time()) + 60,
+                          actor=self.login, token="a"*32)
+            self.code["operator_call"] = lambda *_: deadline(ticket)
             calls = []
             def factory(repo, name, verb, job, *args):
                 self.assertEqual(job, "existing")
@@ -208,6 +258,25 @@ class OperatorInvocationTests(unittest.TestCase):
         self.assertTrue(self.h.fx.shared.read("capacity")[1])
         self.assertFalse(self.h.calls)
 
+    def test_lost_launch_response_is_not_a_known_nonlaunch(self):
+        attempted = []
+        def lost(stage, item=None):
+            if stage == "operator_launch":
+                attempted.append(item["token"])
+                self.addCleanup(self.h.original, ["git", "-C", str(self.repo), "worktree", "remove",
+                                                 item["path"]], capture_output=True)
+                raise InterruptedError("task launch returned no IDs")
+            return self.foreman(stage, item)
+
+        with self.assertRaises(InterruptedError):
+            self.code["monitor_pass"](self.repo, "operator once", lost)
+        self.invoke()
+        self.assertEqual(len(attempted), 1)
+        self.assertEqual(set(self.h.fx.shared.read("capacity")[1]), set(attempted))
+        self.assertNotIn("operator_launch", self.calls)
+        self.assertNotIn("complete-handoff", self.calls)
+        self.assertFalse(self.h.calls)
+
     def test_exhausted_budget_after_ack_settles_without_launch(self):
         call = self.code["operator_call"]
         def exhaust(repo, me, command, *args):
@@ -248,8 +317,9 @@ class OperatorInvocationTests(unittest.TestCase):
 
     def test_refused_ack_leaves_custody_without_launch(self):
         token = "b" * 32
-        ticket = dict(lane="intake", job_id="issue-11-" + "a"*32, token=token,
+        ticket = dict(lane="intake", job_id="issue-11-" + "a"*32, token=token, author=self.login,
                       deadline_at=int(time.time()) + 60)
+        self.code["verified_ticket"] = lambda repo, item: dict(item)
         calls = []
 
         def refused(repo, me, command, *args):
@@ -266,6 +336,43 @@ class OperatorInvocationTests(unittest.TestCase):
 
 
 class OperatorIntakeTests(unittest.TestCase):
+    def test_fetch_failure_precedes_custody_and_retry_uses_original_claim(self):
+        fixture = legacy.MonitorPassTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        ticket, = [e for e in fixture.code["scan"](fixture.repo) if e["event"] == "intake"]
+        ticket.update(lane="intake", token="d"*32, author=fixture.author, deadline_at=int(time.time()) + 60)
+        config = fixture.repo / "factory/config.local.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()),
+                                          operator=dict(enabled=True, monitor_cutover=True))))
+        fixture.stop = "spec_gate"
+        acks = []
+        def operator(repo, me, command, *args):
+            if command == "ack-handoff":
+                acks.append(args[-1])
+                return {"accepted": True}
+            if "--build-deadline" in args:
+                return deadline(ticket)
+            return {"planned_actions": [ticket]}
+        def foreman(stage, item=None):
+            if stage == "operator_ready":
+                return dict(rollout=True, cost=True, shadow=True, disposable=True, exclusive=True)
+            return fixture.foreman(stage, item)
+        def unavailable(repo, tool, *args):
+            if tool == "github" and args[0] == "fetch":
+                raise RuntimeError("fetch unavailable")
+            return fixture.factory(repo, tool, *args)
+        fixture.code["operator_call"] = operator
+        with patch.dict(fixture.code, factory=unavailable), self.assertRaisesRegex(RuntimeError, "fetch unavailable"):
+            fixture.code["monitor_pass"](fixture.repo, "operator once", foreman)
+        self.assertFalse(acks)
+        self.assertNotIn(ticket["token"], json.loads(fixture.state.read_text()).get("operator_custody", {}))
+        fixture.code["monitor_pass"](fixture.repo, "operator once", foreman)
+        self.assertEqual(acks, [ticket["token"]])
+        self.assertEqual(fixture.calls.count("dispatch"), 1)
+        self.assertEqual(fixture.calls.count("intake"), 1)
+        self.assertEqual(fixture.ref(10), ticket["claim_sha"])
+
     def test_consumes_bound_dispatch_intake_without_another_scan(self):
         fixture = legacy.MonitorPassTests()
         fixture.setUp()
@@ -284,6 +391,8 @@ class OperatorIntakeTests(unittest.TestCase):
             return fixture.foreman(stage, item)
 
         def operator(repo, me, command, *args):
+            if "--build-deadline" in args:
+                return deadline(ticket)
             if command == "tick":
                 return {"planned_actions": [ticket]}
             self.assertEqual((command, args), ("ack-handoff", ("--handoff-id", ticket["token"])))

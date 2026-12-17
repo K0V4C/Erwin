@@ -43,6 +43,7 @@ ALLOWLISTED_EVENTS = frozenset(
         "issue_comment",
         "pull_request_review",
         "pull_request_review_comment",
+        "pull_request_review_thread",
         "check_run",
         "check_suite",
         "status",
@@ -639,13 +640,13 @@ def _extract_routing_metadata(
         item_id = _clean_id(pr.get("node_id") or pr.get("id"))
         head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
         head_sha = _clean_sha(head.get("sha"))
-    elif event in {"pull_request_review", "pull_request_review_comment"}:
+    elif event in {"pull_request_review", "pull_request_review_comment", "pull_request_review_thread"}:
         pr = payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
         target_kind = "pr"
         target_number = _positive_int(pr.get("number"))
         head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
         head_sha = _clean_sha(head.get("sha"))
-        obj_key = "review" if event == "pull_request_review" else "comment"
+        obj_key = event.rsplit("_", 1)[-1]
         obj = payload.get(obj_key) if isinstance(payload.get(obj_key), dict) else {}
         item_id = _clean_id(obj.get("node_id") or obj.get("id"))
     elif event == "issue_comment":
@@ -932,7 +933,24 @@ class WebhookReceiverStore:
                 )
             else:
                 self.generation_id = str(gen_row["value"])
+                # Reclaim quiet-day expirations on restart, never from a GET.
+                conn.execute("BEGIN IMMEDIATE")
+                operators = [row[0] for row in conn.execute("SELECT operator FROM operator_meta")]
+                self._prune_before_write(conn, float(self._now_fn()), operators)
             conn.commit()
+
+    def _prune_before_write(self, conn: sqlite3.Connection, now_epoch: float, operators: list[str]) -> int:
+        before = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        deleted = self._prune_locked(conn, now_epoch, operators)
+        wal_path = Path(f"{self.db_path}-wal")
+        if deleted and wal_path.is_file() and wal_path.stat().st_size > 0:
+            after = int(conn.execute("PRAGMA page_count").fetchone()[0])
+            frames = self._max_wal_frames_bound(before, after, btree_ops=deleted * 3 + len(operators))
+            if self._projected_db_bytes(conn, pending_wal_frames=frames) > self.max_db_bytes:
+                raise StorageQuotaExceededError(
+                    f"Receiver DB exceeds max_db_bytes ({self.max_db_bytes}) under pinned WAL during pruning"
+                )
+        return deleted
 
     def _prune_locked(self, conn: sqlite3.Connection, now_epoch: float, operators: Iterable[str]) -> int:
         cutoff = now_epoch - float(self.delivery_ttl_seconds)
@@ -1011,6 +1029,13 @@ class WebhookReceiverStore:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                now_epoch = float(self._now_fn())
+                pruned_rows = self._prune_before_write(conn, now_epoch, op_list)
+                if pruned_rows > 0 or self._projected_db_bytes(conn) > self.max_db_bytes:
+                    # Commit pruning before reclaiming so expired/capped rows are durably freed on disk.
+                    conn.commit()
+                    self._reclaim_space(conn)
+                    conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute(
                     "SELECT delivery_id FROM deliveries WHERE delivery_id = ?",
                     (envelope.delivery_id,),
@@ -1018,36 +1043,6 @@ class WebhookReceiverStore:
                 if existing is not None:
                     conn.commit()
                     return ("duplicate", [])
-
-                now_epoch = float(self._now_fn())
-                prune_pages_before = int(conn.execute("PRAGMA page_count").fetchone()[0])
-                pruned_rows = self._prune_locked(conn, now_epoch, op_list)
-                if pruned_rows > 0 or self._projected_db_bytes(conn) > self.max_db_bytes:
-                    prune_pages_after = int(conn.execute("PRAGMA page_count").fetchone()[0])
-                    wal_path = Path(f"{self.db_path}-wal")
-                    # If WAL is already present/pinned and committing the prune itself would breach max_db_bytes, fail closed.
-                    if pruned_rows > 0 and wal_path.is_file() and wal_path.stat().st_size > 0:
-                        prune_frames = self._max_wal_frames_bound(
-                            prune_pages_before,
-                            prune_pages_after,
-                            btree_ops=max(1, pruned_rows) * 3 + len(op_list),
-                        )
-                        if self._projected_db_bytes(conn, pending_wal_frames=prune_frames) > self.max_db_bytes:
-                            conn.rollback()
-                            raise StorageQuotaExceededError(
-                                f"Receiver DB exceeds max_db_bytes ({self.max_db_bytes}) under pinned WAL during pruning"
-                            )
-                    # Commit pruning before reclaiming so expired/capped rows are durably freed on disk.
-                    conn.commit()
-                    self._reclaim_space(conn)
-                    conn.execute("BEGIN IMMEDIATE")
-                    existing = conn.execute(
-                        "SELECT delivery_id FROM deliveries WHERE delivery_id = ?",
-                        (envelope.delivery_id,),
-                    ).fetchone()
-                    if existing is not None:
-                        conn.commit()
-                        return ("duplicate", [])
 
                 if self._projected_db_bytes(conn) > self.max_db_bytes:
                     conn.rollback()
@@ -1198,6 +1193,16 @@ class WebhookReceiverStore:
                 ).fetchone()
                 latest_seq = int(meta["latest_seq"]) if meta else 0
                 min_available_seq = int(meta["min_available_seq"]) if meta else 0
+                # Project the same retention floor as the write-side prune, without mutating a poll.
+                cutoff = float(self._now_fn()) - self.delivery_ttl_seconds
+                expired, oldest_live = conn.execute(
+                    """SELECT MAX(CASE WHEN received_epoch < ? THEN seq END),
+                              MIN(CASE WHEN received_epoch >= ? THEN seq END)
+                       FROM wake_queue WHERE operator = ?""",
+                    (cutoff, cutoff, operator),
+                ).fetchone()
+                if expired is not None:
+                    min_available_seq = max(min_available_seq, expired + 1, oldest_live or latest_seq + 1)
 
                 cursor_gap = False
                 if after_seq == 0:
@@ -1216,11 +1221,11 @@ class WebhookReceiverStore:
                                target_kind, target_number, item_id, head_sha, sender_login,
                                dedup_key, received_at, revision, seq
                         FROM wake_queue
-                        WHERE operator = ? AND seq > ?
+                        WHERE operator = ? AND seq > ? AND received_epoch >= ?
                         ORDER BY seq ASC
                         LIMIT 1
                         """,
-                        (operator, after_seq),
+                        (operator, after_seq, cutoff),
                     ).fetchone()
                     if row is not None:
                         wake = dict(row)

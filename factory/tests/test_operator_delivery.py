@@ -127,6 +127,33 @@ class DeliveryTests(TestCase):
         self.assertFalse(self.shared.read("capacity")[1])
         self.assertEqual(self.fx.claims[16], delivery["claim_sha"])
         self.assertFalse(self.fx.calls)
+        self.assertIsNotNone(c.journal.get("intent:" + token))
+        with patch.object(c.effects, "scan", side_effect=AssertionError("duplicate scan")), \
+                patch.object(c.effects, "admitted", return_value=True) as admitted:
+            oid, _ = self.shared.read("capacity")
+            busy = {"fix": dict(lane="fix", target="pr-1", branch="factory/" + delivery["job_id"])}
+            rev = self.shared.cas("capacity", oid, busy)
+            with self.assertRaises(host.WriteBlockedError):
+                c.tick(resume_build=token)
+            self.shared.cas("capacity", rev, {})
+            admitted.return_value = False
+            with self.assertRaises(host.WriteBlockedError):
+                c.tick(resume_build=token)
+            admitted.return_value = True
+            with patch.dict(self.fx.summary["budgets"], daily_usd=0), self.assertRaises(host.WriteBlockedError):
+                c.tick(resume_build=token)
+            self.assertFalse(self.shared.read("capacity")[1])
+            with patch.object(state.Journal, "redeliver", side_effect=InterruptedError()), self.assertRaises(InterruptedError):
+                c.tick(resume_build=token)
+            restarted = self.fx.coordinator(self.pr.author)
+            restarted.effects = c.effects
+            retry, = [a for a in restarted.tick()["planned_actions"] if a["lane"] == "intake"]
+            self.assertNotEqual(retry["token"], token)
+            self.assertEqual((retry["claim_sha"], retry["job_id"]), (delivery["claim_sha"], delivery["job_id"]))
+            self.assertTrue(c.tick(acknowledge=retry["token"])["accepted"])
+            self.assertFalse(c.tick(acknowledge=retry["token"])["accepted"])
+            with self.assertRaises(host.WriteBlockedError):
+                c.tick(resume_build=token)
 
     def test_real_parked_job_requires_bound_exit_and_capacity_before_resume(self):
         self.h.gh.prs.clear()
@@ -166,7 +193,7 @@ class DeliveryTests(TestCase):
                 c.tick()
                 self.assertIn(token, self.shared.read("capacity")[1])
 
-    def test_required_edit_on_approved_claim_routes_only_the_bound_factory_job(self):
+    def claimed_rework(self):
         job, sha, run = "issue-16-" + "f"*32, "c"*40, "run"
         branch = "factory/" + job
         route = self.h.root / "claimed"
@@ -182,8 +209,38 @@ class DeliveryTests(TestCase):
                       worktree=str(route), issue=16, history=[dict(at="checkpoint")])
         owner = dict(job=job, owner="w", head=branch, run=run)
         claim = dict(sha=sha, owner=owner, local=[dict(owner, phase="acquired", sha=sha)])
-        with patch.object(host.OwnerHost, "script", side_effect=lambda _, command, *a:
-                          status if command == "status" else claim):
+        service = patch.object(host.OwnerHost, "script", side_effect=lambda _, command, *a:
+                               status if command == "status" else claim)
+        service.start()
+        self.addCleanup(service.stop)
+        return job, route, status
+
+    def test_rework_proven_unlaunched_requires_fresh_feedback_before_redelivery(self):
+        job, route, status = self.claimed_rework()
+        c = self.fx.coordinator(self.pr.author)
+        c.effects = self.adapter(self.pr.author)
+        c.effects.writer_dir = c.cfg.state_dir / "writer"
+        request, = [a for a in c.tick()["planned_actions"] if a["lane"] == "factory_rework"]
+        token = request["token"]
+        self.assertTrue(c.tick(acknowledge=token)["accepted"])
+        path = c.effects.writer_dir / f"{token}.unlaunched.json"
+        path.write_text(json.dumps(dict(actor=self.pr.author, token=token, lane="factory_rework",
+                                        target=job, launched=False)))
+        ensure_private_file(path)
+        c.tick(completion=token)
+        self.assertFalse(self.shared.read("capacity")[1])
+        with patch.dict(status, history=[dict(at="another")]), self.assertRaises(host.WriteBlockedError):
+            c.tick(resume_build=token)
+        self.assertTrue(c.tick(resume_build=token)["reacquired"])
+        retry, = [a for a in c.tick()["planned_actions"] if a["lane"] == "factory_rework"]
+        self.assertNotEqual(retry["token"], token)
+        self.assertEqual((retry["job_id"], retry["path"]), (job, str(route)))
+        self.assertTrue(c.tick(acknowledge=retry["token"])["accepted"])
+        self.assertFalse(self.h.calls)
+
+    def test_required_edit_on_approved_claim_routes_only_the_bound_factory_job(self):
+        job, route, status = self.claimed_rework()
+        with self.subTest(job=job):
             actions = self.h.tick(self.pr.author)
             self.assertNotIn("handoff", [a["lane"] for a in actions])
             delivery, = [a for a in actions if a["lane"] == "factory_rework"]
@@ -192,10 +249,17 @@ class DeliveryTests(TestCase):
             self.h.tick(self.pr.author)
             self.assertIn(delivery["token"], self.shared.read("capacity")[1])
             token = delivery["token"]
+            active = self.fx.coordinator(self.pr.author)
+            active.effects = self.adapter(self.pr.author)
+            initial = active.tick(build_deadline=token)
+            self.assertEqual(initial["deadline_at"], delivery["deadline_at"])
             self.fx.time += timedelta(minutes=145)
             passed = replace(self.pr.checks[0], completed_at=self.fx.time.isoformat())
             self.h.gh.prs[104] = replace(self.h.gh.prs[104], checks=(passed,))
             self.h.tick(extension=104)
+            active = self.fx.coordinator(self.pr.author)
+            active.effects = self.adapter(self.pr.author)
+            self.assertEqual(active.tick(build_deadline=token)["deadline_at"], initial["deadline_at"] + 30*60)
             status.update(stage="needs-human", history=[dict(stage="needs-human", at="paused")])
             proof = {k: delivery[k] for k in ("token", "issue", "job_id", "claim_sha", "run")}
             proof.update(actor=self.pr.author, stage="needs-human", at="paused", exited=True)
