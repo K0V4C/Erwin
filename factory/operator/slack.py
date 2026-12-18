@@ -4,7 +4,9 @@ import http.client
 import json
 import random
 import re
+import subprocess
 import time
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -35,7 +37,7 @@ PUBLIC_ANSWERS = {
 TS = re.compile(r"[0-9]{1,12}\.[0-9]{6}")
 
 
-def event(number, kind, sha, target, previous=None, version=None, answer=None):
+def event(number, kind, sha, target, previous=None, version=None, answer=None, target_sha=None):
     previous = sha if previous is None else previous
     version = target if version is None else version
     if (type(number) is not int or number <= 0 or kind not in TEXT.keys() | {"answer"}
@@ -44,6 +46,10 @@ def event(number, kind, sha, target, previous=None, version=None, answer=None):
             or (kind == "fixed") != (previous != sha)):
         raise ValueError("invalid PR event")
     item = dict(number=number, kind=kind, sha=sha, previous=previous, target=target, version=version)
+    if target_sha is not None and target_sha != previous:
+        if kind not in ANSWERS | {"fixed"} or not re.fullmatch("[0-9a-f]{40}", target_sha):
+            raise ValueError("invalid feedback commit")
+        item["target_sha"] = target_sha
     if kind == "answer":
         if answer not in PUBLIC_ANSWERS:
             raise ValueError("public answer requires maintainer input")
@@ -75,9 +81,28 @@ def legacy_targets(pr, reviewer):
     return {digest(str(r.get("databaseId") or r["id"])): r for r in rows}
 
 
+def feedback_commit(target):
+    if "databaseId" in target:
+        return (target.get("originalCommit") or {}).get("oid")
+    if "state" in target:
+        return (target.get("commit") or {}).get("oid")
+    return None
+
+
 def matches_target(msg, target):
-    return (target and target.get("updatedAt") and digest(target["updatedAt"]) == msg["version"]
-            and (target.get("commit") or {}).get("oid", msg["previous"]) == msg["previous"])
+    if not target or not target.get("updatedAt") or digest(target["updatedAt"]) != msg["version"]:
+        return False
+    if "databaseId" not in target and "state" not in target:
+        return "target_sha" not in msg  # Top-level issue comments have no commit.
+    return feedback_commit(target) == msg.get("target_sha", msg["previous"])
+
+
+def formal_decision(review, head):
+    if review["state"] in ("APPROVED", "CHANGES_REQUESTED"):
+        return True
+    return review["state"] == "COMMENTED" and re.fullmatch(
+        rf"NEEDS_HUMAN_DECISION \({head}\): technical council PASSED; automatic approval and merge "
+        r"remain disabled pending authorized human sign-off for .+\.", review.get("body", "").strip())
 
 
 def legacy_event(pr, me, peer, kind, sha, target, previous, version, run):
@@ -102,10 +127,10 @@ def legacy_event(pr, me, peer, kind, sha, target, previous, version, run):
                 or pull["repository"]["nameWithOwner"] != "K0V4C/Erwin"):
             raise RuntimeError("Unverified formal review")
         version = review["updatedAt"]
-    item = event(n, kind, sha, ref, previous, digest(version))
     if not response:
-        return item
+        return event(n, kind, sha, ref, previous, digest(version))
     feedback = legacy_targets(pr, peer).get(ref)
+    item = event(n, kind, sha, ref, previous, digest(version), target_sha=feedback_commit(feedback or {}))
     if not matches_target(item, feedback):
         raise RuntimeError("Unverified feedback version")
     if kind == "fixed":
@@ -157,7 +182,7 @@ class WebAPI:
                 raise SlackError()
             raw = response.read(1_048_577)
             if len(raw) > 1_048_576:
-                raise SlackError()
+                raise SlackError("response_too_large")
             result = json.loads(raw)
             if result.get("ok") is not True:
                 raise SlackError(result.get("error"))
@@ -211,7 +236,16 @@ class Board:
         row = self.db.get(str(number), {})
         return [msg for msg in row.get("in", {}).values() if msg["sha"] == sha]
 
-    def legacy_context(self, prs):
+    def legacy_context(self, prs, run=None):
+        @lru_cache(maxsize=3)
+        def events(path):
+            if run is None:
+                return []
+            try:
+                return json.loads(run(["gh", "api", "repos/K0V4C/Erwin/" + path], timeout=15))
+            except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+                return []
+
         context = {}
         for pr in prs:
             n, head = pr["number"], pr["head_sha"]
@@ -223,10 +257,20 @@ class Board:
             reviewed = next((r["id"] for r in reversed(pr["reviews"])
                              if (r.get("author") or {}).get("login") == self.me
                              and (r.get("commit") or {}).get("oid") == head
-                             and r["state"] in ("APPROVED", "CHANGES_REQUESTED")), None)
+                             and formal_decision(r, head)), None)
+
+            def verified(msg):
+                if msg["kind"] != "fixed":
+                    return True
+                try:
+                    return verified_push_event(events, "refs/heads/" + pr["head_ref"], msg["previous"],
+                                               head, pr["author"])
+                except (KeyError, TypeError, AttributeError, RuntimeError):
+                    return False
+
             for msg in self.context(n, head):
                 target = refs.get(msg["target"])
-                if not matches_target(msg, target):
+                if not matches_target(msg, target) or not verified(msg):
                     continue
                 if writer:
                     state = {"finding": "CHANGES_REQUESTED", "question": "COMMENTED"}.get(msg["kind"])
@@ -241,13 +285,18 @@ class Board:
                         hints.append(msg)
             row = self.db.get(str(n), {})
             if hints or reconciled or row.get("sent") or row.get("out"):
-                def targets(messages):
-                    return sorted(str(t.get("databaseId") or t["id"]) for m in messages.values()
-                                  if writer and m["sha"] == head and m["kind"] in ANSWERS | {"fixed"}
-                                  and m["kind"] != "manual" and matches_target(m, t := refs.get(m["target"])))
-
-                context[n] = dict(peer=hints, reconciled=reconciled, answered=targets(row.get("receipts", {})),
-                                  pending=targets(row.get("out", {})),
+                answered, pending = set(), set()
+                if writer:
+                    for source in ("receipts", "out"):
+                        for msg in row.get(source, {}).values():
+                            target = refs.get(msg["target"])
+                            if (msg["sha"] != head or msg["kind"] not in (ANSWERS - {"manual"}) | {"fixed"}
+                                    or not matches_target(msg, target)):
+                                continue
+                            ids = answered if source == "receipts" and verified(msg) else pending
+                            ids.add(str(target.get("databaseId") or target["id"]))
+                context[n] = dict(peer=hints, reconciled=reconciled, answered=sorted(answered),
+                                  pending=sorted(pending - answered),
                                   sent=list(row.get("sent", {})), queued=list(row.get("out", {})))
         return context
 

@@ -166,18 +166,18 @@ Enforce these bounds across every tick:
      commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}
    }}}"""
    Q_PR_REVIEWS = """query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){
-     reviews(first:100,after:$c){pageInfo{hasNextPage endCursor} nodes{id state submittedAt updatedAt author{login} commit{oid}}}
+     reviews(first:100,after:$c){pageInfo{hasNextPage endCursor} nodes{id state body submittedAt updatedAt author{login} commit{oid}}}
    }}}"""
    Q_PR_COMMENTS = """query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){
      comments(first:100,after:$c){pageInfo{hasNextPage endCursor} nodes{id updatedAt author{login}}}
    }}}"""
    Q_PR_THREADS = """query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){
      reviewThreads(first:100,after:$c){pageInfo{hasNextPage endCursor} nodes{id isResolved
-       comments(first:100){pageInfo{hasNextPage endCursor} nodes{databaseId updatedAt author{login}}}
+       comments(first:100){pageInfo{hasNextPage endCursor} nodes{databaseId updatedAt author{login} originalCommit{oid}}}
      }}
    }}}"""
    Q_THREAD_COMMENTS = """query($tid:ID!,$c:String){node(id:$tid){... on PullRequestReviewThread{
-     comments(first:100,after:$c){pageInfo{hasNextPage endCursor} nodes{databaseId updatedAt author{login}}}
+     comments(first:100,after:$c){pageInfo{hasNextPage endCursor} nodes{databaseId updatedAt author{login} originalCommit{oid}}}
    }}}"""
    Q_COMMIT_CHECKS = """query($o:String!,$r:String!,$oid:GitObjectID!,$c:String){repository(owner:$o,name:$r){
      object(oid:$oid){... on Commit{oid statusCheckRollup{contexts(first:100,after:$c){
@@ -1237,7 +1237,7 @@ def legacy_pass(repo, me, foreman):
             if pr["number"] == n and pr["state"] == "closed":
                 states[n] = False
         board.sync(states)
-    context = board.legacy_context(prs) if board else {}
+    context = board.legacy_context(prs, _default_run) if board else {}
     due = foreman("reconcile", context)
     marker = slack.digest(context)
     with locked_state(path) as state:
