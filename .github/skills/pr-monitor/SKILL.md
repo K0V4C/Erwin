@@ -1258,8 +1258,8 @@ def legacy_pass(repo, me, foreman):
         if not configured or not board:
             raise RuntimeError("Slack configuration required before publishing")
         pr = next(p for p in prs if p["number"] == number)
-        item = slack.legacy_event(pr, me, board.peer, kind, sha, target, previous, version, _default_run,
-                                  public_summary=public_summary, verification_base=verification_base)
+        args = (pr, me, board.peer, kind, sha, target, previous, version, _default_run)
+        item = slack.legacy_event(*args, public_summary=public_summary, verification_base=verification_base)
         if item is None:
             return None
         if public_summary is not None:
@@ -1267,6 +1267,10 @@ def legacy_pass(repo, me, foreman):
             expected = slack.digest(candidate)
             if foreman("approve_public", candidate) != expected:
                 raise RuntimeError("Public summary not approved")
+            if verification_base is not None:
+                current = slack.legacy_event(*args, public_summary=public_summary, verification_base=verification_base)
+                if current != item:
+                    return None
         key = board.queue(item, verified_ref=pr["head_ref"] if kind == "fixed" else None)
         states[number] = True
         return key

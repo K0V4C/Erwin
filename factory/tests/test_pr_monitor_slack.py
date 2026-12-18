@@ -750,10 +750,16 @@ class SlackTests(unittest.TestCase):
     def test_installed_same_head_question_discards_retargeted_base_branch(self):
         self.installed_same_head_question(dict(baseRefName="release"))
 
+    def test_installed_same_head_question_discards_base_advance_during_approval(self):
+        self.installed_same_head_question(dict(baseRefOid="c"*40), during_approval=True)
+
+    def test_installed_same_head_question_discards_retarget_during_approval(self):
+        self.installed_same_head_question(dict(baseRefName="release"), during_approval=True)
+
     def test_installed_same_head_question_requires_approval_and_one_read_only_verification(self):
         self.installed_same_head_question()
 
-    def installed_same_head_question(self, move=None):
+    def installed_same_head_question(self, move=None, *, during_approval=False):
         roots = {actor: self.root(actor) for actor in (PEER, WRITER)}
         question = "How does the migration handle an empty database?"
         answer = "The initial schema is created before reading migration history."
@@ -785,14 +791,15 @@ class SlackTests(unittest.TestCase):
                     return action or "NO_ACTION"
                 if stage == "approve_public":
                     if move and checks:
-                        self.fail("Stale verification reached public approval")
+                        self.assertTrue(during_approval, "Stale verification reached public approval")
+                        pull.update(move)
                     return slack.digest(data if approve else dict(data, actor="outside"))
                 if stage == "questions":
                     self.assertEqual(actor, PEER)
                     self.assertEqual((data["target"], data["version"], data["sha"]), ("PRR_1", FEEDBACK_AT, HEAD))
                     self.assertIn(answer, data["answer"])
                     checks.append(data["message"])
-                    if move:
+                    if move and not during_approval:
                         pull.update(move)
                     return dict(accepted=True, public_summary=VERIFIED)
                 self.assertEqual(stage, "execute")
