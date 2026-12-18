@@ -137,6 +137,41 @@ class MutationTests(unittest.TestCase):
             raise SystemExit("lost issue close reply")
         self.fail(f"unexpected mutation: {method} {url}")
 
+    def test_reviewed_merge_rechecks_both_refs_after_claim_verification(self):
+        self.initialize_branch()
+        self.pr["base"]["sha"] = "4" * 40
+        self.args.reviewed = ["main", "4" * 40, self.pr["head"]["sha"]]
+        for side in ("head", "base"):
+            with self.subTest(side=side):
+                original = self.pr[side]["sha"]
+                self.pr[side]["sha"] = "5" * 40
+                with mock.patch.object(gh, "request", side_effect=self.service), \
+                        self.assertRaisesRegex(SystemExit, f"reviewed {side} changed"):
+                    gh.cmd_merge_pr(self.repo, CFG, self.args)
+                self.pr[side]["sha"] = original
+
+        def move_base(method, url, payload=None):
+            if (self.job_path.parent / "github-effects.json").exists():
+                self.pr["base"]["sha"] = "6" * 40
+            return self.service(method, url, payload)
+
+        with mock.patch.object(gh, "request", side_effect=move_base), \
+                self.assertRaisesRegex(SystemExit, "reviewed diff changed"):
+            gh.cmd_merge_pr(self.repo, CFG, self.args)
+        self.assertEqual(self.effects, [])
+
+    def test_reviewed_merge_recovers_after_the_base_advances(self):
+        self.initialize_branch()
+        self.pr["base"]["sha"] = "4" * 40
+        self.args.reviewed = ["main", "4" * 40, self.pr["head"]["sha"]]
+        with mock.patch.object(gh, "request", side_effect=self.service):
+            with self.assertRaisesRegex(SystemExit, "lost merge reply"):
+                gh.cmd_merge_pr(self.repo, CFG, self.args)
+            self.pr["base"]["sha"] = self.pr["merge_commit_sha"]
+            self.item["state"] = "closed"
+            gh.cmd_merge_pr(self.repo, CFG, self.args)
+        self.assertEqual(self.effects, [("PUT", "/repos/factory/test/pulls/10/merge")])
+
     def test_lost_merge_and_disposition_replies_reconcile_without_replay(self):
         self.initialize_branch()
         with mock.patch.object(gh, "request", side_effect=self.service):

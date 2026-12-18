@@ -624,7 +624,15 @@ def cmd_merge_pr(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> N
     number = data.get("pr_number")
     if not number or (args.pr_number is not None and number != args.pr_number):
         raise SystemExit("Expected the PR number recorded for this job.")
+    pins = getattr(args, "reviewed", None)
+    if pins is not None:
+        base, base_sha, head_sha = pins
+        if (base != cfg.get("base_branch", "main") or not all(
+                re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", oid) for oid in (base_sha, head_sha))):
+            raise SystemExit("Invalid reviewed merge pins.")
     pr = linked_pr(fx, number)
+    if pins is not None and pr["head"]["sha"] != head_sha:
+        raise SystemExit("Blocked: reviewed head changed.")
     if not pr["merged"]:
         if data.get("merge_sha"):
             raise SystemExit("Blocked: remote PR contradicts recorded merge; never replay it.")
@@ -636,7 +644,15 @@ def cmd_merge_pr(repo: Path, cfg: dict[str, Any], args: argparse.Namespace) -> N
                                              f"refs/heads/{data['branch']}"], text=True).strip()
             if local != sha:
                 raise SystemExit("Blocked: PR head differs from the local gated branch; publish it via create-pr.")
+        if pins is not None and pr["base"].get("sha") != base_sha:
+            raise SystemExit("Blocked: reviewed base changed.")
         fx.begin("merge", {"number": number, "head": sha})
+        if pins is not None:
+            # Claim verification in begin() can span a remote branch update.
+            fresh = linked_pr(fx, number)
+            if (fresh["merged"] or fresh["state"] != "open" or fresh["head"]["sha"] != head_sha
+                    or fresh["base"].get("sha") != base_sha):
+                raise SystemExit("Blocked: reviewed diff changed before merge; reconcile intent.")
         request("PUT", f"{fx.root}/pulls/{number}/merge",
                 {"merge_method": cfg.get("merge_method", "merge"), "sha": sha})
         pr = linked_pr(fx, number)
@@ -882,6 +898,8 @@ def main() -> None:
     p_merge = sub.add_parser("merge-pr", help="Merge the job's PR to main")
     p_merge.add_argument("job_id")
     p_merge.add_argument("--pr-number", type=int)
+    p_merge.add_argument("--reviewed", nargs=3, metavar=("BASE_REF", "BASE_SHA", "HEAD_SHA"),
+                         help="Require the exact reviewed base branch and commit pair")
 
     p_ci = sub.add_parser("create-issue", help="Create a new GitHub issue in the feature queue")
     p_ci.add_argument("--title", required=True)
