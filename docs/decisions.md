@@ -80,3 +80,11 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Context:** Issue #19 required an offline-first local storage engine, deterministic forward schema migrations, atomic persistence, typed corruption/permission errors, and DI wiring working across all 6 Flutter platforms (Android, iOS, macOS, Linux, Windows, Web) with minimal dependencies and Syncthing-safe future compatibility (#21).
 - **Options:** 1) Pure-Dart atomic JSON-envelope LocalStore behind a 2-method StorageBackend interface (FileStorageBackend + path_provider on native, dart:js_interop KeyValueStorageBackend on Web, InMemoryStorageBackend in tests) with AppStorage/StorageScope InheritedWidget DI; 2) SQLite/Drift with FFI + WASM workers and third-party DI (get_it/riverpod).
 - **Choice:** Option 1: Maximizes shared cross-platform Dart code, avoids native SQLite/WASM/codegen build complexity across 6 targets, guarantees atomic temp-file+flush+rename commits without raw live SQLite WAL files, adds only first-party path_provider, and keeps DI zero-dependency and widget-tree scoped. Native filesystem tests are split between cross-platform `file_storage_backend_test.dart` (all OSes, including injectable permission/alias/traversal/payload-cap coverage) and `@TestOn('posix')` `file_storage_backend_posix_test.dart` (real POSIX symlinks and `chmod 000` with hard non-root preconditions and zero runtime `markTestSkipped`).
+
+## D-010: Keep Slack working context separate from review authority
+- **Date:** 2026-12-18T10:25:46+00:00
+- **Job:** local-pr-monitor-slack
+- **Status:** proposed
+- **Context:** Two maintainer apps share public PR channels without granting chat any GitHub powers.
+- **Options:** Forward free text or use closed, SHA-bound summaries with a private journal and canonical review references.
+- **Choice:** Use only fixed public summaries and metadata, authenticated Web API history and a bounded private outbox. Keep GitHub reviews and existing owner reservations authoritative. Require human reconciliation for unresolved ambiguous sends rather than blindly reposting.

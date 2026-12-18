@@ -640,7 +640,7 @@ class ObserverStore:
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT dedup_key, last_revision, last_head_sha, last_read_at, "
-                "canonical_fingerprint, last_feedback_fingerprint "
+                "canonical_fingerprint, last_feedback_fingerprint, pr_closed "
                 "FROM target_state WHERE dedup_key = ?",
                 (dedup_key,),
             ).fetchone()
