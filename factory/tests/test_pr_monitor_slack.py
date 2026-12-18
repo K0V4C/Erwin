@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from factory.operator import gates, slack
 from factory.operator.host import WriteBlockedError
-from factory.operator.github_client import CommitAuthorRecord
+from factory.operator.github_client import CommitAuthorRecord, ReviewThreadComment, ReviewThreadRecord
 from factory.tests import test_operator_coordinator as fixtures
 from factory.tests.test_operator_host import owner
 from factory.tests import test_pr_monitor_operator as monitor
@@ -718,19 +718,55 @@ class SlackTests(unittest.TestCase):
         self.assertEqual(self.workspace.calls[-1][1], "auth.test")
         self.assertEqual(len(self.workspace.messages), 8)
 
+    def test_resolving_inline_thread_preserves_only_exact_push_evidence(self):
+        fx = fixtures.CoordinatorTests()
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        root = ReviewThreadComment("PRRC_root", 901, PEER, "Required edit: handle empty databases.", FEEDBACK_AT)
+        thread = ReviewThreadRecord("PRRT_test", False, False, "migrate.py", 5, (root,))
+        original = replace(fx.pr, review_threads=(thread,))
+        version = gates.feedback(original, WRITER)[0][thread.id]
+        pushed = replace(original, head_sha=HEAD)
+        receipt = dict(kind="fixed", pin=gates.pin(pushed), version=version, previous=original.head_sha)
+        record = gates.bind(original, (WRITER, None, None), gates.admission(0, "small"))
+        record = replace(record, responses={thread.id: receipt})
+        fx.api = lambda path: [dict(type="PushEvent", repo=dict(name="K0V4C/Erwin"), actor=dict(login=WRITER),
+                                    created_at=PUSHED_AT, payload=dict(ref="refs/heads/" + original.head_ref,
+                                                                      before=original.head_sha, head=HEAD))]
+        peer = fx.coordinator(PEER)
+        self.assertTrue(peer.ordered_responses(pushed, record))
+        resolved = replace(thread, is_resolved=True)
+        closed = replace(pushed, review_threads=(resolved,))
+        self.assertEqual(gates.feedback(closed, WRITER), ({}, {}))
+        self.assertTrue(peer.ordered_responses(closed, record))
+        for changed in (replace(root, body="Required edit: different fix."), replace(root, database_id=902)):
+            edited = replace(closed, review_threads=(replace(resolved, comments=(changed,)),))
+            self.assertFalse(peer.ordered_responses(edited, record))
+        self.assertFalse(peer.ordered_responses(replace(closed, review_threads=()), record))
+
+    def test_installed_same_head_question_discards_moved_verification_base(self):
+        self.installed_same_head_question(dict(baseRefOid="c"*40))
+
+    def test_installed_same_head_question_discards_retargeted_base_branch(self):
+        self.installed_same_head_question(dict(baseRefName="release"))
+
     def test_installed_same_head_question_requires_approval_and_one_read_only_verification(self):
+        self.installed_same_head_question()
+
+    def installed_same_head_question(self, move=None):
         roots = {actor: self.root(actor) for actor in (PEER, WRITER)}
         question = "How does the migration handle an empty database?"
         answer = "The initial schema is created before reading migration history."
         review = dict(id="PRR_1", author=dict(login=PEER), state="COMMENTED",
                       body="Required question: " + question, commit=dict(oid=HEAD), updatedAt=FEEDBACK_AT)
-        pr = dict(number=104, author=WRITER, head_sha=HEAD, base_sha="b"*40, head_ref="feature",
+        pr = dict(number=104, author=WRITER, head_sha=HEAD, base="main", base_sha="b"*40, head_ref="feature",
                   head_owner=PEER, is_cross_repo=False, reviews=[review])
+        pull = dict(number=104, headRefOid=HEAD, baseRefName=pr["base"], baseRefOid=pr["base_sha"],
+                    repository=dict(nameWithOwner="K0V4C/Erwin"))
         checks = []
 
         def run(cmd, timeout):
             self.assertEqual(cmd[:3], ["gh", "api", "graphql"])
-            pull = dict(number=104, headRefOid=HEAD, repository=dict(nameWithOwner="K0V4C/Erwin"))
             return json.dumps(dict(data=dict(node=dict(review, pullRequest=pull))))
 
         def invoke(actor, action=None, approve=True):
@@ -748,12 +784,16 @@ class SlackTests(unittest.TestCase):
                         self.assertEqual(data[104]["peer"][0]["public_summary"], question)
                     return action or "NO_ACTION"
                 if stage == "approve_public":
+                    if move and checks:
+                        self.fail("Stale verification reached public approval")
                     return slack.digest(data if approve else dict(data, actor="outside"))
                 if stage == "questions":
                     self.assertEqual(actor, PEER)
                     self.assertEqual((data["target"], data["version"], data["sha"]), ("PRR_1", FEEDBACK_AT, HEAD))
                     self.assertIn(answer, data["answer"])
                     checks.append(data["message"])
+                    if move:
+                        pull.update(move)
                     return dict(accepted=True, public_summary=VERIFIED)
                 self.assertEqual(stage, "execute")
                 data["publish"](104, action, HEAD, "PRR_1", version=FEEDBACK_AT,
@@ -773,10 +813,15 @@ class SlackTests(unittest.TestCase):
         invoke(PEER)
         invoke(WRITER)
         self.assertEqual(len(checks), 1)
-        self.assertEqual(len(self.workspace.messages), 3)
-        self.assertIn(VERIFIED, self.workspace.messages[-1]["text"])
         state = json.loads((roots[PEER] / "factory/jobs/pr-monitor/state.json").read_text())
         receipt, = state["slack_questions"].values()
+        if move:
+            self.assertEqual(receipt, {"status": "stale"})
+            self.assertEqual(len(self.workspace.messages), 2)
+            self.assertFalse(slack.Board(roots[PEER], PEER).db.get("104", {}).get("out"))
+            return
+        self.assertEqual(len(self.workspace.messages), 3)
+        self.assertIn(VERIFIED, self.workspace.messages[-1]["text"])
         self.assertTrue(receipt["accepted"])
         self.assertTrue(slack.Board(roots[PEER], PEER).sent(104, receipt["receipt"]))
 

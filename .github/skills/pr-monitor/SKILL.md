@@ -1253,13 +1253,15 @@ def legacy_pass(repo, me, foreman):
         changed = state.get("last_snapshot_hash") != digest
         changed |= state.get("slack_context", slack.digest({})) != marker
 
-    def publish(number, kind, sha, target, previous=None, version=None, *, public_summary=None):
+    def publish(number, kind, sha, target, previous=None, version=None, *, public_summary=None, verification_base=None):
         check_route(repo, False)
         if not configured or not board:
             raise RuntimeError("Slack configuration required before publishing")
         pr = next(p for p in prs if p["number"] == number)
         item = slack.legacy_event(pr, me, board.peer, kind, sha, target, previous, version, _default_run,
-                                  public_summary=public_summary)
+                                  public_summary=public_summary, verification_base=verification_base)
+        if item is None:
+            return None
         if public_summary is not None:
             candidate = dict(actor=me, event=item.copy())
             expected = slack.digest(candidate)
@@ -1281,8 +1283,12 @@ def legacy_pass(repo, me, foreman):
         if type(outcome.get("accepted")) is not bool or not outcome.get("public_summary"):
             raise RuntimeError("Unverified question outcome")
         receipt = publish(question["number"], "hold", question["sha"], question["target"],
-                          version=question["version"], public_summary=outcome["public_summary"])
+                          version=question["version"], public_summary=outcome["public_summary"],
+                          verification_base=(question["base_ref"], question["base"]))
         with locked_state(path) as state:
+            if receipt is None:
+                state["slack_questions"][key] = {"status": "stale"}
+                break
             state["slack_questions"][key] = dict(status="done", accepted=outcome["accepted"], receipt=receipt)
         board.sync(states)
         break

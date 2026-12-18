@@ -167,7 +167,8 @@ def verified_fix(api, pr, msg, target, review=None):
         return False
 
 
-def legacy_event(pr, me, peer, kind, sha, target, previous, version, run, public_summary=None):
+def legacy_event(pr, me, peer, kind, sha, target, previous, version, run, public_summary=None,
+                 verification_base=None):
     n = pr["number"]
     response = kind in ANSWERS | {"fixed"}
     if (pr["author"] != (me if response else peer) or pr["is_cross_repo"] is not False
@@ -177,7 +178,7 @@ def legacy_event(pr, me, peer, kind, sha, target, previous, version, run, public
     if not response:
         query = """query($id:ID!){node(id:$id){... on PullRequestReview{
             id state updatedAt author{login} commit{oid}
-            pullRequest{number headRefOid repository{nameWithOwner}}}}}"""
+            pullRequest{number baseRefName baseRefOid headRefOid repository{nameWithOwner}}}}}"""
         result = json.loads(run(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"id={target}"], timeout=15))
         review = result["data"]["node"]
         pull = review["pullRequest"]
@@ -190,6 +191,9 @@ def legacy_event(pr, me, peer, kind, sha, target, previous, version, run, public
             raise RuntimeError("Unverified formal review")
         if version is not None and review["updatedAt"] != version:
             raise RuntimeError("Stale formal review")
+        if verification_base is not None and (not all(verification_base)
+                or (pull.get("baseRefName"), pull.get("baseRefOid")) != verification_base):
+            return None
         version = review["updatedAt"]
         return event(n, kind, sha, ref, previous, digest(version), public_summary=public_summary)
     feedback = legacy_targets(pr, peer).get(ref)
@@ -352,7 +356,7 @@ class Board:
                           and pr.get("head_owner") == "K0V4C"
                           and re.search(r"(?i)\brequired question\b", target.get("body", ""))):
                         questions.append(dict(number=n, target=target_id, version=target["updatedAt"],
-                                              sha=head, base=pr["base_sha"], message=digest(msg),
+                                              sha=head, base_ref=pr["base"], base=pr["base_sha"], message=digest(msg),
                                               answer=summary(msg)))
                     else:
                         hints.append(msg)

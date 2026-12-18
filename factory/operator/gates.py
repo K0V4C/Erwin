@@ -161,7 +161,10 @@ def snapshot(pr, writer):
 def feedback(pr, writer, responses=None, *, updated=None):
     """Keep answers bound to actual text, including edits to an existing GitHub ID."""
     items = {c.id: c for c in (*pr.comments, *pr.reviews)}
+    roots = {}
     for thread in pr.review_threads:
+        if thread.comments:
+            roots[thread.id] = thread.comments[0].database_id
         items.update((c.id, c) for c in thread.comments)
     pending, answers = {}, {}
     decision = active_review(pr, resolve_me_and_peer(writer)[1])
@@ -174,8 +177,6 @@ def feedback(pr, writer, responses=None, *, updated=None):
                 marked.setdefault(key, []).append(reply)
     inline = {thread.id: thread.comments for thread in inputs.review_threads}
     for target in reconcile_comment_targets(inputs, writer).targets:
-        if target.kind == "thread" and target.target_id not in threads:
-            continue
         question = items[target.latest_peer_comment_id]
         if getattr(question, "state", None) != "CHANGES_REQUESTED" and informational(question.body):
             continue
@@ -185,9 +186,11 @@ def feedback(pr, writer, responses=None, *, updated=None):
                     r"(?im)^\s*(?:\*\*)?(?:blocking|blocker|required edits?|must fix)\b", text):
                 continue
         key = target.target_id
-        context = [asdict(question), target.content_digest, threads.get(key)]
+        context = [asdict(question), target.content_digest, roots.get(key)]
         if updated is not None:
             updated[key] = (digest(context), question.last_edited_at or target.created_at)
+        if target.kind == "thread" and key not in threads:
+            continue
         if target.kind == "review" and (question.state == "DISMISSED" or
                 (question.state == "CHANGES_REQUESTED" and question != decision)):
             continue
