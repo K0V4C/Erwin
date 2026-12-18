@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:erwin/core/navigation/navigation.dart';
 import 'package:erwin/core/storage/storage.dart';
 import 'package:erwin/core/theme/app_theme.dart';
+import 'package:erwin/features/transactions/presentation/transaction_form.dart';
+import 'package:erwin/features/transactions/presentation/transactions_controller.dart';
+import 'package:erwin/features/transactions/presentation/transactions_screen.dart';
 import 'package:material_ui/material_ui.dart';
 
 class ErwinApp extends StatefulWidget {
@@ -43,11 +46,68 @@ class _ErwinAppState extends State<ErwinApp> {
     return StorageScope(
       storage: _effectiveStorage,
       child: MaterialApp(
+        key: ObjectKey(_effectiveStorage),
         title: 'Erwin',
         theme: AppTheme.light(),
         darkTheme: AppTheme.dark(),
-        home: const ErwinNavigationShell(),
+        home: Builder(
+          builder: (context) => _Workspace(StorageScope.of(context)),
+        ),
       ),
     );
   }
+}
+
+class _Workspace extends StatefulWidget {
+  const _Workspace(this.storage);
+  final AppStorage storage;
+  @override
+  State<_Workspace> createState() => _WorkspaceState();
+}
+
+class _WorkspaceState extends State<_Workspace> {
+  late final controller = TransactionsController(widget.storage);
+  @override
+  void initState() {
+    super.initState();
+    unawaited(controller.load());
+  }
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ErwinNavigationShell(
+    destinationBuilders: {
+      ErwinDestination.home: (_) => TransactionsScreen(controller),
+    },
+    // Queue informational feedback behind any active Undo or Retry.
+    onSearchPressed: () => ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Search across accounts, budgets, and holdings is ready to connect.',
+        ),
+      ),
+    ),
+    onQuickAddPressed: () {
+      if (controller.canWrite) {
+        unawaited(showTransactionForm(context, controller));
+        return;
+      }
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              controller.failed
+                  ? 'Retry loading transactions on Home.'
+                  : 'Please wait for transactions.',
+            ),
+          ),
+        );
+    },
+  );
 }
