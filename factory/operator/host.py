@@ -385,7 +385,7 @@ class OwnerHost:
         if (self.git("rev-parse", "HEAD", cwd=path) != expected
                 or self.git("status", "--porcelain", cwd=path)):
             raise WorkerFailed("worker checkout drift")
-        return results
+        return results, result.get("public_approvals", {})
 
     def cleanup(self, request, *, published_sha=None):
         if request["temporary"]:
@@ -419,7 +419,7 @@ class OwnerHost:
         ref = "refs/heads/" + pr.head_ref
         if actor != self.me or self.git("ls-remote", "--refs", "origin", ref).split() != [pr.head_sha, ref]:
             return False
-        return verified_push_event(self.api, ref, old, pr.head_sha, actor) is not None
+        return verified_push_event(self.api, ref, old, pr.head_sha, actor)
 
     def reviewed_bridge(self):
         return "--reviewed" in self.run(self.command("github", "merge-pr", "--help")).split()

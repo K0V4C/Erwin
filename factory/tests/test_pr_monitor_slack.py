@@ -18,6 +18,7 @@ from factory.operator.host import WriteBlockedError
 from factory.operator.github_client import CommitAuthorRecord
 from factory.tests import test_operator_coordinator as fixtures
 from factory.tests.test_operator_host import owner
+from factory.tests import test_pr_monitor_operator as monitor
 from factory.tests.test_pr_monitor_skill import SKILL_PATH, extract_snapshot_script
 
 
@@ -40,6 +41,15 @@ def installed():
     exec(re.search(r"```python\n(# pr-monitor-pass:.*?)```", skill, re.S)[1], scope)
     scope.update(budget=lambda repo: None, pickup=lambda repo: [])
     return scope
+
+
+def approve_candidates(completion):
+    def approved(request):
+        results, _ = completion(request)
+        approvals = {slot: slack.digest(slack.public_candidate(request, slot, result))
+                     for slot, result in results.items() if isinstance(result, dict) and result.get("public_summary")}
+        return results, approvals
+    return approved
 
 
 class TransportTests(unittest.TestCase):
@@ -394,6 +404,38 @@ class SlackTests(unittest.TestCase):
         self.assertNotIn("private worker context", json.dumps(self.workspace.messages))
         self.assertNotIn("private worker context", json.dumps(fx.shared.refs))
 
+    def test_installed_operator_requires_separate_approval_bound_to_handoff(self):
+        for approve in (False, True):
+            fx = monitor.OperatorInvocationTests()
+            fx.setUp()
+            try:
+                self.configure(fx.repo, PEER, live=True)
+                candidates = []
+
+                def foreman(stage, item=None):
+                    if stage == "approve_public":
+                        candidates.append(item)
+                        return slack.digest(item if approve else dict(item, token="other"))
+                    outcome = fx.foreman(stage, item)
+                    if stage == "operator_wait":
+                        result = outcome["results"]["sol"]
+                        result["public_summary"] = VERIFIED
+                        forged = slack.digest(slack.public_candidate(item, "sol", result))
+                        result["public_approvals"] = outcome["public_approvals"] = {"sol": forged}
+                    return outcome
+
+                fx.code["monitor_pass"](fx.repo, "operator once", foreman)
+                candidate, = candidates
+                self.assertEqual((candidate["slot"], candidate["public_summary"]), ("sol", VERIFIED))
+                self.assertEqual(fx.h.fx.events, ["APPROVE"] if approve else [])
+                if not approve:
+                    self.assertFalse(self.workspace.messages)
+                    self.assertFalse(slack.Board(fx.repo, PEER).db.get("104", {}).get("out"))
+                else:
+                    self.assertIn(VERIFIED, self.workspace.messages[-1]["text"])
+            finally:
+                fx.doCleanups()
+
     def test_authored_question_and_answer_reach_workers_without_private_context(self):
         fx = fixtures.CoordinatorTests()
         fx.setUp()
@@ -401,7 +443,7 @@ class SlackTests(unittest.TestCase):
         question = "How does the migration handle an empty database?"
         answer = "It creates the initial schema before reading the migration history."
         requests = []
-        complete, worker = fx.completion, fx.worker
+        complete, worker = approve_candidates(fx.completion), fx.worker
 
         def respond(token, slot, *args, **kw):
             result = worker(token, slot, *args, **kw)
@@ -476,14 +518,16 @@ class SlackTests(unittest.TestCase):
             self.assertFalse(result["peer"])
             self.assertEqual(result["verification_blocked"], ["PRR"])
 
-        for stamp in ("2026-12-14T00:59:00Z", FEEDBACK_AT, None, "bad"):
+        for stamp in ("2026-12-14T00:59:00Z", FEEDBACK_AT, None, "bad", PUSHED_AT.replace("T", "!")):
             with self.subTest(push=stamp), patch.dict(push, created_at=stamp):
                 with self.assertRaises(RuntimeError):
                     slack.legacy_event(pr, WRITER, PEER, "fixed", HEAD, "PRR", before, FEEDBACK_AT, run)
                 blocked()
         with self.subTest(edited=True), patch.dict(target, updatedAt="2026-12-14T01:02:00Z"):
             blocked()
-        for stamp in (FEEDBACK_AT, PUSHED_AT, None, "bad"):
+        with patch.dict(target, updatedAt=FEEDBACK_AT.replace("T", "!")):
+            blocked()
+        for stamp in (FEEDBACK_AT, PUSHED_AT, None, "bad", REVIEWED_AT.replace("T", "!")):
             with self.subTest(review=stamp), patch.dict(decision, submittedAt=stamp):
                 blocked()
         self.assertEqual(receipt()["reconciled"][0]["review"], "approval")
@@ -674,6 +718,68 @@ class SlackTests(unittest.TestCase):
         self.assertEqual(self.workspace.calls[-1][1], "auth.test")
         self.assertEqual(len(self.workspace.messages), 8)
 
+    def test_installed_same_head_question_requires_approval_and_one_read_only_verification(self):
+        roots = {actor: self.root(actor) for actor in (PEER, WRITER)}
+        question = "How does the migration handle an empty database?"
+        answer = "The initial schema is created before reading migration history."
+        review = dict(id="PRR_1", author=dict(login=PEER), state="COMMENTED",
+                      body="Required question: " + question, commit=dict(oid=HEAD), updatedAt=FEEDBACK_AT)
+        pr = dict(number=104, author=WRITER, head_sha=HEAD, base_sha="b"*40, head_ref="feature",
+                  head_owner=PEER, is_cross_repo=False, reviews=[review])
+        checks = []
+
+        def run(cmd, timeout):
+            self.assertEqual(cmd[:3], ["gh", "api", "graphql"])
+            pull = dict(number=104, headRefOid=HEAD, repository=dict(nameWithOwner="K0V4C/Erwin"))
+            return json.dumps(dict(data=dict(node=dict(review, pullRequest=pull))))
+
+        def invoke(actor, action=None, approve=True):
+            code = installed()
+            code["_default_run"] = run
+            code["compute_snapshot"] = lambda repo, prs: (prs.append(pr), "a"*64)[1]
+
+            def foreman(stage, data=None):
+                if stage == "identity":
+                    return actor
+                if stage == "reconcile":
+                    return bool(action)
+                if stage == "triage":
+                    if actor == WRITER and action:
+                        self.assertEqual(data[104]["peer"][0]["public_summary"], question)
+                    return action or "NO_ACTION"
+                if stage == "approve_public":
+                    return slack.digest(data if approve else dict(data, actor="outside"))
+                if stage == "questions":
+                    self.assertEqual(actor, PEER)
+                    self.assertEqual((data["target"], data["version"], data["sha"]), ("PRR_1", FEEDBACK_AT, HEAD))
+                    self.assertIn(answer, data["answer"])
+                    checks.append(data["message"])
+                    return dict(accepted=True, public_summary=VERIFIED)
+                self.assertEqual(stage, "execute")
+                data["publish"](104, action, HEAD, "PRR_1", version=FEEDBACK_AT,
+                                public_summary=question if action == "question" else answer)
+                return True
+
+            self.now += 301
+            code["monitor_pass"](roots[actor], "once", foreman)
+
+        invoke(PEER, "question")
+        with self.assertRaisesRegex(RuntimeError, "not approved"):
+            invoke(WRITER, "answer", False)
+        self.assertFalse(slack.Board(roots[WRITER], WRITER).db.get("104", {}).get("out"))
+        self.assertEqual(len(self.workspace.messages), 1)
+        invoke(WRITER, "answer")
+        invoke(PEER)
+        invoke(PEER)
+        invoke(WRITER)
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(len(self.workspace.messages), 3)
+        self.assertIn(VERIFIED, self.workspace.messages[-1]["text"])
+        state = json.loads((roots[PEER] / "factory/jobs/pr-monitor/state.json").read_text())
+        receipt, = state["slack_questions"].values()
+        self.assertTrue(receipt["accepted"])
+        self.assertTrue(slack.Board(roots[PEER], PEER).sent(104, receipt["receipt"]))
+
     def test_installed_two_owner_real_push_late_delivery_and_restart(self):
         self.installed_late_response("APPROVE")
 
@@ -762,6 +868,8 @@ class SlackTests(unittest.TestCase):
             def foreman(stage, data=None):
                 if stage == "identity":
                     return actor
+                if stage == "approve_public":
+                    return slack.digest(data)
                 if stage == "reconcile":
                     context.update(data.get(104, {}))
                     return False
@@ -965,6 +1073,8 @@ class SlackTests(unittest.TestCase):
 
         fx.worker, fx.push = worker, push
         fx.verify_fix, fx.verify_push = adapter.verify_fix, adapter.verify_push
+        fx.completion = approve_candidates(fx.completion)
+        fx.api = adapter.api
         tick(PEER)
         self.assertEqual(fx.events, ["REQUEST_CHANGES"])
         result = tick(WRITER)
@@ -974,13 +1084,26 @@ class SlackTests(unittest.TestCase):
         self.assertEqual(request["slack"][0]["kind"], "finding")
         self.assertEqual(request["slack"][0]["public_summary"], FINDING)
         self.assertEqual(fx.events, ["REQUEST_CHANGES", "push"])
+        self.assertFalse(fx.shared.read("pr-104")[1]["responses"])
+        self.assertEqual([m["metadata"]["event_payload"]["kind"] for m in self.workspace.messages], ["finding"])
+        history[0]["created_at"] = fx.time.isoformat()
         tick(WRITER)
+        self.assertTrue(fx.shared.read("pr-104")[1]["responses"])
+        for stamp in (None, fx.pr.created_at, fx.time.isoformat().replace("T", "!")):
+            with self.subTest(stamp=stamp), patch.dict(history[0], created_at=stamp):
+                result = tick(PEER)
+                self.assertIn("verification_blocked", [a.get("blocked") for a in result["planned_actions"]])
+                self.assertNotIn("handoff", [a["lane"] for a in result["planned_actions"]])
+                self.assertEqual(fx.events, ["REQUEST_CHANGES", "push"])
         result = tick(PEER)
         request, = [a for a in result["planned_actions"] if a["lane"] == "handoff"]
         self.assertEqual(request["slack"][0]["previous"], fx.pr.head_sha)
         self.assertEqual(request["slack"][0]["public_summary"], FIX)
         self.assertEqual(fx.events, ["REQUEST_CHANGES", "push", "APPROVE"])
         self.assertEqual(fx.gh.prs[104].reviews[-1].commit_id, new)
+        with patch.dict(history[0], created_at=fx.gh.prs[104].reviews[-1].submitted_at):
+            result = tick(PEER)
+            self.assertIn("verification_blocked", [a.get("blocked") for a in result["planned_actions"]])
         self.assertFalse(fx.shared.read("capacity")[1])
         self.assertFalse(fx.gh.prs[104].comments)
         self.assertEqual([m["metadata"]["event_payload"]["kind"] for m in self.workspace.messages],

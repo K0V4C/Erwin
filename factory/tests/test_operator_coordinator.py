@@ -139,9 +139,10 @@ class CoordinatorTests(unittest.TestCase):
 
     def completion(self, request):
         try:
-            return {slot: self.worker(request["token"], slot, model, request["skills"].get(slot),
+            results = {slot: self.worker(request["token"], slot, model, request["skills"].get(slot),
                                       path=Path(request["path"]), pin=request["pin"], targets=request["targets"])
                     for slot, model in request["slots"].items()}
+            return results, {}
         except TimeoutError as exc:
             raise WorkerFailed("verified failed exit") from exc
 

@@ -158,7 +158,7 @@ def snapshot(pr, writer):
     return digest([asdict(decision_inputs(pr, writer)), blocking_threads(pr, writer)])
 
 
-def feedback(pr, writer, responses=None):
+def feedback(pr, writer, responses=None, *, updated=None):
     """Keep answers bound to actual text, including edits to an existing GitHub ID."""
     items = {c.id: c for c in (*pr.comments, *pr.reviews)}
     for thread in pr.review_threads:
@@ -179,9 +179,6 @@ def feedback(pr, writer, responses=None):
         question = items[target.latest_peer_comment_id]
         if getattr(question, "state", None) != "CHANGES_REQUESTED" and informational(question.body):
             continue
-        if target.kind == "review" and (question.state == "DISMISSED" or
-                (question.state == "CHANGES_REQUESTED" and question != decision)):
-            continue
         if target.kind != "thread" and target.blocker_status == "none":
             text = strip_non_authoritative_markdown(question.body)
             if not re.search(
@@ -189,6 +186,11 @@ def feedback(pr, writer, responses=None):
                 continue
         key = target.target_id
         context = [asdict(question), target.content_digest, threads.get(key)]
+        if updated is not None:
+            updated[key] = (digest(context), question.last_edited_at or target.created_at)
+        if target.kind == "review" and (question.state == "DISMISSED" or
+                (question.state == "CHANGES_REQUESTED" and question != decision)):
+            continue
         if not target.answered:
             version = digest(context)
             receipt = (responses or {}).get(key)

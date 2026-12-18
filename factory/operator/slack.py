@@ -53,6 +53,12 @@ def validate_summary(text):
     return text
 
 
+def public_candidate(request, slot, result):
+    return dict(actor=request["actor"], number=request["number"], token=request["token"],
+                pin=request["pin"], slot=slot, targets=request["targets"], target=result.get("target"),
+                sha=result.get("sha", request["pin"][2]), public_summary=validate_summary(result["public_summary"]))
+
+
 def event(number, kind, sha, target, previous=None, version=None, answer=None, target_sha=None,
           public_summary=None):
     previous = sha if previous is None else previous
@@ -135,14 +141,28 @@ def formal_decision(review, head):
         r"remain disabled pending authorized human sign-off for .+\.", review.get("body", "").strip())
 
 
+def ordered_fix(updated, pushed, reviewed=None):
+    def instant(value):
+        if not isinstance(value, str) or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+                r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value):
+            raise ValueError("invalid timestamp")
+        return _feedback_time({"time": value}, "time")
+
+    try:
+        stamp = instant(pushed)
+        return instant(updated) < stamp and (reviewed is None or stamp < instant(reviewed))
+    except (RuntimeError, ValueError):
+        return False
+
+
 def verified_fix(api, pr, msg, target, review=None):
     try:
         push = verified_push_event(api, "refs/heads/" + pr["head_ref"], msg["previous"], msg["sha"], pr["author"])
         if not push:
             return False
-        pushed = _feedback_time(push, "created_at")
-        return (_feedback_time(target, "updatedAt") < pushed
-                and (review is None or pushed < _feedback_time(review, "submittedAt")))
+        return ordered_fix(target["updatedAt"], push["created_at"],
+                           None if review is None else review.get("submittedAt") or "")
     except (KeyError, TypeError, AttributeError, RuntimeError):
         return False
 
@@ -168,6 +188,8 @@ def legacy_event(pr, me, peer, kind, sha, target, previous, version, run, public
                 or pull["number"] != n or pull["headRefOid"] != sha
                 or pull["repository"]["nameWithOwner"] != "K0V4C/Erwin"):
             raise RuntimeError("Unverified formal review")
+        if version is not None and review["updatedAt"] != version:
+            raise RuntimeError("Stale formal review")
         version = review["updatedAt"]
         return event(n, kind, sha, ref, previous, digest(version), public_summary=public_summary)
     feedback = legacy_targets(pr, peer).get(ref)
@@ -298,7 +320,7 @@ class Board:
                 continue
             writer = pr["author"] == self.me
             refs = legacy_targets(pr, self.peer if writer else self.me)
-            hints, reconciled, blocked = [], [], set()
+            hints, reconciled, blocked, questions = [], [], set(), []
             reviewed = next((r for r in reversed(pr["reviews"])
                              if (r.get("author") or {}).get("login") == self.me
                              and (r.get("commit") or {}).get("oid") == head
@@ -325,10 +347,17 @@ class Board:
                                                review=reviewed["id"]))
                         if "public_summary" in msg:
                             reconciled[-1]["public_summary"] = msg["public_summary"]
+                    elif (msg["kind"] in ANSWERS - {"manual"} and target.get("state") == "COMMENTED"
+                          and feedback_commit(target) == head and not pr.get("draft") and not reviewed
+                          and pr.get("head_owner") == "K0V4C"
+                          and re.search(r"(?i)\brequired question\b", target.get("body", ""))):
+                        questions.append(dict(number=n, target=target_id, version=target["updatedAt"],
+                                              sha=head, base=pr["base_sha"], message=digest(msg),
+                                              answer=summary(msg)))
                     else:
                         hints.append(msg)
             row = self.db.get(str(n), {})
-            if hints or reconciled or blocked or row.get("sent") or row.get("out"):
+            if hints or questions or reconciled or blocked or row.get("sent") or row.get("out"):
                 answered, pending = set(), set()
                 if writer:
                     for source in ("receipts", "out"):
@@ -346,7 +375,7 @@ class Board:
                                 answered.add(target_id)
                             else:
                                 blocked.add(target_id)
-                context[n] = dict(peer=hints, reconciled=reconciled, answered=sorted(answered),
+                context[n] = dict(peer=hints, questions=questions, reconciled=reconciled, answered=sorted(answered),
                                   verification_blocked=sorted(blocked - answered),
                                   pending=sorted(pending - answered),
                                   sent=list(row.get("sent", {})), queued=list(row.get("out", {})))

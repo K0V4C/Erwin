@@ -406,8 +406,10 @@ class OperatorCoordinator:
                 self.flag(key, ["suspicious_comment"])
             else:
                 self.actions.append({"lane": "suspicious_comment", "target": key})
-        pending, answers = self.feedback(pr, record)
         common = dict(pin=gates.pin(pr), branch=pr.head_ref, owner=owner)
+        if self.live and owner != self.me and not self.ordered_responses(pr, record):
+            return item("defer", 3, blocked="verification_blocked", **common)
+        pending, answers = self.feedback(pr, record)
         eligible = gates.landing_candidate(pr, record, owner, identity)
         if eligible and not record.claim_sha and not getattr(self.effects, "supports_unclaimed_landing", False):
             if self.now() < record.deadline_at:
@@ -441,6 +443,32 @@ class OperatorCoordinator:
         ci = evaluate_ci_terminal_pass(pr.checks, pr.head_sha, pr.required_check_names)
         return item("review", 3, [ci.ci_green_at or pr.created_at, pr.created_at, number],
                     answers=answers if same else None, **common)
+
+    def ordered_responses(self, pr, record, review=None):
+        fixed = {k: r for k, r in (record.responses or {}).items()
+                 if r["kind"] == "fixed" and r["pin"] == gates.pin(pr)}
+        if not fixed:
+            return True
+        evidence = record.council_evidence or {}
+        if review is None and evidence.get("pin") == gates.pin(pr):
+            review = next((r for r in pr.reviews if r.id == evidence.get("review_id")
+                           and r.commit_id == pr.head_sha and normalize_owner(r.author) == self.me), None)
+            if not review:
+                return False
+        updated = {}
+        gates.feedback(pr, record.writer_owner, updated=updated)
+        try:
+            push = slack.verified_push_event(self.effects.api, "refs/heads/" + pr.head_ref,
+                                             next(iter(fixed.values()))["previous"], pr.head_sha, record.writer_owner)
+            return bool(push and all(r["previous"] == push["payload"]["before"]
+                                     and updated[k][0] == r["version"]
+                                     and slack.ordered_fix(updated[k][1], push["created_at"],
+                                                           None if review is None else review.submitted_at or "")
+                                     for k, r in fixed.items()))
+        except TickBudgetExhaustedError:
+            raise
+        except (KeyError, TypeError, RuntimeError, OSError, subprocess.SubprocessError):
+            return False
 
     def feedback(self, pr, record):
         # Only a verified writer effect can create a shared receipt. Chat alone never clears a target.
@@ -639,12 +667,19 @@ class OperatorCoordinator:
     def complete(self, intent):
         request = intent["request"]
         try:
-            self.results = self.effects.completion(request)
+            self.results, approvals = self.effects.completion(request)
         except WorkerFailed:
             self.finish(intent, "failed")
             raise
         # A verified exit is also proof of custody, even if publication must wait.
         self.journal.put("ack:" + intent["token"], True)
+        for slot, result in self.results.items():
+            if isinstance(result, dict) and result.get("public_summary") is not None:
+                candidate = slack.public_candidate(request, slot, result)
+                if not isinstance(approvals, dict) or approvals.get(slot) != gates.digest(candidate):
+                    self.actions.append(dict(lane="needs_human", token=intent["token"],
+                                             blocked="Public summary not approved"))
+                    return
         try:
             item = intent["item"]
             pr, _, record = self.refresh(item)
@@ -712,6 +747,8 @@ class OperatorCoordinator:
     def review(self, intent, item, pr, record):
         if record.writer_owner == self.me or not gates.green(pr):
             return
+        if not self.ordered_responses(pr, record):
+            raise Conflict("verification_blocked")
         panel(self.raw, pr, [])
         if "request" not in intent:
             self.require_budget()
@@ -1012,10 +1049,9 @@ class OperatorCoordinator:
                     pr = self.reads.get_pr_bundle(item["number"])
                     if pr.state == "OPEN" and pr.head_sha != item["pin"][2]:
                         if (pr.head_ref != item["branch"] or (self.identity(pr) or (None,))[0] != self.me
-                                or self.effects.verify_push(pr, item["pin"][2], self.me) is not True):
+                                or not self.confirm_fix(pr, item)):
                             self.actions.append(dict(lane="pending", token=token, target=lease["target"]))
                             return
-                        self.respond(pr, item, "fixed", item["pending"])
                 self.finish(intent, "done")
             elif not delivery:
                 pause = self.effects.pause_proof(token, intent["intake"])
@@ -1032,6 +1068,19 @@ class OperatorCoordinator:
                 self.finish(intent, "done")
         else:
             self.actions.append({"lane": "pending", "token": token, "target": lease["target"]})
+
+    def confirm_fix(self, pr, item, public_summary=None):
+        push = self.effects.verify_push(pr, item["pin"][2], self.me)
+        updated = {}
+        pending, _ = gates.feedback(pr, self.me, updated=updated)
+        targets = [k for k, version in item["pending"].items() if pending.get(k) == version]
+        if not push or any(not isinstance(push, dict) or not slack.ordered_fix(updated[k][1], push.get("created_at"))
+                           for k in targets):
+            self.actions.append(dict(lane="defer", number=pr.number, blocked="verification_blocked"))
+            return False
+        if targets:
+            self.respond(pr, item, "fixed", targets, public_summary=public_summary)
+        return True
 
     def respond(self, pr, item, kind, targets, answer=None, public_summary=None):
         identity = self.identity(pr)
@@ -1085,13 +1134,9 @@ class OperatorCoordinator:
             return False
         if kind == "push":
             if not (pr.head_sha == intent["sha"] and (self.identity(pr) or (None,))[0] == self.me
-                    and pr.commits and normalize_owner(pr.commits[-1].author_login) == self.me
-                    and self.effects.verify_push(pr, intent["pin"][2], self.me) is True):
+                    and pr.commits and normalize_owner(pr.commits[-1].author_login) == self.me):
                 return False
-            if self.board:
-                self.respond(pr, intent["item"], "fixed", intent["item"]["pending"],
-                             public_summary=intent.get("public_summary"))
-            return True
+            return self.confirm_fix(pr, intent["item"], intent.get("public_summary"))
         if kind == "slack":
             if gates.pin(pr) != intent["pin"]:
                 return True  # Never attach a historical answer to a replacement head.
@@ -1149,6 +1194,9 @@ class OperatorCoordinator:
         if not same_branch or gates.pin(pr) != intent["pin"]:
             return True
         if not data:
+            return False
+        if not self.ordered_responses(pr, SharedPrRecord(**data), matches[0]):
+            self.actions.append(dict(lane="defer", number=n, blocked="verification_blocked"))
             return False
         evidence = intent["evidence"]
         evidence["review_id"] = matches[0].id

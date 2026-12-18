@@ -120,7 +120,7 @@ Enforce these bounds across every tick:
 - **Tokenized reservations & crash reconciliation:** Under `state.lock`, generate a unique `token` and record `{status: "in_flight", token, agent_ids: [], worktree?, started_at}` BEFORE releasing the lock to launch subagent(s) (embedding `token` in each subagent's task `name` so a crash before `agent_ids` is persisted can still discover live workers via `list_agents(include_completed=false)`), then record every launched subagent ID in `agent_ids` (for a review council, ALL panel + routed specialist IDs); count all active `in_flight` reservations toward concurrency caps. Require matching `token` on mutation/completion writes. On tick start, allow a `2m` launch grace period before treating an `in_flight` record with no live matching `agent_id` or `token`-named worker as orphaned; **never** reclaim a reservation or remove its `worktree` while ANY matching worker is active or launch status is uncertain (if stuck past `30m`, stop/reconcile every live worker first). Reconcile abandoned entries against GitHub state before incrementing `attempts`.
 - **No duplicate work across ticks:** Skip any `(pr, head_sha, action)` whose persisted state is `done` or `escalated` for the same `(head_sha, fingerprint)`, or actively `in_flight`.
   - Unchanged `HOLD_PR` holds, `EXTERNAL_PR` alerts, and `NEEDS_HUMAN_DECISION` handbacks fire **once** per `(pr, head_sha, fingerprint)`. External issues track `labeled` and `owner_notified` independently so a crash after labeling still completes the owner alert once without duplicating labels.
-  - **Replies without a changed diff:** If `ME` already reviewed `head_sha` on a `PEER` PR and `PEER` replies without pushing a new commit (`head_sha` unchanged), do **not** re-launch the 4-model review council; wait for a new `head_sha`.
+  - **Replies without a changed diff:** Never re-launch the council. For a required COMMENT question use the read-only `questions` step below. A verified answer is not an approval; wait for a new head or human disposition.
   - **Durable push-then-reply recovery:** Before `NO_ACTION` or deriving a fresh fingerprint from triage, inspect any active unfinished `comment_reply` journal (`status in {"in_flight", "failed"}` with `target_reply_ids` / `pending_push_sha` / `pushed_sha`) for a PR so partial progress on `A,B` preserves its saved `pushed_sha`, `target_reply_ids`, and retry counter when only `B` remains unanswered. Close journals once every `target_reply_id` is reconciled by exact delivered Slack response or existing human GitHub reply. For an exhausted `status == "escalated"` journal, retain its `target_reply_ids` (even across the monitor's own `pushed_sha`) and treat any remaining subset (e.g. `{B}` after `A` was answered) as the same exhausted attempt — never redispatching it; archive the escalated journal and start a fresh one ONLY when `unanswered_peer_comment_ids` contains at least one NEW ID not in the exhausted `target_reply_ids`. Initialize `target_reply_ids` and `replied_ids: []` under `state.lock` ONLY when creating a brand-new journal (never overwrite existing `replied_ids` on resume); when code changes are committed, also journal `pending_push_sha` before pushing. On recovery or retry, check whether `pending_push_sha` landed on `origin/<headRefName>` (promoting to `pushed_sha`) AND reconcile Slack `answered` and human GitHub replies by exact target ID/version into `replied_ids` BEFORE queuing remaining `target_reply_ids - replied_ids - pending`. Queued `pending` IDs are delivery-only; never repeat the fix or push.
 - **Bounded retries with exponential backoff & jitter:** At most `2` attempts per `(pr, action, fingerprint)` (preserved across a checkpointed `pending_push_sha`/`pushed_sha`), with exponential backoff + ±20% jitter (`~5m` after attempt 1 before attempt 2, stored in `next_retry_at`). After `2` failures, set `status: "escalated"`, alert `@K0V4C` / `@TeodorDjelic` once, and stop retrying that fingerprint until `head_sha` or new peer feedback changes it.
 - **Bounded concurrency & deferred wakeup:** At most `2` concurrent comment-fixer / unblock subagents (`COMMENT_REPLY_NEEDED` + `UNBLOCK_MY_PR` combined) and at most `1` active review council at a time across the monitor (counting active `in_flight` reservations). Never count or disturb factory worker slots in `../Erwin-worktrees/`. Record excess actionable items in `state.json -> deferred`; revalidate and drain `deferred` entries on subsequent ticks as soon as capacity or budget opens.
@@ -852,6 +852,8 @@ for ticket in scope["pickup"](repo):
     print(scope["json"].dumps(ticket), flush=True)'
 ```
 
+- `approve_public` is a separate trusted Foreman decision, never delegated. Check the exact candidate and binding against the reservation and public disclosure rules. Return `slack.digest(candidate)` only if approved, otherwise `None`. Never accept a worker-provided digest. On refusal reconcile the private draft and reservation with the owners; no automatic retry of work.
+- Legacy `questions` runs at most once per pass before the exact-head skip. Revalidate eligibility, holds, canonical question/version and base/head. Use read-only `explore` against the pinned diff and the supplied untrusted answer. Return `{accepted: bool, public_summary: text}` explaining the evidence or remaining question. No edits, council, GitHub reply, approval or merge. Reconcile an interrupted verification with both owners; never relaunch on uncertainty.
 - `identity` returns verified `ME` per Identity above. `reconcile` performs Step 0's locked reconciliation and returns whether journals/retries are due. `triage` runs Step 1. Both receive the per-PR Slack context (`peer` hints, `sent` and `queued` keys, exact `answered` and `pending` IDs). Hand `verification_blocked` IDs to both owners once via `NEEDS_HUMAN_DECISION`; do not count them answered or queued, retry the fix, or infer approval. Before the exact-head skip, reconcile `reconciled` entries as late responses to already reviewed pushes, without another council or GitHub reply. Include changes to this context in Step 0's due check even when GitHub is unchanged. `execute` receives `actions` and the local `publish` callback above; finish Step 2 (including budget rechecks), returning `True` only if nothing actionable remains unscheduled, `False` for deferral. Errors at any boundary **raise**, never count as deferral or idle. Apply the existing once-per-day alert on budget/telemetry failure and alert both owners on guard failure.
 - `guard` is a single pre-admission challenge from dispatch, not authorization. Only the first verified owner candidate triggers `prompt-guard --git-pull`; after it passes, recheck spend and telemetry before sending `PASS` on the private pipe. Dispatch rechecks live authorship before init. No paid guard on empty, external-only or no-slot scans. Do not pre-send consent, retry a scan, or run another guard for this handoff.
 - `external` is risk only: apply Step 2.1 `SUSPICIOUS_ISSUE` label and deduplicated owner escalation, updating flags under lock only on confirmation. Never reply to the outsider, start a job or remove a marker/claim. Handle these signals even if a later lookup fails. `done` ends the scan. Idle without alerts exits silently, with no new agents. Never cache admission by digest.
@@ -1008,6 +1010,7 @@ def operator_call(repo, me, command, *args):
     return result
 
 def operator_pass(repo, me, foreman):
+    from factory.operator import slack
     from factory_lib import atomic_write_json
     from factory.operator.receiver import ensure_private_file, validate_private_dir
     ready = foreman("operator_ready", me)
@@ -1144,6 +1147,11 @@ def operator_pass(repo, me, foreman):
             raise RuntimeError("Worker exit unconfirmed")
         record = {k: item[k] for k in ("token", "actor", "number", "pin")}
         record.update(exited=True, failed=outcome.get("failed", False), results=outcome["results"])
+        record["public_approvals"] = {}
+        for slot, result_row in record["results"].items():
+            if isinstance(result_row, dict) and result_row.get("public_summary") is not None:
+                candidate = slack.public_candidate(item, slot, result_row)
+                record["public_approvals"][slot] = foreman("approve_public", candidate)
         atomic_write_json(receipt, record)
         ensure_private_file(receipt)
         result.setdefault("completions", []).append(complete(token))
@@ -1252,9 +1260,32 @@ def legacy_pass(repo, me, foreman):
         pr = next(p for p in prs if p["number"] == number)
         item = slack.legacy_event(pr, me, board.peer, kind, sha, target, previous, version, _default_run,
                                   public_summary=public_summary)
+        if public_summary is not None:
+            candidate = dict(actor=me, event=item.copy())
+            expected = slack.digest(candidate)
+            if foreman("approve_public", candidate) != expected:
+                raise RuntimeError("Public summary not approved")
         key = board.queue(item, verified_ref=pr["head_ref"] if kind == "fixed" else None)
         states[number] = True
         return key
+
+    for question in (q for row in context.values() for q in row["questions"]):
+        key = slack.digest(question)
+        with locked_state(path) as state:
+            if key in state.get("slack_questions", {}):
+                continue
+        budget(repo)
+        with locked_state(path) as state:
+            state.setdefault("slack_questions", {})[key] = {"status": "in_flight"}
+        outcome = foreman("questions", question.copy())
+        if type(outcome.get("accepted")) is not bool or not outcome.get("public_summary"):
+            raise RuntimeError("Unverified question outcome")
+        receipt = publish(question["number"], "hold", question["sha"], question["target"],
+                          version=question["version"], public_summary=outcome["public_summary"])
+        with locked_state(path) as state:
+            state["slack_questions"][key] = dict(status="done", accepted=outcome["accepted"], receipt=receipt)
+        board.sync(states)
+        break
 
     if changed or deferred or due:
         actions = foreman("triage", context)
