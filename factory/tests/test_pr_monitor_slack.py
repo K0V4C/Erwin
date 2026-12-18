@@ -24,6 +24,12 @@ from factory.tests.test_pr_monitor_skill import SKILL_PATH, extract_snapshot_scr
 PEER, WRITER = "K0V4C", "TeodorDjelic"
 BOTS = {PEER: dict(bot="B1", app="A1", user="U1"), WRITER: dict(bot="B2", app="A2", user="U2")}
 HEAD = "a" * 40
+FEEDBACK_AT = "2026-12-14T01:00:00Z"
+PUSHED_AT = "2026-12-14T01:00:30Z"
+REVIEWED_AT = "2026-12-14T01:01:00Z"
+FINDING = "The migration fails when the database is empty."
+FIX = "The migration now handles an empty database. A regression test covers the first launch."
+VERIFIED = "Verified the empty database migration and regression test on the new commit."
 WebAPI = slack.WebAPI
 
 
@@ -388,14 +394,108 @@ class SlackTests(unittest.TestCase):
         self.assertNotIn("private worker context", json.dumps(self.workspace.messages))
         self.assertNotIn("private worker context", json.dumps(fx.shared.refs))
 
+    def test_authored_question_and_answer_reach_workers_without_private_context(self):
+        fx = fixtures.CoordinatorTests()
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        question = "How does the migration handle an empty database?"
+        answer = "It creates the initial schema before reading the migration history."
+        requests = []
+        complete, worker = fx.completion, fx.worker
+
+        def respond(token, slot, *args, **kw):
+            result = worker(token, slot, *args, **kw)
+            if slot == "sol":
+                result.update(question="Explain the migration order.", public_summary=question)
+            if slot == "rework":
+                result.update(answer="private implementation details", public_summary=answer)
+            return result
+
+        fx.worker = respond
+        fx.completion = lambda request: (requests.append(request), complete(request))[1]
+        for actor in (PEER, WRITER, PEER):
+            self.configure(fx.root, actor, live=True)
+            self.now += 301
+            fx.time += timedelta(seconds=30)
+            fx.coordinator(actor).tick(freed=True)
+        self.assertIn(question, json.dumps(requests[1]["slack"]))
+        self.assertIn("questions", requests[-1]["slots"])
+        self.assertIn(answer, requests[-1]["slack"][0]["answer"])
+        self.assertEqual(fx.events, ["COMMENT", "APPROVE"])
+        self.assertFalse(fx.gh.prs[104].comments)
+        self.assertNotIn("private implementation details", json.dumps(self.workspace.messages))
+        for message, text in zip(self.workspace.messages, (question, answer)):
+            self.assertIn(text, message["text"])
+            self.assertNotIn(text, json.dumps(message["metadata"]))
+            self.assertNotIn(text, json.dumps(fx.shared.refs))
+
+    def test_public_summary_rejects_private_content_and_tampered_or_outside_messages(self):
+        board = slack.Board(self.root(PEER), PEER)
+        for text in ("```code```", "Token: abc123", "xoxb-123-456", "ghp_0123456789", "Bearer abcdef",
+                     "password is abc", "data\ntraceback", '{"raw":"payload"}', "a"*241, "@here",
+                     "https://example.org", "C:\\private\\log", "def migrate():", "SELECT * FROM users"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                board.queue(slack.event(104, "finding", HEAD, slack.digest("review"), public_summary=text))
+        self.assertEqual(board.status()["queued"], 0)
+        item = slack.event(104, "finding", HEAD, slack.digest("review"), public_summary=FINDING)
+        board.queue(item)
+        board.sync({104: True})
+        sent = self.workspace.messages.pop()
+        self.workspace.messages.extend([dict(sent, text=sent["text"].replace(FINDING, FIX)),
+                                        dict(sent, user="U3", ts="1001.000000")])
+        reader = slack.Board(self.root(WRITER), WRITER)
+        reader.sync({104: True})
+        self.assertFalse(reader.context(104, HEAD))
+
+    def test_fixed_requires_feedback_before_push_and_review_after_push(self):
+        before = "b"*40
+        target = dict(id="PRR", author=dict(login=PEER), state="CHANGES_REQUESTED",
+                      commit=dict(oid=before), updatedAt=FEEDBACK_AT)
+        decision = dict(id="approval", author=dict(login=PEER), state="APPROVED",
+                        commit=dict(oid=HEAD), submittedAt=REVIEWED_AT, updatedAt=REVIEWED_AT)
+        pr = dict(number=104, author=WRITER, head_sha=HEAD, head_owner=PEER, head_ref="feature",
+                  is_cross_repo=False, reviews=[target, decision])
+        push = dict(type="PushEvent", actor=dict(login=WRITER), repo=dict(name="K0V4C/Erwin"),
+                    created_at=PUSHED_AT, payload=dict(ref="refs/heads/feature", before=before, head=HEAD))
+        board = slack.Board(self.root(PEER), PEER)
+
+        def run(cmd, timeout):
+            if cmd[-1].endswith("pulls/104"):
+                return json.dumps(dict(number=104, state="open", head=dict(sha=HEAD, ref="feature",
+                                       repo=dict(full_name="K0V4C/Erwin"))))
+            return json.dumps([push])
+
+        def receipt():
+            msg = slack.event(104, "fixed", HEAD, slack.digest("PRR"), before, slack.digest(target["updatedAt"]))
+            board.db.put("104", {"in": {slack.digest(msg): msg}})
+            return board.legacy_context([pr], run)[104]
+
+        def blocked():
+            result = receipt()
+            self.assertFalse(result["reconciled"])
+            self.assertFalse(result["peer"])
+            self.assertEqual(result["verification_blocked"], ["PRR"])
+
+        for stamp in ("2026-12-14T00:59:00Z", FEEDBACK_AT, None, "bad"):
+            with self.subTest(push=stamp), patch.dict(push, created_at=stamp):
+                with self.assertRaises(RuntimeError):
+                    slack.legacy_event(pr, WRITER, PEER, "fixed", HEAD, "PRR", before, FEEDBACK_AT, run)
+                blocked()
+        with self.subTest(edited=True), patch.dict(target, updatedAt="2026-12-14T01:02:00Z"):
+            blocked()
+        for stamp in (FEEDBACK_AT, PUSHED_AT, None, "bad"):
+            with self.subTest(review=stamp), patch.dict(decision, submittedAt=stamp):
+                blocked()
+        self.assertEqual(receipt()["reconciled"][0]["review"], "approval")
+
     def test_legacy_feedback_original_commit_survives_intervening_push(self):
         before, after = "b"*40, "c"*40
         review = dict(id="PRR", author=dict(login=PEER), state="CHANGES_REQUESTED",
-                      commit=dict(oid=HEAD), updatedAt="time")
-        inline = dict(databaseId=201, author=dict(login=PEER), originalCommit=dict(oid=HEAD), updatedAt="time")
+                      commit=dict(oid=HEAD), updatedAt=FEEDBACK_AT)
+        inline = dict(databaseId=201, author=dict(login=PEER), originalCommit=dict(oid=HEAD), updatedAt=FEEDBACK_AT)
         pr = dict(number=104, author=WRITER, head_sha=before, head_owner=PEER, head_ref="feature",
                   is_cross_repo=False, reviews=[review], reviewThreads=[dict(comments=[inline])])
-        push = dict(type="PushEvent", actor=dict(login=WRITER), repo=dict(name="K0V4C/Erwin"),
+        push = dict(type="PushEvent", actor=dict(login=WRITER), repo=dict(name="K0V4C/Erwin"), created_at=PUSHED_AT,
                     payload=dict(ref="refs/heads/feature", before=before, head=after))
         board = slack.Board(self.root(PEER), PEER)
 
@@ -408,7 +508,7 @@ class SlackTests(unittest.TestCase):
         for target in ("PRR", "201"):
             for kind, sha, previous in (("local", before, None), ("fixed", after, before)):
                 with self.subTest(target=target, kind=kind):
-                    msg = slack.legacy_event(pr, WRITER, PEER, kind, sha, target, previous, "time", run)
+                    msg = slack.legacy_event(pr, WRITER, PEER, kind, sha, target, previous, FEEDBACK_AT, run)
                     self.assertEqual((msg["target_sha"], msg["previous"], msg["sha"]), (HEAD, before, sha))
                     self.assertFalse(slack.matches_target(dict(msg, target_sha=before),
                                                          review if target == "PRR" else inline))
@@ -417,30 +517,36 @@ class SlackTests(unittest.TestCase):
                     self.assertEqual(board.legacy_context([current], run)[104]["peer"], [msg])
                     if kind == "fixed":
                         with patch.dict(push["payload"], before=HEAD):
-                            self.assertFalse(board.legacy_context([current], run))
+                            result = board.legacy_context([current], run)[104]
+                            self.assertFalse(result["peer"] or result["reconciled"])
+                            self.assertEqual(result["verification_blocked"], [target])
         del inline["originalCommit"]
         with self.assertRaises(RuntimeError):
-            slack.legacy_event(pr, WRITER, PEER, "local", before, "201", None, "time", run)
+            slack.legacy_event(pr, WRITER, PEER, "local", before, "201", None, FEEDBACK_AT, run)
 
     def test_legacy_rejects_unrelated_wrong_version_or_previous_sha_and_reconciles_inline(self):
         board = slack.Board(self.root(PEER), PEER)
-        version = slack.digest("time")
+        version = slack.digest(FEEDBACK_AT)
         target = slack.digest("PRR")
         previous = "b"*40
         valid = slack.event(104, "fixed", HEAD, target, previous, version)
         row = dict(number=104, author=WRITER, head_ref="feature", head_sha=HEAD, is_cross_repo=False, reviews=[
             dict(id="PRR", author=dict(login=PEER), commit=dict(oid=previous), state="CHANGES_REQUESTED",
-                 updatedAt="time")], comments=[], reviewThreads=[])
+                 updatedAt=FEEDBACK_AT)], comments=[], reviewThreads=[])
         bad = [dict(valid, previous="c"*40), dict(valid, version="d"*64), dict(valid, target="e"*64)]
         board.db.put("104", {"in": {slack.digest(m): m for m in [valid, *bad]}})
-        self.assertFalse(board.legacy_context([row]))
-        push = dict(type="PushEvent", actor=dict(login=WRITER), repo=dict(name="K0V4C/Erwin"),
+        unavailable = board.legacy_context([row])[104]
+        self.assertFalse(unavailable["peer"] or unavailable["reconciled"])
+        self.assertEqual(unavailable["verification_blocked"], ["PRR"])
+        push = dict(type="PushEvent", actor=dict(login=WRITER), repo=dict(name="K0V4C/Erwin"), created_at=PUSHED_AT,
                     payload=dict(ref="refs/heads/feature", before=previous, head=HEAD))
         run = lambda cmd, timeout: json.dumps([push])
         with patch.dict(push["payload"], before="c"*40):
-            self.assertFalse(board.legacy_context([row], run))
+            mismatch = board.legacy_context([row], run)[104]
+            self.assertFalse(mismatch["peer"] or mismatch["reconciled"])
+            self.assertEqual(mismatch["verification_blocked"], ["PRR"])
         self.assertEqual(board.legacy_context([row], run)[104]["peer"], [valid])
-        inline = dict(databaseId=201, author=dict(login=WRITER), updatedAt="time", originalCommit=dict(oid=previous))
+        inline = dict(databaseId=201, author=dict(login=WRITER), updatedAt=FEEDBACK_AT, originalCommit=dict(oid=previous))
         row.update(author=PEER, reviewThreads=[dict(comments=[inline])])
         msg = slack.event(104, "fixed", HEAD, slack.digest("201"), previous, version)
         key = board.queue(msg)
@@ -574,7 +680,10 @@ class SlackTests(unittest.TestCase):
     def test_installed_late_fix_after_human_gate_comment(self):
         self.installed_late_response("COMMENT")
 
-    def installed_late_response(self, disposition):
+    def test_installed_outage_outlasts_github_event_retention(self):
+        self.installed_late_response("APPROVE", expired=True)
+
+    def installed_late_response(self, disposition, expired=False):
         fx = fixtures.CoordinatorTests()
         fx.setUp()
         self.addCleanup(fx.doCleanups)
@@ -591,6 +700,7 @@ class SlackTests(unittest.TestCase):
         checkout = fx.root / "fix"
         git(fx.root, "worktree", "add", "--detach", str(checkout), pr.head_sha)
         reviews, pushes, councils = [], [], []
+        aged_out = False
         green = {pr.head_sha}
 
         def head():
@@ -604,8 +714,12 @@ class SlackTests(unittest.TestCase):
                          "COMMENT": "COMMENTED"}[payload["event"]]
                 reviews.append(dict(id=f"PRR_{len(reviews)}", author=dict(login=PEER), state=state,
                                     body=payload["body"], commit=dict(oid=head()),
-                                    updatedAt=f"2026-12-14T01:0{len(reviews)}:00Z"))
+                                    submittedAt=REVIEWED_AT if reviews else FEEDBACK_AT,
+                                    updatedAt=REVIEWED_AT if reviews else FEEDBACK_AT))
                 return {}
+            if aged_out and path.startswith("events?"):
+                self.assertIn(path[-1], "123")
+                return [dict(type="WatchEvent")] * 100
             if path == "events?per_page=100&page=1":
                 return pushes
             self.assertEqual(path, "pulls/104")
@@ -674,9 +788,15 @@ class SlackTests(unittest.TestCase):
                     elif fixed:
                         event, body, kind = "APPROVE", "Approved", "approved"
                     adapter.submit_pr_review(104, event, body, current)
-                    publish(104, kind, current, reviews[-1]["id"])
+                    if expired:
+                        publish(104, kind, current, reviews[-1]["id"])
+                    else:
+                        publish(104, kind, current, reviews[-1]["id"], public_summary=VERIFIED if fixed else FINDING)
                 else:
-                    self.assertEqual(context["peer"], [dict(review="PRR_0", kind="finding", sha=current)])
+                    hint = dict(review="PRR_0", kind="finding", sha=current)
+                    if not expired:
+                        hint.update(public_summary=FINDING)
+                    self.assertEqual(context["peer"], [hint])
                     (checkout / "factory/operator/coordinator.py").write_text("enabled = True\n")
                     git(checkout, "commit", "-am", "Enable fixture")
                     new = git(checkout, "rev-parse", "HEAD")
@@ -684,12 +804,15 @@ class SlackTests(unittest.TestCase):
                     adapter.push(checkout, pr.head_ref, new, expected=current)
                     git(root, "fetch", "origin", pr.head_ref)
                     pushes.append(dict(type="PushEvent", actor=dict(login=actor), repo=dict(name="K0V4C/Erwin"),
+                                       created_at=PUSHED_AT,
                                        payload=dict(ref="refs/heads/" + pr.head_ref, before=current, head=head())))
                     observed = replace(pr, head_sha=head(), commits=pr.commits + (CommitAuthorRecord(new, actor, actor),))
                     self.assertTrue(adapter.verify_push(observed, current, actor))
                     with patch.dict(pushes[0]["actor"], login="outside"), self.assertRaises(RuntimeError):
-                        publish(104, "fixed", new, "PRR_0", current, version=reviews[0]["updatedAt"])
-                    publish(104, "fixed", new, "PRR_0", current, version=reviews[0]["updatedAt"])
+                        publish(104, "fixed", new, "PRR_0", current, version=reviews[0]["updatedAt"],
+                                public_summary=None if expired else FIX)
+                    publish(104, "fixed", new, "PRR_0", current, version=reviews[0]["updatedAt"],
+                            public_summary=None if expired else FIX)
                 return True
 
             code["_default_run"] = run
@@ -709,23 +832,46 @@ class SlackTests(unittest.TestCase):
         run_pass(PEER)
         self.assertEqual([r["state"] for r in reviews],
                          ["CHANGES_REQUESTED", "APPROVED" if disposition == "APPROVE" else "COMMENTED"])
-        self.assertEqual(run_pass(WRITER)["answered"], ["PRR_0"])
+        aged_out = expired
+        delivered = run_pass(WRITER)
+        self.assertEqual(delivered["answered"], ["PRR_0"])
+        self.assertFalse(delivered["pending"])
+        if expired:
+            self.assertEqual(run_pass(WRITER)["answered"], ["PRR_0"])
+            local = slack.Board(roots[WRITER], WRITER)
+            changed = dict(number=104, author=WRITER, head_sha=new, head_ref="renamed", reviews=reviews,
+                           is_cross_repo=False)
+            self.assertFalse(local.legacy_context([changed])[104]["answered"])
+            with patch.dict(reviews[0], updatedAt=REVIEWED_AT):
+                self.assertFalse(local.legacy_context([dict(changed, head_ref=pr.head_ref)])[104]["answered"])
+            result = run_pass(PEER)
+            self.assertFalse(result["peer"])
+            self.assertFalse(result["reconciled"])
+            self.assertFalse(result["pending"])
+            self.assertEqual(result["verification_blocked"], ["PRR_0"])
+            self.assertEqual(councils, [pr.head_sha, new])
+            self.assertEqual(len(pushes), 1)
+            self.assertEqual(len(self.workspace.messages), 3)
+            return
         with patch.dict(pushes[0]["actor"], login="outside"):
             unverified = run_pass(PEER)
             self.assertFalse(unverified["reconciled"])
             self.assertFalse(unverified["peer"])
         late = run_pass(PEER)
-        response = self.workspace.messages[-1]["metadata"]["event_payload"]
+        self.assertIn(FIX, self.workspace.messages[-1]["text"])
+        response = slack.event(104, "fixed", new, slack.digest("PRR_0"), pr.head_sha,
+                               slack.digest(reviews[0]["updatedAt"]), public_summary=FIX)
         self.assertEqual(late["reconciled"], [dict(message=slack.digest(response), target="PRR_0",
                                                    version=slack.digest(reviews[0]["updatedAt"]),
-                                                   previous=pr.head_sha, sha=new, review="PRR_1")])
+                                                   previous=pr.head_sha, sha=new, review="PRR_1", public_summary=FIX)])
         self.assertFalse(late["peer"])
         if disposition == "COMMENT":
             for body in ("Thanks", reviews[-1]["body"].replace(new, pr.head_sha)):
                 with patch.dict(reviews[-1], body=body):
                     self.assertEqual(run_pass(PEER)["reconciled"], [])
-        self.assertEqual(response, slack.event(104, "fixed", new, slack.digest("PRR_0"), pr.head_sha,
-                                               slack.digest(reviews[0]["updatedAt"])))
+        payload = self.workspace.messages[-1]["metadata"]["event_payload"]
+        self.assertEqual(payload, dict(slack.event(104, "fixed", new, slack.digest("PRR_0"), pr.head_sha,
+                                                  slack.digest(reviews[0]["updatedAt"])), summary_hash=slack.digest(FIX)))
         run_pass(WRITER)
         run_pass(PEER)
         self.assertEqual(councils, [pr.head_sha, new])
@@ -789,11 +935,14 @@ class SlackTests(unittest.TestCase):
                 self.assertEqual(kw["path"], checkout)
                 (checkout / "factory/operator/coordinator.py").write_text("enabled = True\n")
                 fixtures.git(checkout, "commit", "-am", "Enable fixture")
-                return {"sha": fixtures.git(checkout, "rev-parse", "HEAD")}
+                return {"sha": fixtures.git(checkout, "rev-parse", "HEAD"), "public_summary": FIX}
             result = original(token, slot, model, skill, **kw)
             if slot == "sol" and kw["pin"][2] == fx.pr.head_sha:
-                result.update(verdict="FAIL", edits=[dict(location="private.py:2", impact="private context",
+                result.update(verdict="FAIL", public_summary=FINDING,
+                              edits=[dict(location="private.py:2", impact="private context",
                                                           fix="sensitive fix")])
+            elif slot == "sol":
+                result.update(public_summary=VERIFIED)
             return result
 
         def push(route, branch, sha, expected):
@@ -823,11 +972,13 @@ class SlackTests(unittest.TestCase):
         self.assertNotEqual(new, fx.pr.head_sha)
         request, = [a for a in result["planned_actions"] if a["lane"] == "handoff"]
         self.assertEqual(request["slack"][0]["kind"], "finding")
+        self.assertEqual(request["slack"][0]["public_summary"], FINDING)
         self.assertEqual(fx.events, ["REQUEST_CHANGES", "push"])
         tick(WRITER)
         result = tick(PEER)
         request, = [a for a in result["planned_actions"] if a["lane"] == "handoff"]
         self.assertEqual(request["slack"][0]["previous"], fx.pr.head_sha)
+        self.assertEqual(request["slack"][0]["public_summary"], FIX)
         self.assertEqual(fx.events, ["REQUEST_CHANGES", "push", "APPROVE"])
         self.assertEqual(fx.gh.prs[104].reviews[-1].commit_id, new)
         self.assertFalse(fx.shared.read("capacity")[1])
@@ -836,3 +987,6 @@ class SlackTests(unittest.TestCase):
                          ["finding", "fixed", "approved"])
         self.assertNotIn("private", json.dumps(self.workspace.messages))
         self.assertNotIn("sensitive", json.dumps(self.workspace.messages))
+        for message, text in zip(self.workspace.messages, (FINDING, FIX, VERIFIED)):
+            self.assertIn(text, message["text"])
+            self.assertNotIn(text, json.dumps(message["metadata"]))

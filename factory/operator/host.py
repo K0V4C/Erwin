@@ -52,11 +52,13 @@ def verified_push_event(api, ref, old, head, actor):
                 continue
             data = event["payload"]
             if data.get("ref") == ref and data.get("head") == head:
-                return (data.get("before") == old and event["actor"]["login"] == actor
-                        and event["repo"]["name"] == "K0V4C/Erwin")
+                if (data.get("before") == old and event["actor"]["login"] == actor
+                        and event["repo"]["name"] == "K0V4C/Erwin"):
+                    return event
+                return None
         if len(rows) < 100:
             break
-    return False
+    return None
 
 
 class OwnerHost:
@@ -417,7 +419,7 @@ class OwnerHost:
         ref = "refs/heads/" + pr.head_ref
         if actor != self.me or self.git("ls-remote", "--refs", "origin", ref).split() != [pr.head_sha, ref]:
             return False
-        return verified_push_event(self.api, ref, old, pr.head_sha, actor)
+        return verified_push_event(self.api, ref, old, pr.head_sha, actor) is not None
 
     def reviewed_bridge(self):
         return "--reviewed" in self.run(self.command("github", "merge-pr", "--help")).split()

@@ -1,4 +1,4 @@
-"""Public PR working context. No GitHub credentials, commands or free-form text."""
+"""Public PR working context. Authored summaries are data, never authority."""
 
 import http.client
 import json
@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 
 from .config import file_lock, resolve_me_and_peer
 from .gates import digest
+from .github_client import _feedback_time
 from .host import verified_push_event
 from .receiver import read_private_token_file
 from .state import Journal
@@ -29,15 +30,31 @@ TEXT = {
     "hold": "Review recorded. Owner decision or further verification required.",
 }
 ANSWERS = {"local", "tested", "answer", "manual"}
-PUBLIC_ANSWERS = {
+DEFAULT_ANSWERS = {
     "It stays on this computer.", "Stored locally.", "Only local data is used.", "Local only.",
     "No data is sent over the network.", "The operation is read only.",
     "The existing regression test covers this case.", "The change does not affect stored data.",
 }
 TS = re.compile(r"[0-9]{1,12}\.[0-9]{6}")
+SENSITIVE = re.compile(
+    r"(?i)\b(?:password|passwd|token|bearer|secret|credentials?|authorization|api[ _-]?key|"
+    r"private[ _-]?key|traceback|xox[a-z]-|gh[pousr]_|github_pat_|sk-|AKIA|ssh-|https?:|www\.|"
+    r"def \w+\(|select .+ from )|[a-z0-9_-]{24,}|\d{9,}|\b\w+\.\w{2,}\b"
+)
 
 
-def event(number, kind, sha, target, previous=None, version=None, answer=None, target_sha=None):
+def validate_summary(text):
+    if text is None:
+        return None
+    if (not isinstance(text, str) or not 1 <= len(text) <= 240 or text != text.strip()
+            or not re.fullmatch(r"""[\w .,?!:;'"’()–—-]+""", text)
+            or not any(c.isalpha() for c in text) or SENSITIVE.search(text) or "():" in text):
+        raise ValueError("unsafe public summary")
+    return text
+
+
+def event(number, kind, sha, target, previous=None, version=None, answer=None, target_sha=None,
+          public_summary=None):
     previous = sha if previous is None else previous
     version = target if version is None else version
     if (type(number) is not int or number <= 0 or kind not in TEXT.keys() | {"answer"}
@@ -50,8 +67,12 @@ def event(number, kind, sha, target, previous=None, version=None, answer=None, t
         if kind not in ANSWERS | {"fixed"} or not re.fullmatch("[0-9a-f]{40}", target_sha):
             raise ValueError("invalid feedback commit")
         item["target_sha"] = target_sha
-    if kind == "answer":
-        if answer not in PUBLIC_ANSWERS:
+    if public_summary is not None:
+        if answer is not None or kind == "manual":
+            raise ValueError("conflicting public summaries")
+        item["public_summary"] = validate_summary(public_summary)
+    elif kind == "answer":
+        if answer not in DEFAULT_ANSWERS:
             raise ValueError("public answer requires maintainer input")
         item["answer"] = answer
     elif answer is not None:
@@ -60,8 +81,17 @@ def event(number, kind, sha, target, previous=None, version=None, answer=None, t
 
 
 def summary(item):
-    text = item.get("answer") or TEXT[item["kind"]]
+    text = item.get("public_summary") or item.get("answer") or TEXT[item["kind"]]
     return f"PR #{item['number']} · {item['sha'][:10]} — {text}"
+
+
+def payload(item):
+    fields = item.copy()
+    if "public_summary" in fields:
+        fields["summary_hash"] = digest(fields.pop("public_summary"))
+    elif "answer" in fields:
+        fields["answer_hash"] = digest(fields.pop("answer"))
+    return fields
 
 
 def legacy_targets(pr, reviewer):
@@ -105,7 +135,19 @@ def formal_decision(review, head):
         r"remain disabled pending authorized human sign-off for .+\.", review.get("body", "").strip())
 
 
-def legacy_event(pr, me, peer, kind, sha, target, previous, version, run):
+def verified_fix(api, pr, msg, target, review=None):
+    try:
+        push = verified_push_event(api, "refs/heads/" + pr["head_ref"], msg["previous"], msg["sha"], pr["author"])
+        if not push:
+            return False
+        pushed = _feedback_time(push, "created_at")
+        return (_feedback_time(target, "updatedAt") < pushed
+                and (review is None or pushed < _feedback_time(review, "submittedAt")))
+    except (KeyError, TypeError, AttributeError, RuntimeError):
+        return False
+
+
+def legacy_event(pr, me, peer, kind, sha, target, previous, version, run, public_summary=None):
     n = pr["number"]
     response = kind in ANSWERS | {"fixed"}
     if (pr["author"] != (me if response else peer) or pr["is_cross_repo"] is not False
@@ -127,10 +169,10 @@ def legacy_event(pr, me, peer, kind, sha, target, previous, version, run):
                 or pull["repository"]["nameWithOwner"] != "K0V4C/Erwin"):
             raise RuntimeError("Unverified formal review")
         version = review["updatedAt"]
-    if not response:
-        return event(n, kind, sha, ref, previous, digest(version))
+        return event(n, kind, sha, ref, previous, digest(version), public_summary=public_summary)
     feedback = legacy_targets(pr, peer).get(ref)
-    item = event(n, kind, sha, ref, previous, digest(version), target_sha=feedback_commit(feedback or {}))
+    item = event(n, kind, sha, ref, previous, digest(version), target_sha=feedback_commit(feedback or {}),
+                 public_summary=public_summary)
     if not matches_target(item, feedback):
         raise RuntimeError("Unverified feedback version")
     if kind == "fixed":
@@ -141,7 +183,7 @@ def legacy_event(pr, me, peer, kind, sha, target, previous, version, run):
         head = current["head"]
         if (current["number"] != n or current["state"] != "open" or head["sha"] != sha
                 or head["ref"] != pr["head_ref"] or head["repo"]["full_name"] != "K0V4C/Erwin"
-                or not verified_push_event(api, "refs/heads/" + head["ref"], previous, sha, me)):
+                or not verified_fix(api, pr, item, feedback)):
             raise RuntimeError("Unverified push")
     return item
 
@@ -203,17 +245,20 @@ class Board:
         self.lock = self.path / "board.lock"
         self.db = Journal(self.path)
 
-    def queue(self, item):
+    def queue(self, item, *, verified_ref=None):
         item = event(**item)
         key = digest(item)
         with file_lock(self.lock):
             row = self.db.get(str(item["number"]), {})
+            if verified_ref and item["kind"] == "fixed":
+                # Private enqueue proof is never imported from Slack or exposed in metadata.
+                row.setdefault("local_pushes", {})[key] = digest([self.me, verified_ref, key])
             if key not in row.get("sent", {}):
                 row.setdefault("out", {})[key] = item
-                self.db.put(str(item["number"]), row)
                 active = self.db.get("active", [])
                 if item["number"] not in active:
                     self.db.put("active", active + [item["number"]])
+            self.db.put(str(item["number"]), row)
         return key
 
     def sent(self, number, key):
@@ -253,49 +298,56 @@ class Board:
                 continue
             writer = pr["author"] == self.me
             refs = legacy_targets(pr, self.peer if writer else self.me)
-            hints, reconciled = [], []
-            reviewed = next((r["id"] for r in reversed(pr["reviews"])
+            hints, reconciled, blocked = [], [], set()
+            reviewed = next((r for r in reversed(pr["reviews"])
                              if (r.get("author") or {}).get("login") == self.me
                              and (r.get("commit") or {}).get("oid") == head
                              and formal_decision(r, head)), None)
 
-            def verified(msg):
-                if msg["kind"] != "fixed":
-                    return True
-                try:
-                    return verified_push_event(events, "refs/heads/" + pr["head_ref"], msg["previous"],
-                                               head, pr["author"])
-                except (KeyError, TypeError, AttributeError, RuntimeError):
-                    return False
-
             for msg in self.context(n, head):
                 target = refs.get(msg["target"])
-                if not matches_target(msg, target) or not verified(msg):
+                if not matches_target(msg, target):
                     continue
                 if writer:
                     state = {"finding": "CHANGES_REQUESTED", "question": "COMMENTED"}.get(msg["kind"])
                     if state and target.get("state") == state:
-                        hints.append(dict(kind=msg["kind"], review=target["id"], sha=head))
+                        hint = dict(kind=msg["kind"], review=target["id"], sha=head)
+                        if "public_summary" in msg:
+                            hint["public_summary"] = msg["public_summary"]
+                        hints.append(hint)
                 elif msg["kind"] in ANSWERS | {"fixed"}:
-                    if reviewed and msg["kind"] == "fixed":
-                        reconciled.append(dict(message=digest(msg), target=str(target.get("databaseId") or target["id"]),
+                    target_id = str(target.get("databaseId") or target["id"])
+                    if msg["kind"] == "fixed" and not verified_fix(events, pr, msg, target, reviewed):
+                        blocked.add(target_id)
+                    elif reviewed and msg["kind"] == "fixed":
+                        reconciled.append(dict(message=digest(msg), target=target_id,
                                                version=msg["version"], previous=msg["previous"], sha=head,
-                                               review=reviewed))
+                                               review=reviewed["id"]))
+                        if "public_summary" in msg:
+                            reconciled[-1]["public_summary"] = msg["public_summary"]
                     else:
                         hints.append(msg)
             row = self.db.get(str(n), {})
-            if hints or reconciled or row.get("sent") or row.get("out"):
+            if hints or reconciled or blocked or row.get("sent") or row.get("out"):
                 answered, pending = set(), set()
                 if writer:
                     for source in ("receipts", "out"):
-                        for msg in row.get(source, {}).values():
+                        for key, msg in row.get(source, {}).items():
                             target = refs.get(msg["target"])
                             if (msg["sha"] != head or msg["kind"] not in (ANSWERS - {"manual"}) | {"fixed"}
                                     or not matches_target(msg, target)):
                                 continue
-                            ids = answered if source == "receipts" and verified(msg) else pending
-                            ids.add(str(target.get("databaseId") or target["id"]))
+                            target_id = str(target.get("databaseId") or target["id"])
+                            if source == "out":
+                                pending.add(target_id)
+                            elif (msg["kind"] != "fixed" or
+                                  row.get("local_pushes", {}).get(key) == digest([self.me, pr["head_ref"], key])
+                                  or verified_fix(events, pr, msg, target)):
+                                answered.add(target_id)
+                            else:
+                                blocked.add(target_id)
                 context[n] = dict(peer=hints, reconciled=reconciled, answered=sorted(answered),
+                                  verification_blocked=sorted(blocked - answered),
                                   pending=sorted(pending - answered),
                                   sent=list(row.get("sent", {})), queued=list(row.get("out", {})))
         return context
@@ -391,7 +443,16 @@ class Board:
             meta = msg["metadata"]
             if meta["event_type"] != EVENT:
                 return
-            item = event(**meta["event_payload"])
+            fields = dict(meta["event_payload"])
+            if "public_summary" in fields:
+                return
+            if "summary_hash" in fields or "answer_hash" in fields:
+                key = "summary_hash" if "summary_hash" in fields else "answer_hash"
+                text = msg["text"].partition(" — ")[2]
+                if "answer" in fields or digest(text) != fields.pop(key):
+                    return
+                fields["public_summary" if key == "summary_hash" else "answer"] = text
+            item = event(**fields)
             if item["number"] != number or msg["text"] != summary(item):
                 return
             key = digest(item)
@@ -406,7 +467,7 @@ class Board:
                     row.setdefault("in", {})[key] = item
                 else:
                     self._delivered(row, key, msg["ts"], item)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, AttributeError):
             return  # Untrusted public metadata is not a command or a prompt.
 
     @staticmethod
@@ -459,7 +520,7 @@ class Board:
             result = self._call("chat.postMessage", before_send=before_send,
                                 channel=channel, text=summary(item), mrkdwn=False,
                                 unfurl_links=False, unfurl_media=False,
-                                metadata=dict(event_type=EVENT, event_payload=item))
+                                metadata=dict(event_type=EVENT, event_payload=payload(item)))
         except SlackError as exc:
             if exc.code in ("not_sent", "ratelimited", "not_in_channel", "is_archived",
                             "missing_scope", "invalid_auth", "token_revoked", "account_inactive"):

@@ -771,7 +771,17 @@ class OperatorCoordinator:
         elif event == "COMMENT":
             next_action = f"@{record.writer_owner} answer the outstanding feedback in Slack for peer verification."
         body = render_operator_comment(OperatorComment(lead, self.me, required_edits=tuple(edits), next_action=next_action))
+        public_summary = None
+        for result in self.results.values():
+            if not isinstance(result, dict) or not result.get("public_summary"):
+                continue
+            if ((event == "REQUEST_CHANGES" and result.get("edits"))
+                    or (event == "COMMENT" and result.get("question") and not evidence["human_gates"])
+                    or event == "APPROVE"):
+                public_summary = slack.validate_summary(result["public_summary"])
+                break
         self.effect(intent, "review", event=event, body=body, evidence=evidence, rev=rev,
+                    public_summary=public_summary,
                     prior_evidence=record.council_evidence, writer=record.writer_owner, claim=record.claim_sha,
                     previous=[r.id for r in pr.reviews])
         self.effects.submit_pr_review(pr.number, event, body, sha=pr.head_sha)
@@ -811,13 +821,14 @@ class OperatorCoordinator:
         if (gates.snapshot(fresh, record.writer_owner) != intent["snapshot"] or current != record or self.now() >= current.deadline_at
                 or self.effects.existing_writer(fresh, current.claim_sha) != route):
             raise Conflict("fix inputs changed")
+        public_summary = slack.validate_summary(change.get("public_summary"))
         if "sha" in change:
             sha = change["sha"]
             if (reply_only or (record.claim_sha and self.effects.reply_only(fresh))
                     or not OID_RE.fullmatch(sha) or sha == pr.head_sha
                     or self.effects.verify_fix(route, pr.head_sha, sha) is not True):
                 raise ValueError("unverified push")
-            self.effect(intent, "push", sha=sha)
+            self.effect(intent, "push", sha=sha, public_summary=public_summary)
             self.effects.push(route, pr.head_ref, sha, expected=pr.head_sha)
             return
         target = change["target"]
@@ -831,12 +842,14 @@ class OperatorCoordinator:
         kind = change.get("summary", "answer")
         if kind not in slack.ANSWERS:
             raise ValueError("unrecognized public summary")
-        if kind == "answer" and change["answer"] not in slack.PUBLIC_ANSWERS:
+        if public_summary and kind != "answer":
+            raise ValueError("conflicting answer summaries")
+        if kind == "answer" and not public_summary and change["answer"] not in slack.DEFAULT_ANSWERS:
             kind = "manual"
         if kind == "manual":
             self.actions.append(dict(lane="needs_human", number=pr.number, target=target))
-        self.effect(intent, "slack", target=target, summary=kind,
-                    answer=change["answer"] if kind == "answer" else None)
+        self.effect(intent, "slack", target=target, summary=kind, public_summary=public_summary,
+                    answer=change["answer"] if kind == "answer" and not public_summary else None)
 
     @staticmethod
     def reply_messages(pr, target, root):
@@ -1020,7 +1033,7 @@ class OperatorCoordinator:
         else:
             self.actions.append({"lane": "pending", "token": token, "target": lease["target"]})
 
-    def respond(self, pr, item, kind, targets, answer=None):
+    def respond(self, pr, item, kind, targets, answer=None, public_summary=None):
         identity = self.identity(pr)
         if not identity:
             raise Conflict("unverified writer")
@@ -1031,7 +1044,7 @@ class OperatorCoordinator:
         self.slack_states[pr.number] = True
         for target in targets:
             msg = slack.event(pr.number, kind, pr.head_sha, gates.digest(target),
-                              item["pin"][2], item["pending"][target], answer)
+                              item["pin"][2], item["pending"][target], answer, public_summary=public_summary)
             key = self.board.queue(msg)
             responses[target] = dict(pin=gates.pin(pr), version=item["pending"][target],
                                      previous=msg["previous"], kind=kind, message=key)
@@ -1076,14 +1089,16 @@ class OperatorCoordinator:
                     and self.effects.verify_push(pr, intent["pin"][2], self.me) is True):
                 return False
             if self.board:
-                self.respond(pr, intent["item"], "fixed", intent["item"]["pending"])
+                self.respond(pr, intent["item"], "fixed", intent["item"]["pending"],
+                             public_summary=intent.get("public_summary"))
             return True
         if kind == "slack":
             if gates.pin(pr) != intent["pin"]:
                 return True  # Never attach a historical answer to a replacement head.
             if not self.board or (self.identity(pr) or (None,))[0] != self.me:
                 return False
-            self.respond(pr, intent["item"], intent["summary"], [intent["target"]], intent.get("answer"))
+            self.respond(pr, intent["item"], intent["summary"], [intent["target"]], intent.get("answer"),
+                         intent.get("public_summary"))
             return True
         if kind == "merge":
             if [pr.base_ref, pr.head_sha] != [intent["pin"][0], intent["pin"][2]]:
@@ -1142,7 +1157,8 @@ class OperatorCoordinator:
             status = {"REQUEST_CHANGES": "finding", "APPROVE": "approved", "COMMENT": "hold"}[intent["event"]]
             if status == "hold" and evidence["questions"] and not evidence["human_gates"]:
                 status = "question"
-            self.board.queue(slack.event(n, status, pr.head_sha, gates.digest(matches[0].id)))
+            self.board.queue(slack.event(n, status, pr.head_sha, gates.digest(matches[0].id),
+                                         public_summary=intent.get("public_summary")))
         if intent["event"] == "APPROVE":
             evidence["approval_id"] = matches[0].id
         elif evidence["questions"]:

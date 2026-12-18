@@ -88,3 +88,11 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Context:** Two maintainer apps share public PR channels without granting chat any GitHub powers.
 - **Options:** Forward free text or use closed, SHA-bound summaries with a private journal and canonical review references.
 - **Choice:** Use only fixed public summaries and metadata, authenticated Web API history and a bounded private outbox. Keep GitHub reviews and existing owner reservations authoritative. Require human reconciliation for unresolved ambiguous sends rather than blindly reposting.
+
+## D-011: Allow explicitly approved technical summaries without expanding Slack authority
+- **Date:** 2026-12-18T12:33:58+00:00
+- **Job:** local-pr-monitor-slack
+- **Status:** revised
+- **Context:** D-010 fixed phrases cannot convey specific findings or answer ordinary technical questions.
+- **Options:** Forward raw worker text, limit messages to fixed phrases, or carry a separately authored public summary.
+- **Choice:** Revise only the fixed-text restriction in D-010. Require trusted Foreman approval of one bounded public line, validate on send and receipt, and keep only its hash in metadata. Verify feedback, push and review in strict time order. Preserve local enqueue proof through outages without sharing it as peer authority.
