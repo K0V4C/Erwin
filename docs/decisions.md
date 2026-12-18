@@ -64,6 +64,15 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Choice:** Use SQLite auto_vacuum=FULL with pending WAL headroom and reclaim only flushed output. This can reject work early. A stop sentinel is next_run_only rather than persistent disablement. Windows busy responses allow a shared 20 ms input drain deadline, trading bounded delay for a complete response.
 - **Review Note (2026-12-14T21:47:06+00:00):** Bound each opt-in receiver run to at most 3,600 seconds and 10,000 requests; reject larger values before binding. Validate bearer text as ASCII. Record completed observations before a later read failure without advancing the delivery cursor, and honor cooldowns on restart.
 
+## D-008: Keep operator worker handoffs and ambiguous effects recoverable
+- **Date:** 2026-12-14T10:48:33+00:00
+- **Job:** local-operator-coordination
+- **Status:** accepted
+- **Context:** The Foreman launches workers outside the finite coordinator process. A crash cannot imply that a worker exited or that a pending write failed.
+- **Options:** Launch workers directly and retry on timeout; or persist an owner-private intent, require a worker exit receipt, and reconcile remote state before releasing shared capacity.
+- **Choice:** Use the trusted Foreman as worker host, private completion receipts and shared Git leases. Keep unconfirmed effects reserved for reconciliation rather than repeating a write. Keep live mode disabled by default.
+- **Review Note (2026-12-14T21:28:03+00:00):** Owner approved separating effects into host.py and worker and reply policy into writer.py. This keeps github_client.py read-only and leaves comments.py responsible for inbound reconciliation, not publishing. No rollout or merge authorization.
+
 ## D-006: Offline-first atomic JSON-envelope LocalStore with thin StorageBackend adapters and InheritedWidget DI
 - **Date:** 2026-12-12T22:04:40+00:00
 - **Job:** issue-19-6e24044dbdb7416cac564bdae19a3fc9
