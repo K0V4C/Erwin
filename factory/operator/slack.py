@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 from .config import file_lock, resolve_me_and_peer
 from .gates import digest
+from .host import verified_push_event
 from .receiver import read_private_token_file
 from .state import Journal
 
@@ -25,23 +26,99 @@ TEXT = {
     "approved": "Independent review passed. Formal approval recorded on GitHub.",
     "hold": "Review recorded. Owner decision or further verification required.",
 }
-ANSWERS = {"local", "tested", "manual"}
+ANSWERS = {"local", "tested", "answer", "manual"}
+PUBLIC_ANSWERS = {
+    "It stays on this computer.", "Stored locally.", "Only local data is used.", "Local only.",
+    "No data is sent over the network.", "The operation is read only.",
+    "The existing regression test covers this case.", "The change does not affect stored data.",
+}
 TS = re.compile(r"[0-9]{1,12}\.[0-9]{6}")
 
 
-def event(number, kind, sha, target, previous=None, version=None):
+def event(number, kind, sha, target, previous=None, version=None, answer=None):
     previous = sha if previous is None else previous
     version = target if version is None else version
-    if (type(number) is not int or number <= 0 or kind not in TEXT
+    if (type(number) is not int or number <= 0 or kind not in TEXT.keys() | {"answer"}
             or not all(re.fullmatch("[0-9a-f]{40}", value) for value in (sha, previous))
             or not all(re.fullmatch("[0-9a-f]{64}", v) for v in (target, version))
             or (kind == "fixed") != (previous != sha)):
         raise ValueError("invalid PR event")
-    return dict(number=number, kind=kind, sha=sha, previous=previous, target=target, version=version)
+    item = dict(number=number, kind=kind, sha=sha, previous=previous, target=target, version=version)
+    if kind == "answer":
+        if answer not in PUBLIC_ANSWERS:
+            raise ValueError("public answer requires maintainer input")
+        item["answer"] = answer
+    elif answer is not None:
+        raise ValueError("unexpected answer")
+    return item
 
 
 def summary(item):
-    return f"PR #{item['number']} · {item['sha'][:10]} — {TEXT[item['kind']]}"
+    text = item.get("answer") or TEXT[item["kind"]]
+    return f"PR #{item['number']} · {item['sha'][:10]} — {text}"
+
+
+def legacy_targets(pr, reviewer):
+    """Snapshot IDs and edit versions, including the latest peer entry per inline thread."""
+    def authored(row):
+        return (row.get("author") or {}).get("login") == reviewer
+
+    rows = [r for r in pr["reviews"] if authored(r) and r["state"] in (
+        "CHANGES_REQUESTED", "COMMENTED", "APPROVED")]
+    rows.extend(c for c in pr.get("comments", []) if authored(c))
+    for thread in pr.get("reviewThreads", []):
+        if thread.get("isResolved"):
+            continue
+        latest = next((c for c in reversed(thread["comments"]) if authored(c)), None)
+        if latest:
+            rows.append(latest)
+    return {digest(str(r.get("databaseId") or r["id"])): r for r in rows}
+
+
+def matches_target(msg, target):
+    return (target and target.get("updatedAt") and digest(target["updatedAt"]) == msg["version"]
+            and (target.get("commit") or {}).get("oid", msg["previous"]) == msg["previous"])
+
+
+def legacy_event(pr, me, peer, kind, sha, target, previous, version, run):
+    n = pr["number"]
+    response = kind in ANSWERS | {"fixed"}
+    if (pr["author"] != (me if response else peer) or pr["is_cross_repo"] is not False
+            or pr["head_owner"] != "K0V4C" or pr["head_sha"] not in (previous, sha)):
+        raise RuntimeError("Unverified Slack action")
+    ref = digest(str(target))
+    if not response:
+        query = """query($id:ID!){node(id:$id){... on PullRequestReview{
+            id state updatedAt author{login} commit{oid}
+            pullRequest{number headRefOid repository{nameWithOwner}}}}}"""
+        result = json.loads(run(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"id={target}"], timeout=15))
+        review = result["data"]["node"]
+        pull = review["pullRequest"]
+        expected = {"finding": "CHANGES_REQUESTED", "question": "COMMENTED",
+                    "hold": "COMMENTED", "approved": "APPROVED"}
+        if (result.get("errors") or review["id"] != target or review["state"] != expected[kind]
+                or review["author"]["login"] != me or review["commit"]["oid"] != sha
+                or pull["number"] != n or pull["headRefOid"] != sha
+                or pull["repository"]["nameWithOwner"] != "K0V4C/Erwin"):
+            raise RuntimeError("Unverified formal review")
+        version = review["updatedAt"]
+    item = event(n, kind, sha, ref, previous, digest(version))
+    if not response:
+        return item
+    feedback = legacy_targets(pr, peer).get(ref)
+    if not matches_target(item, feedback):
+        raise RuntimeError("Unverified feedback version")
+    if kind == "fixed":
+        def api(path):
+            return json.loads(run(["gh", "api", "repos/K0V4C/Erwin/" + path], timeout=15))
+
+        current = api(f"pulls/{n}")
+        head = current["head"]
+        if (current["number"] != n or current["state"] != "open" or head["sha"] != sha
+                or head["ref"] != pr["head_ref"] or head["repo"]["full_name"] != "K0V4C/Erwin"
+                or not verified_push_event(api, "refs/heads/" + head["ref"], previous, sha, me)):
+            raise RuntimeError("Unverified push")
+    return item
 
 
 class SlackError(Exception):
@@ -56,7 +133,7 @@ class WebAPI:
             raise SlackError()
         self.token = token
 
-    def __call__(self, method, **fields):
+    def __call__(self, method, *, before_send=None, **fields):
         read = method in ("bots.info", "conversations.list", "conversations.info", "conversations.history")
         path = "/api/" + method
         headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json; charset=utf-8"}
@@ -69,7 +146,10 @@ class WebAPI:
             if read:
                 connection.request("GET", path + "?" + urlencode(fields), headers=headers)
             else:
-                connection.request("POST", path, json.dumps(fields).encode(), headers)
+                body = json.dumps(fields).encode()
+                if before_send:
+                    before_send()
+                connection.request("POST", path, body, headers)
             response = connection.getresponse()
             if response.status == 429:
                 raise SlackError("ratelimited", int(response.getheader("Retry-After") or 60))
@@ -116,12 +196,15 @@ class Board:
 
     def status(self):
         retry = self.db.get("retry", {})
-        result = dict(queued=0, ambiguous=[], failures=retry.get("attempt", 0), retry_after=retry.get("after"))
+        result = dict(queued=0, ambiguous={}, blocked=[], failures=retry.get("attempt", 0),
+                      retry_after=retry.get("after"))
         for n in self.db.get("active", []):
             row = self.db.get(str(n), {})
             result["queued"] += len(row.get("out", {}))
             if row.get("sending"):
-                result["ambiguous"].append(n)
+                result["ambiguous"][n] = row["sending"]
+            if row.get("retry"):
+                result["blocked"].append(n)
         return result
 
     def context(self, number, sha):
@@ -134,20 +217,38 @@ class Board:
             n, head = pr["number"], pr["head_sha"]
             if pr["author"] not in (self.me, self.peer) or pr["is_cross_repo"] is not False:
                 continue
-            refs = {digest(r["id"]): r["id"] for r in pr["reviews"]
-                    if (r.get("author") or {}).get("login") == self.peer
-                    and (r.get("commit") or {}).get("oid") == head
-                    and r["state"] in ("CHANGES_REQUESTED", "COMMENTED")}
-            hints = []
+            writer = pr["author"] == self.me
+            refs = legacy_targets(pr, self.peer if writer else self.me)
+            hints, reconciled = [], []
+            reviewed = next((r["id"] for r in reversed(pr["reviews"])
+                             if (r.get("author") or {}).get("login") == self.me
+                             and (r.get("commit") or {}).get("oid") == head
+                             and r["state"] in ("APPROVED", "CHANGES_REQUESTED")), None)
             for msg in self.context(n, head):
-                if pr["author"] == self.me:
-                    if msg["kind"] in ("finding", "question") and msg["target"] in refs:
-                        hints.append(dict(kind=msg["kind"], review=refs[msg["target"]], sha=head))
+                target = refs.get(msg["target"])
+                if not matches_target(msg, target):
+                    continue
+                if writer:
+                    state = {"finding": "CHANGES_REQUESTED", "question": "COMMENTED"}.get(msg["kind"])
+                    if state and target.get("state") == state:
+                        hints.append(dict(kind=msg["kind"], review=target["id"], sha=head))
                 elif msg["kind"] in ANSWERS | {"fixed"}:
-                    hints.append(msg)
+                    if reviewed and msg["kind"] == "fixed":
+                        reconciled.append(dict(message=digest(msg), target=str(target.get("databaseId") or target["id"]),
+                                               version=msg["version"], previous=msg["previous"], sha=head,
+                                               review=reviewed))
+                    else:
+                        hints.append(msg)
             row = self.db.get(str(n), {})
-            if hints or row.get("sent") or row.get("out"):
-                context[n] = dict(peer=hints, sent=list(row.get("sent", {})), queued=list(row.get("out", {})))
+            if hints or reconciled or row.get("sent") or row.get("out"):
+                def targets(messages):
+                    return sorted(str(t.get("databaseId") or t["id"]) for m in messages.values()
+                                  if writer and m["sha"] == head and m["kind"] in ANSWERS | {"fixed"}
+                                  and m["kind"] != "manual" and matches_target(m, t := refs.get(m["target"])))
+
+                context[n] = dict(peer=hints, reconciled=reconciled, answered=targets(row.get("receipts", {})),
+                                  pending=targets(row.get("out", {})),
+                                  sent=list(row.get("sent", {})), queued=list(row.get("out", {})))
         return context
 
     def _call(self, method, **fields):
@@ -202,24 +303,36 @@ class Board:
                     raise
             row["channel"] = match["id"]
         channel = row["channel"]
-        info = self._call("conversations.info", channel=channel)["channel"]
-        if (not re.fullmatch("C[A-Z0-9]+", channel) or info["id"] != channel or info["name"] != name
-                or info["is_channel"] is not True or info["is_private"] is not False
-                or info["is_shared"] is not False or info.get("is_ext_shared") or info.get("is_org_shared")
-                or info.get("context_team_id", self.team) != self.team
-                or info["creator"] not in {b["user"] for b in self.bots.values()}):
-            raise SlackError()
+        info = self._info(channel, name)
         if info["is_archived"]:
             if not row["open"] and not row.get("out"):
                 row["archived"] = True
                 return None
-            self._call("conversations.unarchive", channel=channel)
+            self._archive(number, channel, False)
         row.pop("archived", None)
         if not info.get("is_member") or info["is_archived"]:
             joined = self._call("conversations.join", channel=channel)["channel"]
             if joined["id"] != channel:
                 raise SlackError()
         return channel
+
+    def _info(self, channel, name):
+        info = self._call("conversations.info", channel=channel)["channel"]
+        if (not re.fullmatch("C[A-Z0-9]+", channel) or info["id"] != channel or info["name"] != name
+                or info["is_channel"] is not True or info["is_private"] is not False
+                or info["is_shared"] is not False or info.get("is_ext_shared") or info.get("is_org_shared")
+                or info.get("context_team_id", self.team) != self.team
+                or info["creator"] not in {b["user"] for b in self.bots.values()}):
+            raise SlackError("invalid_channel")
+        return info
+
+    def _archive(self, number, channel, closing):
+        try:
+            self._call("conversations.archive" if closing else "conversations.unarchive", channel=channel)
+        except SlackError as exc:
+            if (exc.code != ("already_archived" if closing else "not_archived")
+                    or self._info(channel, f"erwin-pr-{number}")["is_archived"] is not closing):
+                raise
 
     def _receive(self, number, row, msg):
         if (msg.get("type") != "message" or msg.get("subtype") not in (None, "bot_message")
@@ -242,15 +355,16 @@ class Board:
                     continue
                 if owner == self.peer:
                     row.setdefault("in", {})[key] = item
-                elif key in row.get("out", {}):
-                    self._delivered(row, key, msg["ts"])
+                else:
+                    self._delivered(row, key, msg["ts"], item)
         except (KeyError, TypeError, ValueError):
             return  # Untrusted public metadata is not a command or a prompt.
 
     @staticmethod
-    def _delivered(row, key, ts):
+    def _delivered(row, key, ts, item):
         row.setdefault("sent", {})[key] = ts
-        del row["out"][key]
+        row.setdefault("receipts", {})[key] = item
+        row.get("out", {}).pop(key, None)
         if row.get("sending") == key:
             row.pop("sending")
 
@@ -273,32 +387,43 @@ class Board:
             return
         row.pop("page", None)
         if row.get("sending"):
-            # An accepted POST may still be invisible. Absence is not proof of failure.
-            return
+            # History can lag. Only a one-use owner confirmation can clear an unknown outcome.
+            if row["sending"] != self.confirmed_unsent or row.get("retried") == row["sending"]:
+                return
+            row["retried"] = row.pop("sending")
         if "high" in row:
             row["read"] = row.pop("high")
         if not row.get("out"):
             if not row["open"]:
-                self._call("conversations.archive", channel=channel)
+                self._archive(number, channel, True)
                 row["archived"] = True
             return
-        if self.now < row.get("post_after", 0) or self.window["calls"] >= 24:
+        if self.now < row.get("post_after", 0):
             return
         key, item = next(iter(row["out"].items()))
-        row.update(sending=key, post_after=self.now + 1)
-        self.db.put(str(number), row)
+
+        def before_send():
+            row.update(sending=key, post_after=self.now + 1)
+            self.db.put(str(number), row)
+
         try:
-            result = self._call("chat.postMessage", channel=channel, text=summary(item), mrkdwn=False,
+            result = self._call("chat.postMessage", before_send=before_send,
+                                channel=channel, text=summary(item), mrkdwn=False,
                                 unfurl_links=False, unfurl_media=False,
                                 metadata=dict(event_type=EVENT, event_payload=item))
         except SlackError as exc:
             if exc.code in ("not_sent", "ratelimited", "not_in_channel", "is_archived",
                             "missing_scope", "invalid_auth", "token_revoked", "account_inactive"):
-                row.pop("sending")
+                row.pop("sending", None)
             raise
         if result["channel"] != channel or not TS.fullmatch(result["ts"]):
             raise SlackError()
-        self._delivered(row, key, result["ts"])
+        self._delivered(row, key, result["ts"], item)
+
+    def _retry(self, retry, epoch, exc):
+        attempt = retry.get("attempt", 0) + 1
+        delay = max(getattr(exc, "retry", 0), 60 * 2 ** attempt * random.uniform(.8, 1.2))
+        return dict(attempt=attempt, after=self.now + delay, epoch=epoch)
 
     def sync(self, states):
         """Observe verified open/closed states; absence from a partial list is not closure."""
@@ -326,7 +451,6 @@ class Board:
                 self.window = dict(calls=0, until=self.now + 300)
             if self.window["calls"] > 19:
                 return
-            row = None
             epoch = 0
             try:
                 config = json.loads((self.root / "factory/config.local.json").read_text(encoding="utf-8"))
@@ -341,29 +465,40 @@ class Board:
                 if retry.get("attempt", 0) >= 5:
                     return
                 self._authenticate(config["slack"])
+                self.confirmed_unsent = config["slack"].get("confirmed_unsent")
                 for number in active.copy():
                     if number not in states:
                         continue
                     row = self.db.get(str(number))
+                    local = row.get("retry", {})
+                    if local.get("epoch") != epoch:
+                        local = {}
+                    if local.get("attempt", 0) >= 5 or self.now < local.get("after", 0):
+                        continue
                     try:
                         self._sync_one(number, row)
+                        row.pop("retry", None)
+                    except (SlackError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                        if isinstance(exc, SlackError) and exc.code in (
+                                "ratelimited", "unavailable", "not_sent", "missing_scope",
+                                "invalid_auth", "token_revoked", "account_inactive"):
+                            raise
+                        if isinstance(exc, SlackError) and exc.code == "invalid_cursor":
+                            row.pop("page", None)
+                            row.pop("list", None)
+                        row["retry"] = self._retry(local, epoch, exc)
                     finally:
                         self.db.put(str(number), row)
-                        active.remove(number)
-                        if not row.get("archived"):
-                            active.append(number)
-                        self.db.put("active", active)
+                    active.remove(number)
+                    if not row.get("archived"):
+                        active.append(number)
+                    self.db.put("active", active)
                 self.db.put("retry", None)
             except Limit:
+                self.db.put("retry", None)
                 return
             except (SlackError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
-                if row and isinstance(exc, SlackError) and exc.code == "invalid_cursor":
-                    row.pop("page", None)
-                    row.pop("list", None)
-                    self.db.put(str(number), row)
-                attempt = retry.get("attempt", 0) + 1
-                delay = max(getattr(exc, "retry", 0), 60 * 2 ** attempt * random.uniform(.8, 1.2))
-                self.db.put("retry", dict(attempt=attempt, after=self.now + delay, epoch=epoch))
+                self.db.put("retry", self._retry(retry, epoch, exc))
 
 
 class Limit(Exception):

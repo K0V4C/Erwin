@@ -42,6 +42,23 @@ def checks_command(script, path):
     return [str(bash), "--", script.as_posix(), path.as_posix()]
 
 
+def verified_push_event(api, ref, old, head, actor):
+    # Commit attribution alone cannot identify who pushed the ref.
+    for page in range(1, 4):
+        rows = api(f"events?per_page=100&page={page}")
+        require(isinstance(rows, list), "invalid push history")
+        for event in rows:
+            if event["type"] != "PushEvent":
+                continue
+            data = event["payload"]
+            if data.get("ref") == ref and data.get("head") == head:
+                return (data.get("before") == old and event["actor"]["login"] == actor
+                        and event["repo"]["name"] == "K0V4C/Erwin")
+        if len(rows) < 100:
+            break
+    return False
+
+
 class OwnerHost:
     supports_unclaimed_landing = False
 
@@ -303,12 +320,6 @@ class OwnerHost:
     def submit_pr_review(self, number, event, body, sha):
         self.api(f"pulls/{number}/reviews", "POST", event=event, body=body, commit_id=sha)
 
-    def post_pr_comment(self, number, body):
-        self.api(f"issues/{number}/comments", "POST", body=body)
-
-    def reply_review_thread(self, number, root, body):
-        self.api(f"pulls/{number}/comments/{int(root)}/replies", "POST", body=body)
-
     def existing_writer(self, pr, claim):
         if not claim:
             require(not pr.head_ref.startswith("factory/"), "unverified factory branch")
@@ -406,20 +417,7 @@ class OwnerHost:
         ref = "refs/heads/" + pr.head_ref
         if actor != self.me or self.git("ls-remote", "--refs", "origin", ref).split() != [pr.head_sha, ref]:
             return False
-        # Commit attribution alone cannot identify who pushed the ref.
-        for page in range(1, 4):
-            rows = self.api(f"events?per_page=100&page={page}")
-            require(isinstance(rows, list), "invalid push history")
-            for event in rows:
-                if event["type"] != "PushEvent":
-                    continue
-                data = event["payload"]
-                if data.get("ref") == ref and data.get("head") == pr.head_sha:
-                    return (data.get("before") == old and event["actor"]["login"] == actor
-                            and event["repo"]["name"] == "K0V4C/Erwin")
-            if len(rows) < 100:
-                break
-        return False
+        return verified_push_event(self.api, ref, old, pr.head_sha, actor)
 
     def reviewed_bridge(self):
         return "--reviewed" in self.run(self.command("github", "merge-pr", "--help")).split()

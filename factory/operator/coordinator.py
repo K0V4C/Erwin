@@ -1,6 +1,5 @@
 """One bounded coordination pass. Workers prepare results; only this owner applies effects."""
 
-import json
 import random
 import subprocess
 import uuid
@@ -9,7 +8,7 @@ from datetime import datetime, timezone
 
 from . import gates, slack
 from .comments import reconcile_comment_targets
-from .config import file_lock, load_config, normalize_owner, resolve_me_and_peer
+from .config import file_lock, load_config, normalize_owner, require_cutover, resolve_me_and_peer
 from .github_client import CanonicalReadError, OID_RE, TickBudgetExhaustedError
 from .host import LandingChanged, WorkerFailed, WriteNotSent
 from .observer import (ObserverStore, ShadowObserver, evaluate_ci_terminal_pass,
@@ -67,14 +66,12 @@ class OperatorCoordinator:
                 return {"mode": self.cfg.mode, "stopped": True, "writes": 0}
             if self.live and self.raw is None:
                 self.raw = load_config(self.cfg.repo_root)
-            local = self.cfg.repo_root / "factory/config.local.json"
-            if self.live and local.is_file():
-                settings = json.loads(local.read_text(encoding="utf-8"))
-                operator = settings.get("operator", {})
-                if operator.get("enabled") is True and operator.get("monitor_cutover") is True:
-                    self.board = slack.Board(self.cfg.repo_root, self.me)
-                elif "slack" in settings:
-                    raise WriteBlockedError("operator cutover required")
+            if self.live:
+                try:
+                    require_cutover(self.cfg.repo_root)
+                except ValueError as exc:
+                    raise WriteBlockedError("operator cutover required") from exc
+                self.board = slack.Board(self.cfg.repo_root, self.me)
             result = {"mode": self.cfg.mode, "planned_actions": self.actions, "live_queue_acked": False}
             if not self.live:
                 result["writes"] = 0
@@ -622,8 +619,16 @@ class OperatorCoordinator:
         if self.board:
             targets = set(request["targets"]) | set(record.responses or {})
             refs = {gates.digest(t) for t in targets}
-            request["slack"] = [m for m in self.board.context(pr.number, pr.head_sha)
-                                if m["target"] in refs]
+            receipts = {r["message"] for r in (record.responses or {}).values() if r["pin"] == gates.pin(pr)}
+            request["slack"] = []
+            for msg in self.board.context(pr.number, pr.head_sha):
+                if msg["target"] not in refs:
+                    continue
+                if msg["kind"] in slack.ANSWERS | {"fixed"}:
+                    if gates.digest(msg) not in receipts:
+                        continue
+                    msg = dict(msg, answer=slack.summary(msg))
+                request["slack"].append(msg)
         intent.update(stage="waiting", request=request, item=item, snapshot=gates.snapshot(pr, record.writer_owner),
                       attempts=intent["attempts"] + (intent["stage"] == "reserved"))
         self.save(intent)
@@ -764,7 +769,7 @@ class OperatorCoordinator:
         elif edits:
             next_action = f"@{record.writer_owner} address the required edits and report the tested commit."
         elif event == "COMMENT":
-            next_action = f"@{record.writer_owner} answer the outstanding feedback here for peer verification."
+            next_action = f"@{record.writer_owner} answer the outstanding feedback in Slack for peer verification."
         body = render_operator_comment(OperatorComment(lead, self.me, required_edits=tuple(edits), next_action=next_action))
         self.effect(intent, "review", event=event, body=body, evidence=evidence, rev=rev,
                     prior_evidence=record.council_evidence, writer=record.writer_owner, claim=record.claim_sha,
@@ -816,28 +821,22 @@ class OperatorCoordinator:
             self.effects.push(route, pr.head_ref, sha, expected=pr.head_sha)
             return
         target = change["target"]
-        if target not in item["pending"] or not isinstance(change.get("answer"), str):
+        if (target not in item["pending"] or not isinstance(change.get("answer"), str)
+                or not change["answer"].strip()):
             raise ValueError("unrequested reply")
         row = next(t for t in reconcile_comment_targets(pr, self.me).targets if t.target_id == target)
         inline = row.kind == "thread"
         if inline and (not row.root_comment_database_id or item["roots"].get(target) != row.root_comment_database_id):
             raise ValueError("missing root database ID")
-        if self.board:
-            answer = change.get("summary", "manual")
-            if answer not in slack.ANSWERS:
-                raise ValueError("unrecognized public summary")
-            self.effect(intent, "slack", target=target, summary=answer)
-            return
-        body = render_operator_comment(OperatorComment(
-            change["answer"], self.me, () if inline else (target,),
-            next_action=f"@{self.cfg.peer} verify this answer and report whether it resolves the feedback."))
-        previous = self.reply_messages(pr, target, row.root_comment_database_id)
-        self.effect(intent, "reply", target=target, body=body, root=row.root_comment_database_id,
-                    previous=[message.id for message in previous])
-        if inline:
-            self.effects.reply_review_thread(pr.number, row.root_comment_database_id, body)
-        else:
-            self.effects.post_pr_comment(pr.number, body)
+        kind = change.get("summary", "answer")
+        if kind not in slack.ANSWERS:
+            raise ValueError("unrecognized public summary")
+        if kind == "answer" and change["answer"] not in slack.PUBLIC_ANSWERS:
+            kind = "manual"
+        if kind == "manual":
+            self.actions.append(dict(lane="needs_human", number=pr.number, target=target))
+        self.effect(intent, "slack", target=target, summary=kind,
+                    answer=change["answer"] if kind == "answer" else None)
 
     @staticmethod
     def reply_messages(pr, target, root):
@@ -1021,7 +1020,7 @@ class OperatorCoordinator:
         else:
             self.actions.append({"lane": "pending", "token": token, "target": lease["target"]})
 
-    def respond(self, pr, item, kind, targets):
+    def respond(self, pr, item, kind, targets, answer=None):
         identity = self.identity(pr)
         if not identity:
             raise Conflict("unverified writer")
@@ -1032,7 +1031,7 @@ class OperatorCoordinator:
         self.slack_states[pr.number] = True
         for target in targets:
             msg = slack.event(pr.number, kind, pr.head_sha, gates.digest(target),
-                              item["pin"][2], item["pending"][target])
+                              item["pin"][2], item["pending"][target], answer)
             key = self.board.queue(msg)
             responses[target] = dict(pin=gates.pin(pr), version=item["pending"][target],
                                      previous=msg["previous"], kind=kind, message=key)
@@ -1080,9 +1079,11 @@ class OperatorCoordinator:
                 self.respond(pr, intent["item"], "fixed", intent["item"]["pending"])
             return True
         if kind == "slack":
-            if not self.board or gates.pin(pr) != intent["pin"] or (self.identity(pr) or (None,))[0] != self.me:
+            if gates.pin(pr) != intent["pin"]:
+                return True  # Never attach a historical answer to a replacement head.
+            if not self.board or (self.identity(pr) or (None,))[0] != self.me:
                 return False
-            self.respond(pr, intent["item"], intent["summary"], [intent["target"]])
+            self.respond(pr, intent["item"], intent["summary"], [intent["target"]], intent.get("answer"))
             return True
         if kind == "merge":
             if [pr.base_ref, pr.head_sha] != [intent["pin"][0], intent["pin"][2]]:

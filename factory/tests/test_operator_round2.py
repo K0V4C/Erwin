@@ -13,7 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from factory.operator import gates, host, state
+from factory.operator import gates, host, slack, state
 from factory.operator.github_client import (CanonicalReadError, CommentRecord, IssueRecord, ReviewThreadComment, ReviewThreadRecord,
                                             SubprocessGitHubReadClient, TickBudgetExhaustedError)
 from factory.operator.receiver import ensure_private_file
@@ -216,14 +216,14 @@ class RecoveryTests(unittest.TestCase):
         root = ReviewThreadComment("PRRC_xxxx", 123, "K0V4C", "Required question: why?", "2026-12-12")
         thread = ReviewThreadRecord("PRRT_note", False, False, "a.dart", 5, (root,))
         self.gh.prs[104] = replace(self.pr, review_threads=(thread,))
-        self.fx.reply_review_thread = lambda *_: self.fail("stale root reply")
 
         def drift(*args, **kwargs):
             moved = replace(thread, comments=(replace(root, database_id=456),))
             self.gh.prs[104] = replace(self.pr, review_threads=(moved,))
             return dict(target=thread.id, answer="Fixed locally.")
 
-        with patch.object(self.fx, "worker", side_effect=drift) as worker:
+        with patch.object(self.fx, "worker", side_effect=drift) as worker, \
+                patch.object(slack.Board, "queue", side_effect=AssertionError("stale root reply")):
             self.fx.coordinator(self.pr.author).tick()
         self.assertEqual(worker.call_count, 1)
         self.assertFalse(self.fx.events)
@@ -249,8 +249,8 @@ class RecoveryTests(unittest.TestCase):
         note = ReviewThreadRecord("PRRT_note", False, False, "a.dart", 5, (root,))
         own = replace(note, id="PRRT_self", comments=(replace(root, id="PRRC_self", author=self.pr.author),))
         self.gh.prs[104] = replace(self.pr, review_threads=(note, own))
-        self.fx.reply_review_thread = lambda *_: self.fail("optional reply should not be sent")
-        self.fx.coordinator(self.pr.author).tick()
+        with patch.object(slack.Board, "queue", side_effect=AssertionError("optional reply")):
+            self.fx.coordinator(self.pr.author).tick()
         self.assertFalse(self.fx.calls)
         self.fx.coordinator().tick()
         self.assertEqual(self.fx.events, ["APPROVE"])
@@ -442,8 +442,9 @@ class HostRecoveryTests(unittest.TestCase):
             self.fx.time += timedelta(minutes=5)
             retry, = [a for a in self.h.tick(self.pr.author) if a["lane"] == "handoff"]
             self.h.complete(retry, {"answer": dict(target=q.id, answer="Local only.")})
-        self.assertEqual(self.fx.events, ["reply"])
-        self.assertIn("**Next:** @K0V4C", self.h.calls[0][2]["body"])
+        self.assertFalse(self.fx.events)
+        self.assertFalse(self.h.calls)
+        self.assertEqual(self.fx.queued_answer(q.id)["answer"], "Local only.")
         self.assertTrue(route.is_dir())
         self.assertEqual(git(route, "rev-parse", "HEAD"), self.pr.head_sha)
 
@@ -506,7 +507,25 @@ class HostRecoveryTests(unittest.TestCase):
         self.assertEqual(set(request["slots"]) - set(coordinator_tests.CORE),
                          {"security", "ui", "ux"})
 
-    def test_host_posts_in_original_thread_and_reconciles_exact_reply_on_restart(self):
+    def historical_reply(self, request, answer):
+        """Seed the previous release's interrupted inline effect for read-only recovery."""
+        cls = coordinator_tests.OperatorCoordinator
+        save = cls.effect
+
+        def historical(coordinator, intent, kind, **data):
+            self.assertEqual(kind, "slack")
+            target = data["target"]
+            root = intent["item"]["roots"][target]
+            pr = self.h.gh.get_pr_bundle(request["number"])
+            previous = coordinator.reply_messages(pr, target, root)
+            save(coordinator, intent, "reply", body=answer, target=target, root=root,
+                 previous=[message.id for message in previous])
+            coordinator.effects.api(f"pulls/{pr.number}/comments/{root}/replies", "POST", body=answer)
+
+        with patch.object(cls, "effect", historical), self.assertRaises(TimeoutError):
+            self.h.complete(request, {"rework": dict(target="PRRT_target", answer=answer)})
+
+    def test_host_reconciles_pre_migration_exact_reply_on_restart(self):
         root = ReviewThreadComment("PRRC_origin", 9000000001, "K0V4C", "Why?", "2026-12-11")
         thread = ReviewThreadRecord("PRRT_target", False, False, "a.dart", 8, (root,))
         self.h.gh.prs[104] = replace(self.pr, review_threads=(thread,))
@@ -525,8 +544,7 @@ class HostRecoveryTests(unittest.TestCase):
             raise TimeoutError("lost successful response")
 
         with patch("subprocess.run", side_effect=post):
-            with self.assertRaises(TimeoutError):
-                self.h.complete(request, {"rework": dict(target=thread.id, answer="Only local data is used.")})
+            self.historical_reply(request, "Only local data is used.")
             self.h.tick(self.pr.author, freed=True)
         self.assertEqual(calls, [["POST", "repos/K0V4C/Erwin/pulls/104/comments/9000000001/replies", "--input", "-"]])
         self.assertFalse(self.fx.shared.read("capacity")[1])
@@ -605,8 +623,7 @@ class HostRecoveryTests(unittest.TestCase):
             c.effects = host_tests.owner(self.h.root, self.fx.shared, self.h.gh, self.pr.author)
             self.assertIs(c.tick(acknowledge=token)["accepted"], accepted)
         self.assertEqual(self.h.tick(self.pr.author)[0]["lane"], "awaiting_completion")
-        with self.assertRaises(TimeoutError):
-            self.h.complete(request, {"rework": dict(target="PRRT_target", answer="Only local data is used.")})
+        self.historical_reply(request, "Only local data is used.")
         self.assertIn(token, self.fx.shared.read("capacity")[1])
         self.assertEqual(self.h.tick(self.pr.author, freed=True), [])
         self.assertFalse(self.fx.shared.read("capacity")[1])
@@ -640,8 +657,7 @@ class HostRecoveryTests(unittest.TestCase):
         root, page, calls = self.canonical_thread()
         request = self.inline_request()
         self.h.tick(self.pr.author, acknowledge=request["token"])
-        with self.assertRaises(TimeoutError):
-            self.h.complete(request, {"rework": dict(target="PRRT_target", answer="Local only.")})
+        self.historical_reply(request, "Local only.")
         root.update(body="And on Linux?", lastEditedAt="2026-12-13T10:05:00Z")
         posted = page.pop()
         page[0]["body"] = posted["body"]

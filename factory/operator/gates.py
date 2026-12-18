@@ -192,7 +192,7 @@ def feedback(pr, writer, responses=None):
         if not target.answered:
             version = digest(context)
             receipt = (responses or {}).get(key)
-            if (not receipt or receipt["kind"] not in ("fixed", "tested", "local")
+            if (not receipt or receipt["kind"] not in ("fixed", "tested", "local", "answer")
                     or receipt["version"] != version or receipt["pin"] != pin(pr)):
                 pending[key] = version
             elif not (receipt["kind"] == "fixed" and getattr(question, "state", None) == "CHANGES_REQUESTED"
