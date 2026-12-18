@@ -39,6 +39,31 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Options:** (A) Sync a live SQLite database (`*.db`/`-wal`/`-shm`) directly in the user-selected folder, (B) Sync a single mutable JSON/CRDT file rewritten in-place by every device, (C) Keep SQLite strictly in OS-private app storage as a disposable, rebuildable read/query cache backed by crash-safe private `local_journal/` + `accepted_remote_log/` + `exclusion_mirror/` + `private_quarantine/`, and store only immutable, integrity-framed, per-device append-only JSONL op segments (`ops/<device-id>/<ulid>.jsonl`, mandatory full authoritative replay in v1), export-only hash-verified snapshots (`snapshots/<device-id>/<ulid>.json`), `versions/` floor markers, `exclusions/` markers, and `manifest.json` published via race-safe no-clobber staging + `fsync` before close + exact-digest read-back verification, with Class A deterministic auto-merge and Class B user-visible conflict queue for concurrent financial edits.
 - **Choice:** Selected (C) (specified in `docs/research/syncthing-storage.md`) because live SQLite syncing risks WAL/SHM split-brain and non-atomic B-tree corruption, single-file writes create frequent `.sync-conflict` races, and per-device immutable ULID segments eliminate normal write-write collisions while remaining compatible with Android SAF, Apple App Sandbox bookmarks, Windows file locking, and explicit conflict recovery.
 
+## D-005: Operator marker stripping, exact Copilot coauthor attribution, and per-slot cost-risk gates
+- **Date:** 2026-12-13T14:55:27+00:00
+- **Job:** local-webhook-wakeup-prototype
+- **Status:** accepted
+- **Context:** Owner-directed recovery on draft #101 (head f7d498c) after round-3 critic flagged inline-code marker spoofing, factory-mandated Copilot Co-authored-by hard holds, substring coauthor matching, and missing per-slot cost-spike validation.
+- **Options:** A) Strip only fenced/blockquote markdown, reject all non-owner Co-authored-by trailers, and check only PR-level cost risk; B) Strip CommonMark variable-backtick inline/multiline code spans + require standalone hidden markers while preserving legacy Re:, allow only the exact official Copilot trailer alongside independent verified owner author/committer checks with noreply-only human trailers (zero substring trust), and require every core and inferred specialist slot to report cost_spike_risk with spike-risk propagating to human-only COMMENT.
+- **Choice:** B: prevents quoted/inline examples from spoofing markers without losing genuine markers after backticked prose, allows standard factory commits with verified owner identity while holding lookalikes/outsiders, and blocks auto-approval on incomplete or spike-risk per-slot cost evidence.
+
+## D-009: Bound local observer state and resume unfinished PR reads
+- **Date:** 2026-12-14T02:08:10+00:00
+- **Job:** local-webhook-wakeup-prototype
+- **Status:** accepted
+- **Context:** Two maintainers need progress to survive restarts without unbounded local metadata or repeated GitHub reads. A single event can refer to more PRs than one invocation can verify.
+- **Options:** Restart from the first PR or increase the call budget; keep all observer history; or checkpoint completed PRs and retain bounded, replayable local state.
+- **Choice:** Keep the default 120-request budget. Save the next unfinished PR and leave the delivery cursor unchanged until the whole event is observed. Apply the 300-second minimum recovery-sweep interval to failed explicit and gap sweeps as well. Limit the separate observer store to 16 MiB and 1,024 rows each for target and failure history; refuse additional work rather than evict unflushed observations. This policy does not enable polling, hosting or GitHub writes.
+
+## D-007: Bound observer recovery and Windows busy responses
+- **Date:** 2026-12-14T10:36:00+00:00
+- **Job:** local-webhook-wakeup-prototype
+- **Status:** revised
+- **Context:** An observer must not drop unflushed output under space pressure or leave a permanent stop. Closing a busy connection with unread bytes could reset the Windows response.
+- **Options:** Count only committed database bytes and close immediately; or reserve log headroom, recover flushed space, and allow bounded input draining.
+- **Choice:** Use SQLite auto_vacuum=FULL with pending WAL headroom and reclaim only flushed output. This can reject work early. A stop sentinel is next_run_only rather than persistent disablement. Windows busy responses allow a shared 20 ms input drain deadline, trading bounded delay for a complete response.
+- **Review Note (2026-12-14T21:47:06+00:00):** Bound each opt-in receiver run to at most 3,600 seconds and 10,000 requests; reject larger values before binding. Validate bearer text as ASCII. Record completed observations before a later read failure without advancing the delivery cursor, and honor cooldowns on restart.
+
 ## D-006: Offline-first atomic JSON-envelope LocalStore with thin StorageBackend adapters and InheritedWidget DI
 - **Date:** 2026-12-12T22:04:40+00:00
 - **Job:** issue-19-6e24044dbdb7416cac564bdae19a3fc9

@@ -14,32 +14,67 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  targets:
+    name: Select platforms and check factory changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # A stacked PR's immediate base may not be a direct parent of the CI merge.
+          fetch-depth: 0
+
+      - name: Select platforms before allocating runners
+        id: select
+        shell: python
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          import json, os, subprocess
+
+          factory_changes = []
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              # Compare the tested merge tree with its base. A failed comparison stops the build.
+              paths = subprocess.check_output([
+                  "git", "diff", "--no-renames", "--name-only", "-z", os.environ["BASE_SHA"], "HEAD", "--"
+              ]).rstrip(b"\0").split(b"\0")
+              factory_changes = [
+                  path.startswith((b"factory/", b".github/skills/"))
+                  or path in (b"docs/decisions.md", b".github/workflows/erwin-builds.yml")
+                  for path in paths
+              ]
+          factory_only = bool(factory_changes) and all(factory_changes)
+          targets = [
+              ("android", "Android APK (debug)", "ubuntu-latest"),
+              ("linux", "Linux (release)", "ubuntu-latest"),
+              ("web", "Web (release)", "ubuntu-latest"),
+              ("windows", "Windows (release)", "windows-latest"),
+          ]
+          if not factory_only:
+              targets.extend([
+                  ("ios", "iOS (release, no-codesign)", "macos-latest"),
+                  ("macos", "macOS (release)", "macos-latest"),
+              ])
+          matrix = {"include": [dict(target=t, label=l, os=o) for t, l, o in targets]}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("matrix=" + json.dumps(matrix), file=output)
+              print("run_factory_tests=" + str(any(factory_changes)).lower(), file=output)
+
+      - name: Run factory tests for factory and mixed changes
+        if: steps.select.outputs.run_factory_tests == 'true'
+        run: python3 -m unittest discover -s factory/tests -p 'test_*.py'
+
   build:
+    needs: targets
     name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: android
-            label: Android APK (debug)
-            os: ubuntu-latest
-          - target: linux
-            label: Linux (release)
-            os: ubuntu-latest
-          - target: web
-            label: Web (release)
-            os: ubuntu-latest
-          - target: ios
-            label: iOS (release, no-codesign)
-            os: macos-latest
-          - target: macos
-            label: macOS (release)
-            os: macos-latest
-          - target: windows
-            label: Windows (release)
-            os: windows-latest
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
@@ -138,16 +173,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs:
+      - targets
       - build
     if: always()
     steps:
-      - name: Verify all platform builds succeeded
+      - name: Verify selection and all scheduled builds succeeded
         shell: bash
         env:
+          TARGET_RESULT: ${{ needs.targets.result }}
           BUILD_RESULT: ${{ needs.build.result }}
         run: |
           echo "Matrix build job result: ${BUILD_RESULT}"
-          if [ "${BUILD_RESULT}" != "success" ]; then
+          if [ "${TARGET_RESULT}" != "success" ] || [ "${BUILD_RESULT}" != "success" ]; then
             echo "One or more platform builds did not succeed (result: ${BUILD_RESULT})." >&2
             exit 1
           fi
