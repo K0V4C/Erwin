@@ -426,6 +426,145 @@ class PrMonitorSkillTests(unittest.TestCase):
         self.assertEqual(failed.stdout, "")
         self.assertIn('"status": "unknown"', failed.stderr)
 
+    def spec_results(self, fixture):
+        result, calls = self._run_snapshot(fixture)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reports = [r["spec_status"] for r in map(json.loads, result.stderr.splitlines()) if "spec_status" in r]
+        return {r["issue"]: (r["status"], r["reason"]) for r in reports}, [
+            c["args"] for c in calls if c["args"][:2] == ["api", "graphql"]
+        ]
+
+    def test_spec_status_denials(self):
+        fixture = self.spec_fixture()
+        jobs = self.work_dir/"factory/jobs"
+        notes = {
+            105: "the External Contributor Rule does not trigger",
+            110: "not an external contributor, so no external-contributor escalation",
+        }
+        for n, note in notes.items():
+            pause(self.work_dir, fixture, n)
+            directory = next(jobs.glob(f"issue-{n}-*"))
+            (directory/"intake.md").write_text(note)
+        reports, queries = self.spec_results(fixture)
+        for n in (105, 110):
+            with self.subTest(issue=n):
+                self.assertEqual(reports[n], ("approved", "owner approval by label"))
+        self.assertEqual(len(queries), 1)
+        self.assertEqual([arg for arg in queries[0] if arg.startswith("n")], ["n105=105", "n110=110"])
+        for n, note in notes.items():
+            directory = next(jobs.glob(f"issue-{n}-*"))
+            (directory/"intake.md").write_text(f"Verified owner: {note}.\nScope: reporting only.")
+        self.assertEqual(self.spec_results(fixture), (reports, queries))
+
+    def test_spec_status_denial_context(self):
+        fixture = self.spec_fixture()
+        denial = "the External Contributor Rule does not trigger."
+        for n, note in enumerate((
+            "Verified owner: " + denial + "\nScope: retry if offline.",
+            denial + "\nImplementation pending spec approval.",
+            denial + "\nExternal contributor warning",
+            denial,
+        ), 101):
+            pause(self.work_dir, fixture, n)
+            directory = next((self.work_dir/"factory/jobs").glob(f"issue-{n}-*"))
+            (directory/"intake.md").write_text(note)
+            if n == 104:
+                (directory/"risk.json").write_text('{"External_Contributor":false}')
+        reports, queries = self.spec_results(fixture)
+        self.assertEqual(reports[103], ("unknown", "issue ownership or external hold"))
+        for n in (101, 102, 104):
+            with self.subTest(issue=n):
+                self.assertEqual(reports[n], ("approved", "owner approval by label"))
+        self.assertEqual(len(queries), 1)
+        self.assertEqual([arg for arg in queries[0] if arg.startswith("n")], ["n101=101", "n102=102", "n104=104"])
+
+    def test_spec_status_denial_preserves_verification(self):
+        fixture = self.spec_fixture()
+        node = pause(self.work_dir, fixture)
+        directory = self.work_dir/"factory/jobs"/JOB
+        (directory/"intake.md").write_text("The external contributor rule does NOT trigger.")
+        (directory/"risk.json").write_text('{"external_contributor":false}')
+        events = node["timelineItems"]["nodes"]
+        events.pop()
+        fixture["issues"][0]["labels"].clear()
+        reports, queries = self.spec_results(fixture)
+        self.assertEqual(reports[90], ("awaiting_owner", "current request without a decision"))
+        self.assertEqual(len(queries), 1)
+        events[0]["lastEditedAt"] = events[0]["createdAt"]
+        reports, queries = self.spec_results(fixture)
+        self.assertEqual(reports[90], ("unknown", "edited or unverifiable comment"))
+        self.assertEqual(len(queries), 1)
+        for claims in ([], ["f"*40 + "\trefs/heads/factory-claims/issue-90"]):
+            with self.subTest(claims=claims):
+                fixture["remote_claims"] = claims
+                self.assertEqual(self.spec_results(fixture),
+                                 ({90: ("unknown", "claim or configuration unverifiable")}, []))
+
+    def test_spec_status_external_holds(self):
+        fixture = self.spec_fixture()
+        jobs = self.work_dir/"factory/jobs"
+        denial = "the External Contributor Rule does not trigger"
+        cases = [
+            ("External contributor risk", {}, ""),
+            ('"external": true', {}, ""),
+            (denial + "; external-contributor warning", {}, ""),
+            (denial + ", unless the author is external.", {}, ""),
+            (denial + ", but the author is an external contributor.", {}, ""),
+            ("If verified, " + denial, {}, ""),
+            (denial + ". However, ownership is uncertain.", {}, ""),
+            (denial + "?", {}, ""),
+            ("It is false that " + denial, {}, ""),
+            ("Cannot confirm that " + denial + ".", {}, ""),
+            ("It is not the case that " + denial + ".", {}, ""),
+            ("Unconfirmed: " + denial + ".", {}, ""),
+            (denial + " is wrong.", {}, ""),
+            ("Unconfirmed: not an external contributor, so no external-contributor escalation.", {}, ""),
+            (denial, {"external_contributor": True}, ""),
+            (denial, {"External": True}, ""),
+            (denial, {"External_Contributor": 0}, ""),
+            (denial, {"external": False, "EXTERNAL": False}, ""),
+            (denial, {}, '{"external": true}'),
+            (denial, {}, '{"External": true}'),
+            (denial, {}, '{"external": false, "External": true}'),
+            (denial, {}, '{"External": true, "external": false}'),
+            (denial, {}, '{"External": false, "external": false}'),
+            (denial, {}, '{"EXTERNAL": null}'),
+            (denial, {}, '{"score": NaN}'),
+            (denial, {}, '{"score": Infinity}'),
+            (denial, {}, '{"score": -Infinity}'),
+            (denial, {}, '{"external_contributor":true,"external_contributor":false}'),
+            (denial, {}, json.dumps({"note": '"external": true'})),
+            (denial, {}, '{"notes":[{"external":true}]}'),
+            (denial, {}, '{"notes":["external-contributor warning"]}'),
+            (denial, {"external": False}, '{"external_contributor":true}'),
+            ("external_contributor unclear", {"external": False}, ""),
+            (denial, {}, '{"external_contributor": false, "note":"external contributor"}'),
+            ("", {"external": 0}, ""),
+            ("", {"external_contributor": None}, ""),
+            ("", {}, '{"external":"false"}'),
+            ("", {}, '{"external":'),
+            ("", {}, '[]'),
+        ]
+        for n, (note, flags, risk) in enumerate(cases, 101):
+            pause(self.work_dir, fixture, n)
+            directory = next(jobs.glob(f"issue-{n}-*"))
+            (directory/"intake.md").write_text(note)
+            (directory/"risk.json").write_text(risk)
+            path = directory/"job.json"
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), **flags)))
+        for n, change in enumerate(({"user": {}}, {"user": {"login":"other"}},
+                                    {"labels": [{"name":"suspicious"}]}, {}, {}, {}), 201):
+            pause(self.work_dir, fixture, n)
+            fixture["issues"][-1].update(change)
+        (jobs/"pr-monitor").mkdir()
+        prior = {n: {key: True} for n, key in enumerate(("owner_notified", "external", "labeled"), 204)}
+        (jobs/"pr-monitor/state.json").write_text(json.dumps({"issues": prior}))
+        reports, queries = self.spec_results(fixture)
+        for issue in fixture["issues"]:
+            with self.subTest(issue=issue["number"]):
+                self.assertEqual(reports[issue["number"]], ("unknown", "issue ownership or external hold"))
+        self.assertEqual(queries, [])
+
     def test_spec_status_read_budget(self):
         fixture = self.spec_fixture()
         self.assertEqual(len(self._run_snapshot(fixture)[1]), 3)

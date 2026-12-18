@@ -324,6 +324,40 @@ Enforce these bounds across every tick:
        return body + f"\n\n<!-- erwin:{nonce} -->"
 
    def report_pauses(repo, issues, claims, runner):
+       keys = ("external", "external_contributor")
+       warning = re.compile(r'external(?:[-_]|\s+)contribut|"external"\s*:\s*true', re.I)
+       denial = re.compile(r'^[ \t]*(?:verified owner:[ \t]*)?'
+                           r'(?:the external contributor rule does not trigger|'
+                           r'not an external contributor, so no external-contributor escalation)'
+                           r'\.?[ \t]*$', re.I | re.M)
+
+       def invalid_constant(value):
+           raise ValueError(value)
+
+       def unique_fields(pairs):
+           fields = {}
+           for key, value in pairs:
+               if key.casefold() in keys:
+                   key = key.casefold()
+               if key in fields:
+                   raise ValueError
+               fields[key] = value
+           return fields
+
+       def decode(text):
+           return json.loads(text, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+
+       def flagged(fields):
+           return any(fields.get(k, False) is not False for k in keys)
+
+       def risk_warning(value):
+           if isinstance(value, dict):
+               return flagged(value) or any(warning.search(k) or risk_warning(v)
+                                            for k, v in value.items() if k not in keys)
+           if isinstance(value, list):
+               return any(map(risk_warning, value))
+           return isinstance(value, str) and warning.search(value)
+
        root = repo/"factory/jobs"
        reports, candidates = [], {}
        owners = ["K0V4C", "TeodorDjelic"]
@@ -369,11 +403,15 @@ Enforce these bounds across every tick:
                report["reason"] = "issue ownership or external hold"
                issue, = [i for i in issues if type(i["number"]) is int and i["number"] == n]
                prior = flags.get(str(n), {})
-               artifacts = contents["intake.md"] + "\n" + contents["risk.json"]
                if (issue["author"] not in owners or any(prior.get(k) for k in ("external","labeled","owner_notified"))
-                       or job.get("external") or job.get("external_contributor")
-                       or {"suspicious","factory:needs-human","needs-human","factory:parked"} & set(issue["labels"])
-                       or re.search(r'external[-_ ]contribut|"external":\s*true', artifacts, re.I)):
+                       or {"suspicious","factory:needs-human","needs-human","factory:parked"} & set(issue["labels"])):
+                   continue
+               if flagged(decode(contents["job.json"])):
+                   continue
+               risk = decode(contents["risk.json"] or "{}")
+               if not isinstance(risk, dict) or risk_warning(risk):
+                   continue
+               if warning.search(denial.sub("", contents["intake.md"])):
                    continue
                report["reason"] = "current pause or request unverifiable"
                entry = job["history"][-1]
