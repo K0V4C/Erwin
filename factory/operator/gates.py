@@ -254,6 +254,12 @@ def landing_candidate(pr, record, actor, identity):
     review = active_review(pr, resolve_me_and_peer(actor)[1])
     evidence = record.council_evidence
     pending, answers = feedback(pr, actor, record.responses)
+    for target, version in evidence.get("topics", {}).items():
+        receipt = (record.responses or {}).get(target)
+        if (not receipt or receipt["version"] != version or receipt["pin"] != pin(pr)
+                or receipt["kind"] != "answer"):
+            return False
+        answers[target] = digest(receipt)
     return bool(review and review.state == "APPROVED" and review.commit_id == pr.head_sha
                 and review.id == evidence.get("approval_id") and not pending
                 and evidence.get("open_required_question_ids") == []

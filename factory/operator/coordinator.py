@@ -29,6 +29,7 @@ class OperatorCoordinator:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.summary, self.rng = summary, rng or random.Random()
         self.raw = raw
+        self.board = None
 
     def now(self):
         return int(self.clock().timestamp())
@@ -238,7 +239,8 @@ class OperatorCoordinator:
         else:
             self.reads.reset_tick_budget()
         pending = self.journal.pending() if self.live else []
-        if not (runs or pending or completion or freed or batch or self.journal.get("queue")):
+        active = self.board.db.get("active", []) if self.board and result.get("sweep_ran") and not pending else []
+        if not (runs or pending or completion or freed or batch or self.journal.get("queue") or active):
             return
         self.authenticate()
         if self.live:
@@ -277,6 +279,9 @@ class OperatorCoordinator:
             states.update(self.slack_states)
             if states and budget_ok(self.cfg.repo_root, self.raw, self.clock().date().isoformat(), self.summary):
                 self.board.sync(states)
+                for n in active:
+                    if states.get(n) and ("pr", n) not in targets and self.board.db.get(str(n), {}).get("in"):
+                        targets.append(("pr", n))
         batch = dict(ready=not partial, scan=scan, targets=targets, offset=batch.get("offset", 0))
         if runs or freed or targets:
             # Transfer routing only. Do not choose the peer slot until all pages are known.
@@ -425,6 +430,12 @@ class OperatorCoordinator:
             return item("skip")
         if owner == self.me:
             roots = gates.blocking_threads(pr, owner)
+            if not pending:
+                topics = self.topics(pr, record)
+                if topics:
+                    target = next(iter(topics))
+                    pending = {target: topics[target]}
+                    common.update(discussion=True, verified=self.verified_topic(pr, record, pending))
             if any(type(roots[k]) is not int or roots[k] <= 0 for k in pending.keys() & roots.keys()):
                 return item("defer", 2, blocked="missing inline root", **common)
             if pending:
@@ -457,6 +468,14 @@ class OperatorCoordinator:
                 return False
         updated = {}
         gates.feedback(pr, record.writer_owner, updated=updated)
+        if self.board:
+            row = self.board.db.get(str(pr.number), {})
+            for k, receipt in fixed.items():
+                if k.startswith("slack:") and receipt["version"] in row.get("sent", {}):
+                    origin = row["receipts"][receipt["version"]]
+                    if (origin["target"] == k[6:] and origin["sha"] == receipt["previous"]
+                            and origin.get("discussion")):
+                        updated[k] = (receipt["version"], slack.slack_time(row["sent"][receipt["version"]]))
         try:
             push = slack.verified_push_event(self.effects.api, "refs/heads/" + pr.head_ref,
                                              next(iter(fixed.values()))["previous"], pr.head_sha, record.writer_owner)
@@ -470,6 +489,29 @@ class OperatorCoordinator:
         except (KeyError, TypeError, RuntimeError, OSError, subprocess.SubprocessError):
             return False
 
+    def topics(self, pr, record):
+        evidence = record.council_evidence or {}
+        if (not self.board or not gates.green(pr) or not gates.clean_evidence(pr, record)
+                or not evidence.get("topics")):
+            return {}
+        decision = gates.active_review(pr, self.cfg.peer)
+        if decision and decision.commit_id == pr.head_sha and decision.state == "CHANGES_REQUESTED":
+            return {}
+        version = slack.binding(pr.number, record.writer_owner, pr.head_ref, gates.pin(pr))
+        topics = {}
+        for msg in self.board.context(pr.number, pr.head_sha):
+            target = "slack:" + msg["target"]
+            key = gates.digest(msg)
+            if (msg.get("discussion") and msg["kind"] in ("question", "finding") and msg["version"] == version
+                    and evidence["topics"].get(target) == key
+                    and (record.responses or {}).get(target, {}).get("version") != key):
+                topics[target] = key
+        return topics
+
+    def verified_topic(self, pr, record, pending):
+        snapshot = gates.snapshot(pr, record.writer_owner)
+        return not record.claim_sha and self.journal.get("verified:" + gates.digest(pending)) == snapshot
+
     def feedback(self, pr, record):
         # Only a verified writer effect can create a shared receipt. Chat alone never clears a target.
         received = {}
@@ -479,7 +521,16 @@ class OperatorCoordinator:
                 key = receipt["message"]
                 if receipt["kind"] != "manual" and (record.writer_owner == self.me or key in messages):
                     received[target] = receipt
-        return gates.feedback(pr, record.writer_owner, received)
+        pending, answers = gates.feedback(pr, record.writer_owner, received)
+        evidence = record.council_evidence or {}
+        if record.writer_owner != self.me and evidence.get("pin") == gates.pin(pr):
+            for target, version in evidence.get("topics", {}).items():
+                receipt = received.get(target)
+                if receipt and receipt["version"] == version and receipt["pin"] == gates.pin(pr):
+                    answers[target] = gates.digest(receipt)
+                else:
+                    pending[target] = version
+        return pending, answers
 
     def flag(self, target, labels):
         key = "flag:" + target + str(labels)
@@ -646,17 +697,25 @@ class OperatorCoordinator:
                        result_file=str(self.store.state_dir / f"{token}.json"), **checkout)
         if self.board:
             targets = set(request["targets"]) | set(record.responses or {})
-            refs = {gates.digest(t) for t in targets}
+            refs = {t[6:] if t.startswith("slack:") else gates.digest(t) for t in targets}
             receipts = {r["message"] for r in (record.responses or {}).values() if r["pin"] == gates.pin(pr)}
             request["slack"] = []
             for msg in self.board.context(pr.number, pr.head_sha):
                 if msg["target"] not in refs:
                     continue
+                if msg.get("discussion") and msg["kind"] in ("question", "finding"):
+                    if request["targets"].get("slack:" + msg["target"]) != gates.digest(msg):
+                        continue
                 if msg["kind"] in slack.ANSWERS | {"fixed"}:
                     if gates.digest(msg) not in receipts:
                         continue
                     msg = dict(msg, answer=slack.summary(msg))
                 request["slack"].append(msg)
+            if "questions" in slots:
+                row = self.board.db.get(str(pr.number), {})
+                for target, key in record.council_evidence.get("topics", {}).items():
+                    if target in targets:
+                        request["slack"].append(row["receipts"][key])
         intent.update(stage="waiting", request=request, item=item, snapshot=gates.snapshot(pr, record.writer_owner),
                       attempts=intent["attempts"] + (intent["stage"] == "reserved"))
         self.save(intent)
@@ -682,6 +741,12 @@ class OperatorCoordinator:
                     return
         try:
             item = intent["item"]
+            if item.get("discussion") and not item["verified"]:
+                result = self.results["answer"]
+                if result.get("defect") is True:
+                    candidate = slack.fix_candidate(request, result)
+                    if not isinstance(approvals, dict) or approvals.get("authorize_fix") != gates.digest(candidate):
+                        raise WriteBlockedError("independent fix authorization required")
             pr, _, record = self.refresh(item)
             if gates.snapshot(pr, record.writer_owner) != intent["snapshot"] or self.now() >= record.deadline_at:
                 raise Conflict("stale completion")
@@ -785,6 +850,21 @@ class OperatorCoordinator:
         if not gates.deterministic(fresh, proof):
             evidence["human_gates"].append("landing checks")
         edits = evidence["required_edits"]
+        if not edits and not evidence["human_gates"] and item["answers"] is None:
+            topics = []
+            for slot, result in self.results.items():
+                if "discussion" in result:
+                    if result["discussion"] not in ("question", "finding"):
+                        raise ValueError("invalid discussion type")
+                    topics.append(slack.topic(pr.number, record.writer_owner, pr.head_ref, gates.pin(pr),
+                                              [intent["token"], slot], result["discussion"], result["public_summary"]))
+            if topics:
+                if evidence["questions"] and any(r.get("question") and not r.get("discussion")
+                                                 for r in self.results.values()):
+                    raise ValueError("untracked required question")
+                evidence.update(topics={"slack:" + m["target"]: gates.digest(m) for m in topics}, questions=[])
+                self.effect(intent, "topics", topics=topics, evidence=evidence, rev=rev)
+                return
         event, lead = "APPROVE", "Review passed."
         decision = gates.active_review(pr, self.me)
         if evidence["human_gates"]:
@@ -792,7 +872,8 @@ class OperatorCoordinator:
         elif edits:
             event, lead = "REQUEST_CHANGES", "Please address these edits."
         elif evidence["questions"] and not evidence["accepted"]:
-            event, lead = "COMMENT", "Required question: " + " ".join(evidence["questions"])
+            evidence["questions"] = [gates.digest(q) for q in evidence["questions"]]
+            event, lead = "COMMENT", "Required question: approval withheld pending independent verification."
         elif (pending or answers != evidence["accepted"] or
               (decision and decision.state == "CHANGES_REQUESTED" and decision.commit_id == pr.head_sha)
               or gates.blocking_threads(pr, record.writer_owner, evidence["accepted"])):
@@ -824,8 +905,31 @@ class OperatorCoordinator:
         self.effects.submit_pr_review(pr.number, event, body, sha=pr.head_sha)
 
     def fix(self, intent, item, pr, record):
-        if (record.writer_owner != self.me or self.feedback(pr, record)[0] != item["pending"]
-                or not item["pending"]):
+        if record.writer_owner != self.me or not item["pending"]:
+            return
+        pending = self.feedback(pr, record)[0]
+        if item.get("discussion"):
+            target, = item["pending"]
+            if (pending or self.topics(pr, record).get(target) != item["pending"][target]
+                    or item["verified"] != self.verified_topic(pr, record, item["pending"])):
+                raise Conflict("stale discussion")
+            if not item["verified"]:
+                if self.handoff(intent, item, pr, record, {"answer": LIGHT}):
+                    return
+                result = self.results["answer"]
+                if result["target"] != target or "sha" in result:
+                    raise ValueError("wrong answer binding")
+                if result.get("defect") is True:
+                    if record.claim_sha:
+                        raise WriteBlockedError("factory owner disposition required")
+                    self.journal.put("verified:" + gates.digest(item["pending"]), intent["snapshot"])
+                    self.finish(intent, "done")
+                    return
+                if not result.get("public_summary"):
+                    raise ValueError("missing approved answer")
+                self.effect(intent, "slack", target=target, summary="answer", public_summary=result["public_summary"])
+                return
+        elif pending != item["pending"]:
             return
         roots = gates.blocking_threads(pr, self.me)
         if {k: roots[k] for k in item["pending"].keys() & roots.keys()} != item["roots"]:
@@ -859,6 +963,8 @@ class OperatorCoordinator:
                 or self.effects.existing_writer(fresh, current.claim_sha) != route):
             raise Conflict("fix inputs changed")
         public_summary = slack.validate_summary(change.get("public_summary"))
+        if item.get("discussion") and (not public_summary or "sha" not in change):
+            raise ValueError("expected verified discussion fix")
         if "sha" in change:
             sha = change["sha"]
             if (reply_only or (record.claim_sha and self.effects.reply_only(fresh))
@@ -1074,6 +1180,16 @@ class OperatorCoordinator:
         updated = {}
         pending, _ = gates.feedback(pr, self.me, updated=updated)
         targets = [k for k, version in item["pending"].items() if pending.get(k) == version]
+        for k, version in item["pending"].items():
+            if k.startswith("slack:"):
+                row = self.board.db.get(str(pr.number), {})
+                if (not public_summary or version not in row.get("received", {})
+                        or gates.pin(pr)[:2] != item["pin"][:2]):
+                    return False
+                targets.append(k)
+                updated[k] = (version, row["received"][version])
+            elif k in updated and updated[k][0] == version and k not in pending and k in item.get("roots", {}):
+                targets.append(k)
         if not push or any(not isinstance(push, dict) or not slack.ordered_fix(updated[k][1], push.get("created_at"))
                            for k in targets):
             self.actions.append(dict(lane="defer", number=pr.number, blocked="verification_blocked"))
@@ -1092,8 +1208,10 @@ class OperatorCoordinator:
         responses = dict(record.responses or {})
         self.slack_states[pr.number] = True
         for target in targets:
-            msg = slack.event(pr.number, kind, pr.head_sha, gates.digest(target),
-                              item["pin"][2], item["pending"][target], answer, public_summary=public_summary)
+            discussion = target.startswith("slack:")
+            msg = slack.event(pr.number, kind, pr.head_sha, target[6:] if discussion else gates.digest(target),
+                              item["pin"][2], item["pending"][target], answer, public_summary=public_summary,
+                              discussion=discussion)
             key = self.board.queue(msg)
             responses[target] = dict(pin=gates.pin(pr), version=item["pending"][target],
                                      previous=msg["previous"], kind=kind, message=key)
@@ -1161,6 +1279,17 @@ class OperatorCoordinator:
             return any(m.id not in previous and m.body == intent["body"]
                        and normalize_owner(m.author) == self.me for m in messages)
         rev, data = self.shared.read(target)
+        if kind == "topics":
+            if gates.pin(pr) != intent["pin"] or gates.snapshot(pr, data["writer_owner"]) != intent["snapshot"]:
+                return True
+            if not self.board or self.identity(pr) != (self.cfg.peer, data["claim_sha"], data["issue_number"]):
+                return False
+            if data["council_evidence"] != intent["evidence"]:
+                self.shared.cas(target, intent["rev"], dict(data, council_evidence=intent["evidence"]))
+            self.slack_states[n] = True
+            for msg in intent["topics"]:
+                self.board.queue(msg)
+            return True
         if kind == "merge":
             if (not pr.merged or not OID_RE.fullmatch(pr.merge_commit_sha or "")
                     or self.effects.verify_merge(pr, self.me) is not True

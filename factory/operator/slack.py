@@ -7,11 +7,12 @@ import re
 import subprocess
 import time
 from functools import lru_cache
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
 from .config import file_lock, resolve_me_and_peer
-from .gates import digest
+from .gates import HOLDS, digest
 from .github_client import _feedback_time
 from .host import verified_push_event
 from .receiver import read_private_token_file
@@ -54,13 +55,35 @@ def validate_summary(text):
 
 
 def public_candidate(request, slot, result):
-    return dict(actor=request["actor"], number=request["number"], token=request["token"],
+    candidate = dict(actor=request["actor"], number=request["number"], token=request["token"],
                 pin=request["pin"], slot=slot, targets=request["targets"], target=result.get("target"),
                 sha=result.get("sha", request["pin"][2]), public_summary=validate_summary(result["public_summary"]))
+    if "discussion" in result:
+        candidate["discussion"] = result["discussion"]
+    return candidate
+
+
+def fix_candidate(request, result):
+    if (not isinstance(result.get("evidence"), str) or not result["evidence"].strip()
+            or result["target"] not in request["targets"]):
+        raise ValueError("missing independent reproduction")
+    return dict(actor=request["actor"], number=request["number"], token=request["token"],
+                pin=request["pin"], branch=request["branch"], targets=request["targets"],
+                evidence=result["evidence"])
+
+
+def binding(number, writer, branch, pin):
+    return digest(["K0V4C/Erwin", number, writer, branch, pin])
+
+
+def topic(number, writer, branch, pin, reservation, kind, text):
+    version = binding(number, writer, branch, pin)
+    return event(number, kind, pin[2], digest([version, reservation]), version=version,
+                 public_summary=text, discussion=True)
 
 
 def event(number, kind, sha, target, previous=None, version=None, answer=None, target_sha=None,
-          public_summary=None):
+          public_summary=None, discussion=False):
     previous = sha if previous is None else previous
     version = target if version is None else version
     if (type(number) is not int or number <= 0 or kind not in TEXT.keys() | {"answer"}
@@ -69,6 +92,11 @@ def event(number, kind, sha, target, previous=None, version=None, answer=None, t
             or (kind == "fixed") != (previous != sha)):
         raise ValueError("invalid PR event")
     item = dict(number=number, kind=kind, sha=sha, previous=previous, target=target, version=version)
+    if discussion is not False:
+        if (discussion is not True or kind not in {"question", "finding", "answer", "fixed", "hold"}
+                or not public_summary or target_sha is not None):
+            raise ValueError("invalid discussion")
+        item["discussion"] = True
     if target_sha is not None and target_sha != previous:
         if kind not in ANSWERS | {"fixed"} or not re.fullmatch("[0-9a-f]{40}", target_sha):
             raise ValueError("invalid feedback commit")
@@ -100,7 +128,7 @@ def payload(item):
     return fields
 
 
-def legacy_targets(pr, reviewer):
+def legacy_targets(pr, reviewer, *, historical=False):
     """Snapshot IDs and edit versions, including the latest peer entry per inline thread."""
     def authored(row):
         return (row.get("author") or {}).get("login") == reviewer
@@ -109,7 +137,7 @@ def legacy_targets(pr, reviewer):
         "CHANGES_REQUESTED", "COMMENTED", "APPROVED")]
     rows.extend(c for c in pr.get("comments", []) if authored(c))
     for thread in pr.get("reviewThreads", []):
-        if thread.get("isResolved"):
+        if thread.get("isResolved") and not historical:
             continue
         latest = next((c for c in reversed(thread["comments"]) if authored(c)), None)
         if latest:
@@ -196,7 +224,7 @@ def legacy_event(pr, me, peer, kind, sha, target, previous, version, run, public
             return None
         version = review["updatedAt"]
         return event(n, kind, sha, ref, previous, digest(version), public_summary=public_summary)
-    feedback = legacy_targets(pr, peer).get(ref)
+    feedback = legacy_targets(pr, peer, historical=True).get(ref)
     item = event(n, kind, sha, ref, previous, digest(version), target_sha=feedback_commit(feedback or {}),
                  public_summary=public_summary)
     if not matches_target(item, feedback):
@@ -276,6 +304,12 @@ class Board:
         key = digest(item)
         with file_lock(self.lock):
             row = self.db.get(str(item["number"]), {})
+            if item.get("discussion"):
+                for source in ("out", "receipts"):
+                    for old in row.get(source, {}).values():
+                        if (old.get("discussion") and old["target"] == item["target"] and old != item
+                                and not (item["kind"] == "hold" and old["kind"] in ("question", "finding"))):
+                            raise RuntimeError("discussion already handled")
             if verified_ref and item["kind"] == "fixed":
                 # Private enqueue proof is never imported from Slack or exposed in metadata.
                 row.setdefault("local_pushes", {})[key] = digest([self.me, verified_ref, key])
@@ -307,6 +341,52 @@ class Board:
         row = self.db.get(str(number), {})
         return [msg for msg in row.get("in", {}).values() if msg["sha"] == sha]
 
+    def check_live(self, pr, sha, run):
+        n = pr["number"]
+        live = json.loads(run(["gh", "api", f"repos/K0V4C/Erwin/pulls/{n}"], timeout=15))
+        head, base = live["head"], live["base"]
+        if (pr["author"] not in (self.me, self.peer) or live["user"]["login"] != pr["author"]
+                or live["number"] != n or live["state"] != "open" or live["draft"] is not False
+                or pr["is_cross_repo"] is not False or pr["head_owner"] != "K0V4C"
+                or head["sha"] != sha or head["ref"] != pr["head_ref"] or head["ref"].startswith("factory/")
+                or [base["ref"], base["sha"]] != [pr["base"], pr["base_sha"]]
+                or any(r["repo"]["full_name"] != "K0V4C/Erwin" for r in (head, base))
+                or any(label["name"] in HOLDS or label["name"].startswith("factory:") for label in live["labels"])
+                or "erwin-claim" in (live.get("body") or "")):
+            raise RuntimeError("stale discussion")
+
+    def discussion_event(self, pr, kind, sha, target, previous, text, run):
+        n = pr["number"]
+        writer = pr["author"]
+        response = kind in ("answer", "fixed")
+        pin = [pr["base"], pr["base_sha"], previous or sha]
+        branch = pr["head_ref"]
+
+        def api(path):
+            return json.loads(run(["gh", "api", "repos/K0V4C/Erwin/" + path], timeout=15))
+
+        self.check_live(pr, sha, run)
+        if writer != (self.me if response else self.peer) or pr["head_sha"] not in (pin[2], sha):
+            raise RuntimeError("stale discussion")
+        if kind in ("question", "finding"):
+            return topic(n, writer, branch, pin, target, kind, text)
+        row = self.db.get(str(n), {})
+        origin = next((m for m in row.get("in", {}).values() if m.get("discussion")
+                       and m["target"] == target and m["sha"] == pin[2]), None)
+        if not origin:
+            raise RuntimeError("missing discussion")
+        if response:
+            if (origin["kind"] not in ("question", "finding")
+                    or origin["version"] != binding(n, writer, branch, pin)):
+                raise RuntimeError("stale discussion")
+        elif (kind != "hold" or origin["kind"] != "answer"
+              or row.get("receipts", {}).get(origin["version"], {}).get("target") != target):
+            raise RuntimeError("unrequested verification")
+        item = event(n, kind, sha, target, previous, digest(origin), public_summary=text, discussion=True)
+        if kind == "fixed" and not verified_fix(api, pr, item, {"updatedAt": row["received"][digest(origin)]}):
+            raise RuntimeError("unverified discussion push")
+        return item
+
     def legacy_context(self, prs, run=None):
         @lru_cache(maxsize=3)
         def events(path):
@@ -323,7 +403,13 @@ class Board:
             if pr["author"] not in (self.me, self.peer) or pr["is_cross_repo"] is not False:
                 continue
             writer = pr["author"] == self.me
-            refs = legacy_targets(pr, self.peer if writer else self.me)
+            reviewer = self.peer if writer else self.me
+            refs = legacy_targets(pr, reviewer, historical=True)
+            active = legacy_targets(pr, reviewer)
+            row = self.db.get(str(n), {})
+            discussions = []
+            handled = {m["target"] for source in ("receipts", "out") for m in row.get(source, {}).values()
+                       if m.get("discussion") and m["kind"] in ("answer", "fixed", "hold")}
             hints, reconciled, blocked, questions = [], [], set(), []
             reviewed = next((r for r in reversed(pr["reviews"])
                              if (r.get("author") or {}).get("login") == self.me
@@ -331,6 +417,28 @@ class Board:
                              and formal_decision(r, head)), None)
 
             for msg in self.context(n, head):
+                if msg.get("discussion"):
+                    if (pr.get("draft") is not False or pr.get("head_owner") != "K0V4C"
+                            or HOLDS.intersection(pr["labels"]) or msg["target"] in handled):
+                        continue
+                    version = binding(n, pr["author"], pr["head_ref"], [pr["base"], pr["base_sha"], msg["previous"]])
+                    if writer and msg["kind"] in ("question", "finding") and msg["version"] == version:
+                        discussions.append(msg)
+                    origin = row.get("receipts", {}).get(msg["version"])
+                    if (writer or not origin or not origin.get("discussion") or origin["version"] != version
+                            or origin["target"] != msg["target"] or origin["sha"] != msg["previous"]):
+                        continue
+                    if msg["kind"] == "answer":
+                        questions.append(dict(number=n, target=msg["target"], discussion=True, sha=head,
+                                              base_ref=pr["base"], base=pr["base_sha"], message=digest(msg),
+                                              question=summary(origin), answer=summary(msg)))
+                    elif msg["kind"] == "fixed":
+                        stamp = slack_time(row["sent"][msg["version"]])
+                        if verified_fix(events, pr, msg, {"updatedAt": stamp}, reviewed):
+                            (reconciled if reviewed else hints).append(msg)
+                        else:
+                            blocked.add(msg["target"])
+                    continue
                 target = refs.get(msg["target"])
                 if not matches_target(msg, target):
                     continue
@@ -358,10 +466,9 @@ class Board:
                         questions.append(dict(number=n, target=target_id, version=target["updatedAt"],
                                               sha=head, base_ref=pr["base"], base=pr["base_sha"], message=digest(msg),
                                               answer=summary(msg)))
-                    else:
+                    elif msg["target"] in active:
                         hints.append(msg)
-            row = self.db.get(str(n), {})
-            if hints or questions or reconciled or blocked or row.get("sent") or row.get("out"):
+            if discussions or hints or questions or reconciled or blocked or row.get("sent") or row.get("out"):
                 answered, pending = set(), set()
                 if writer:
                     for source in ("receipts", "out"):
@@ -380,6 +487,7 @@ class Board:
                             else:
                                 blocked.add(target_id)
                 context[n] = dict(peer=hints, questions=questions, reconciled=reconciled, answered=sorted(answered),
+                                  discussions=discussions,
                                   verification_blocked=sorted(blocked - answered),
                                   pending=sorted(pending - answered),
                                   sent=list(row.get("sent", {})), queued=list(row.get("out", {})))
@@ -497,6 +605,8 @@ class Board:
                         (pin["user"], pin["bot"], pin["app"])):
                     continue
                 if owner == self.peer:
+                    if item.get("discussion"):
+                        row.setdefault("received", {}).setdefault(key, slack_time(msg["ts"]))
                     row.setdefault("in", {})[key] = item
                 else:
                     self._delivered(row, key, msg["ts"], item)
@@ -642,6 +752,11 @@ class Board:
                 return
             except (SlackError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
                 self.db.put("retry", self._retry(retry, epoch, exc))
+
+
+def slack_time(ts):
+    return datetime.fromtimestamp(int(ts.split(".")[0]), timezone.utc).replace(
+        microsecond=int(ts.split(".")[1])).isoformat()
 
 
 class Limit(Exception):

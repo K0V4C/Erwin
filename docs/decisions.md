@@ -96,3 +96,11 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Context:** D-010 fixed phrases cannot convey specific findings or answer ordinary technical questions.
 - **Options:** Forward raw worker text, limit messages to fixed phrases, or carry a separately authored public summary.
 - **Choice:** Revise only the fixed-text restriction in D-010. Require trusted Foreman approval of one bounded public line, validate on send and receipt, and keep only its hash in metadata. Verify feedback, push and review in strict time order. Preserve local enqueue proof through outages without sharing it as peer authority.
+
+## D-012: Bind Slack topics to reservations rather than GitHub feedback
+- **Date:** 2026-12-19T00:42:23+00:00
+- **Job:** local-pr-monitor-slack
+- **Status:** proposed
+- **Context:** Same-head discussions need independent identity, safe verification and restart-safe delivery without a conversational review.
+- **Options:** Create GitHub anchor reviews or reuse the existing local outbox and guarded handoffs.
+- **Choice:** Hash a pinned reservation for each topic and bind responses to its exact event. Register only hashes in operator evidence. Require a separate private reproduction decision before the existing writer path; retain historical resolved targets only for receipt matching.
