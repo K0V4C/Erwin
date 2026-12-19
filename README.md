@@ -98,11 +98,12 @@ flutter run -d linux     # or -d chrome / -d macos / -d windows / -d android / -
 
 ## Software Factory Workflow
 
-Erwin includes an Open Factory Spec (`factory/factory.yaml`) AI software factory supporting up to **6 parallel isolated git worktrees** (`../Erwin-worktrees/<job-id>`), deterministic validation + behavioral test-diff checks, a cheap pre-review critic, a mandatory 4-model parallel review panel, and a live local dashboard:
+Erwin's Open Factory Spec (`factory/factory.yaml`) defaults to **12 isolated Git worktrees** (`../Erwin-worktrees/<job-id>`) and **6 active jobs**. Paused jobs can keep their checkouts without using an active-job slot. The factory includes deterministic validation, behavioral test-diff checks, a pre-review critic, a mandatory 4-model parallel review panel, and a live local dashboard:
 
 ```bash
 ./factory/bin/dashboard             # Live Kanban + artifact viewer + token/spend tracker (http://127.0.0.1:8787)
-./factory/bin/worktree slots        # Inspect parallel worktree capacity (default: 6)
+./factory/bin/worktree slots        # Inspect worktree capacity (default: 12)
+./factory/bin/job active-slots      # Inspect capacity after both limits are applied
 ./factory/bin/worktree conflicts    # Detect overlapping edited files across active parallel worktrees
 ./factory/bin/usage combined        # View project-wide token & USD spend across contributors
 ```

@@ -7,7 +7,7 @@
   "concurrency": 6,
   "parallel_worktrees": {
     "enabled": true,
-    "max_concurrent": 6,
+    "max_concurrent": 12,
     "serialize_merges": true,
     "cleanup_on_merge": true
   },
