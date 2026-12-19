@@ -118,8 +118,12 @@ class OperatorInvocationTests(unittest.TestCase):
                 return dict(exited=True, results={"rework": dict(target="IC_peer", answer="Local only.")})
             return self.foreman(stage, item)
 
-        with patch.object(host.OwnerHost, "post_pr_comment", side_effect=self.h.fx.post_pr_comment):
-            self.code["monitor_pass"](self.repo, "operator once", foreman)
+        from factory.operator import slack
+        self.code["monitor_pass"](self.repo, "operator once", foreman)
+        answer, = slack.Board(self.repo, self.login).db.get("105")["out"].values()
+        self.assertEqual(answer["target"], slack.digest("IC_peer"))
+        self.assertEqual(answer["answer"], "Local only.")
+        self.assertEqual(self.h.fx.events, ["APPROVE"])
         self.assertEqual(order, [("operator_launch", 105), ("operator_launch", 104),
                                  ("operator_wait", 105), ("operator_wait", 104)])
         self.assertFalse(self.h.fx.shared.read("capacity")[1])

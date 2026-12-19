@@ -318,15 +318,15 @@ class DeliveryTests(TestCase):
         q = CommentRecord("IC_need", 42, "K0V4C", "Why?", "2026-12-11")
         self.h.gh.prs[104] = replace(self.pr, comments=(q,))
         request = self.request(self.pr.author)
-        self.fx.interrupt = True
-        with self.assertRaises(TimeoutError):
+        with self.fx.interrupt_answer(), self.assertRaises(TimeoutError):
             self.h.complete(request, {"rework": dict(target=q.id, answer="Local only.")})
         head = "c"*40
         self.h.gh.prs[104] = replace(self.h.gh.prs[104], head_sha=head,
                                     commits=(replace(self.pr.commits[0], sha=head),), checks=())
         self.h.tick(self.pr.author, completion=request["token"])
         self.assertFalse(self.shared.read("capacity")[1])
-        self.assertEqual(self.fx.events, ["reply"])
+        self.assertFalse(self.fx.events)
+        self.assertEqual(self.fx.queued_answer(q.id)["sha"], self.pr.head_sha)
 
     def test_outsider_during_handoff_does_not_consume_retry(self):
         request = self.request()

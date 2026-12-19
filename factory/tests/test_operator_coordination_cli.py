@@ -47,6 +47,8 @@ class CoordinationCliTests(unittest.TestCase):
                 for enabled in ("true", 1, True):
                     (directory / "config.local.json").write_text(json.dumps({"operator": {"enabled": enabled}}))
                     result = self.run_command(args + ["--mode", "live"], 2)
-                    self.assertIn("adapter" if enabled is True else "boolean", result["reason"])
+                    self.assertIn("monitor_cutover" if enabled is True else "boolean", result["reason"])
+                (directory / "config.local.json").write_text('{"operator":{"enabled":true,"monitor_cutover":true}}')
+                self.assertIn("adapter", self.run_command(args + ["--mode", "live"], 2)["reason"])
                 self.assertEqual(self.run_command(args, 0)["mode"], "disabled")
                 self.assertFalse((directory / "jobs").exists())

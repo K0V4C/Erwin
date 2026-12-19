@@ -113,6 +113,16 @@ def _positive_int_opt(op_raw: dict[str, Any], key: str, default: int) -> int:
     return val
 
 
+def require_cutover(repo_root: Path) -> None:
+    local = repo_root / "factory/config.local.json"
+    raw = json.loads(local.read_text(encoding="utf-8")) if local.is_file() else {}
+    operator = raw.get("operator") if isinstance(raw, dict) else None
+    if not isinstance(operator, dict) or operator.get("enabled") is not True:
+        raise ValueError("Live coordination requires local operator.enabled=true")
+    if operator.get("monitor_cutover") is not True:
+        raise ValueError("Live coordination requires local operator.monitor_cutover=true")
+
+
 def load_operator_config(
     repo_root: Path,
     *,
@@ -137,11 +147,7 @@ def load_operator_config(
     else:
         mode = mode_override.strip().lower()
         if mode == "live" and coordination:
-            local = repo_root / "factory/config.local.json"
-            local_raw = json.loads(local.read_text(encoding="utf-8")) if local.is_file() else {}
-            local_op = local_raw.get("operator") if isinstance(local_raw, dict) else None
-            if not isinstance(local_op, dict) or local_op.get("enabled") is not True:
-                raise ValueError("Live coordination requires local operator.enabled=true")
+            require_cutover(repo_root)
         elif mode not in VALID_MODES:
             raise ValueError(f"Invalid operator mode: {mode!r}")
 

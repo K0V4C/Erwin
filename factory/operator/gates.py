@@ -158,10 +158,13 @@ def snapshot(pr, writer):
     return digest([asdict(decision_inputs(pr, writer)), blocking_threads(pr, writer)])
 
 
-def feedback(pr, writer):
+def feedback(pr, writer, responses=None, *, updated=None):
     """Keep answers bound to actual text, including edits to an existing GitHub ID."""
     items = {c.id: c for c in (*pr.comments, *pr.reviews)}
+    roots = {}
     for thread in pr.review_threads:
+        if thread.comments:
+            roots[thread.id] = thread.comments[0].database_id
         items.update((c.id, c) for c in thread.comments)
     pending, answers = {}, {}
     decision = active_review(pr, resolve_me_and_peer(writer)[1])
@@ -174,13 +177,8 @@ def feedback(pr, writer):
                 marked.setdefault(key, []).append(reply)
     inline = {thread.id: thread.comments for thread in inputs.review_threads}
     for target in reconcile_comment_targets(inputs, writer).targets:
-        if target.kind == "thread" and target.target_id not in threads:
-            continue
         question = items[target.latest_peer_comment_id]
         if getattr(question, "state", None) != "CHANGES_REQUESTED" and informational(question.body):
-            continue
-        if target.kind == "review" and (question.state == "DISMISSED" or
-                (question.state == "CHANGES_REQUESTED" and question != decision)):
             continue
         if target.kind != "thread" and target.blocker_status == "none":
             text = strip_non_authoritative_markdown(question.body)
@@ -188,9 +186,23 @@ def feedback(pr, writer):
                     r"(?im)^\s*(?:\*\*)?(?:blocking|blocker|required edits?|must fix)\b", text):
                 continue
         key = target.target_id
-        context = [asdict(question), target.content_digest, threads.get(key)]
+        context = [asdict(question), target.content_digest, roots.get(key)]
+        if updated is not None:
+            updated[key] = (digest(context), question.last_edited_at or target.created_at)
+        if target.kind == "thread" and key not in threads:
+            continue
+        if target.kind == "review" and (question.state == "DISMISSED" or
+                (question.state == "CHANGES_REQUESTED" and question != decision)):
+            continue
         if not target.answered:
-            pending[key] = digest(context)
+            version = digest(context)
+            receipt = (responses or {}).get(key)
+            if (not receipt or receipt["kind"] not in ("fixed", "tested", "local", "answer")
+                    or receipt["version"] != version or receipt["pin"] != pin(pr)):
+                pending[key] = version
+            elif not (receipt["kind"] == "fixed" and getattr(question, "state", None) == "CHANGES_REQUESTED"
+                      and question.commit_id == receipt["previous"] != pr.head_sha):
+                answers[key] = digest(receipt)
         else:
             # An acknowledgment proves a reply exists, not that later corrections are accepted.
             if target.kind == "thread":
@@ -241,7 +253,13 @@ def landing_candidate(pr, record, actor, identity):
         return False
     review = active_review(pr, resolve_me_and_peer(actor)[1])
     evidence = record.council_evidence
-    pending, answers = feedback(pr, actor)
+    pending, answers = feedback(pr, actor, record.responses)
+    for target, version in evidence.get("topics", {}).items():
+        receipt = (record.responses or {}).get(target)
+        if (not receipt or receipt["version"] != version or receipt["pin"] != pin(pr)
+                or receipt["kind"] != "answer"):
+            return False
+        answers[target] = digest(receipt)
     return bool(review and review.state == "APPROVED" and review.commit_id == pr.head_sha
                 and review.id == evidence.get("approval_id") and not pending
                 and evidence.get("open_required_question_ids") == []

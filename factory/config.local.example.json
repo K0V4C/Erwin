@@ -7,5 +7,14 @@
   },
   "dashboard": {
     "port": 8787
+  },
+  "_slack_example": {
+    "owner": "K0V4C",
+    "team": "T_WORKSPACE_ID",
+    "bots": {
+      "K0V4C": {"bot": "B_FIRST", "app": "A_FIRST", "user": "U_FIRST"},
+      "TeodorDjelic": {"bot": "B_SECOND", "app": "A_SECOND", "user": "U_SECOND"}
+    },
+    "retry_epoch": 0
   }
 }

@@ -80,3 +80,27 @@ Statuses: `proposed` | `accepted` | `revised` | `superseded`
 - **Context:** Issue #19 required an offline-first local storage engine, deterministic forward schema migrations, atomic persistence, typed corruption/permission errors, and DI wiring working across all 6 Flutter platforms (Android, iOS, macOS, Linux, Windows, Web) with minimal dependencies and Syncthing-safe future compatibility (#21).
 - **Options:** 1) Pure-Dart atomic JSON-envelope LocalStore behind a 2-method StorageBackend interface (FileStorageBackend + path_provider on native, dart:js_interop KeyValueStorageBackend on Web, InMemoryStorageBackend in tests) with AppStorage/StorageScope InheritedWidget DI; 2) SQLite/Drift with FFI + WASM workers and third-party DI (get_it/riverpod).
 - **Choice:** Option 1: Maximizes shared cross-platform Dart code, avoids native SQLite/WASM/codegen build complexity across 6 targets, guarantees atomic temp-file+flush+rename commits without raw live SQLite WAL files, adds only first-party path_provider, and keeps DI zero-dependency and widget-tree scoped. Native filesystem tests are split between cross-platform `file_storage_backend_test.dart` (all OSes, including injectable permission/alias/traversal/payload-cap coverage) and `@TestOn('posix')` `file_storage_backend_posix_test.dart` (real POSIX symlinks and `chmod 000` with hard non-root preconditions and zero runtime `markTestSkipped`).
+
+## D-010: Keep Slack working context separate from review authority
+- **Date:** 2026-12-18T10:25:46+00:00
+- **Job:** local-pr-monitor-slack
+- **Status:** proposed
+- **Context:** Two maintainer apps share public PR channels without granting chat any GitHub powers.
+- **Options:** Forward free text or use closed, SHA-bound summaries with a private journal and canonical review references.
+- **Choice:** Use only fixed public summaries and metadata, authenticated Web API history and a bounded private outbox. Keep GitHub reviews and existing owner reservations authoritative. Require human reconciliation for unresolved ambiguous sends rather than blindly reposting.
+
+## D-011: Allow explicitly approved technical summaries without expanding Slack authority
+- **Date:** 2026-12-18T12:33:58+00:00
+- **Job:** local-pr-monitor-slack
+- **Status:** revised
+- **Context:** D-010 fixed phrases cannot convey specific findings or answer ordinary technical questions.
+- **Options:** Forward raw worker text, limit messages to fixed phrases, or carry a separately authored public summary.
+- **Choice:** Revise only the fixed-text restriction in D-010. Require trusted Foreman approval of one bounded public line, validate on send and receipt, and keep only its hash in metadata. Verify feedback, push and review in strict time order. Preserve local enqueue proof through outages without sharing it as peer authority.
+
+## D-012: Bind Slack topics to reservations rather than GitHub feedback
+- **Date:** 2026-12-19T00:42:23+00:00
+- **Job:** local-pr-monitor-slack
+- **Status:** proposed
+- **Context:** Same-head discussions need independent identity, safe verification and restart-safe delivery without a conversational review.
+- **Options:** Create GitHub anchor reviews or reuse the existing local outbox and guarded handoffs.
+- **Choice:** Hash a pinned reservation for each topic and bind responses to its exact event. Register only hashes in operator evidence. Require a separate private reproduction decision before the existing writer path; retain historical resolved targets only for receipt matching.

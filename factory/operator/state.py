@@ -31,6 +31,7 @@ class SharedPrRecord:
     council_evidence: dict | None = None
     stall: dict | None = None
     merge_intent: dict | None = None
+    responses: dict | None = None
 
 
 class GitRefSharedStateStore:

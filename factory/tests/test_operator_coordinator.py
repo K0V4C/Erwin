@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from factory.operator import cli, gates
+from factory.operator import cli, gates, slack
 from factory.operator.config import OperatorConfig
 from factory.operator.coordinator import OperatorCoordinator
 from factory.operator.github_client import (CanonicalReadError, CommentRecord, CommitAuthorRecord,
@@ -84,6 +84,7 @@ class CoordinatorTests(unittest.TestCase):
         base = git(self.root, "rev-parse", "HEAD")
         source = self.root / "factory/operator/coordinator.py"
         source.parent.mkdir(parents=True)
+        (self.root / "factory/config.local.json").write_text('{"operator":{"enabled":true,"monitor_cutover":true}}')
         source.write_text("enabled = False\n", encoding="utf-8")
         git(self.root, "add", "factory/operator/coordinator.py")
         git(self.root, "commit", "-m", "head")
@@ -138,9 +139,10 @@ class CoordinatorTests(unittest.TestCase):
 
     def completion(self, request):
         try:
-            return {slot: self.worker(request["token"], slot, model, request["skills"].get(slot),
+            results = {slot: self.worker(request["token"], slot, model, request["skills"].get(slot),
                                       path=Path(request["path"]), pin=request["pin"], targets=request["targets"])
                     for slot, model in request["slots"].items()}
+            return results, {}
         except TimeoutError as exc:
             raise WorkerFailed("verified failed exit") from exc
 
@@ -180,13 +182,22 @@ class CoordinatorTests(unittest.TestCase):
     def existing_writer(self, pr, claim):
         return self.root
 
-    def post_pr_comment(self, n, body):
-        pr = self.gh.prs[n]
-        answer = CommentRecord("IC_ans1", 42, self.gh.auth_login, body, self.time.isoformat())
-        self.gh.prs[n] = replace(pr, comments=pr.comments + (answer,))
-        self.events.append("reply")
-        if self.interrupt:
-            raise TimeoutError()
+    def queued_answer(self, target, n=104):
+        board = slack.Board(self.root, self.pr.author)
+        answer, = board.db.get(str(n))["out"].values()
+        self.assertEqual(answer["target"], gates.digest(target))
+        self.assertEqual(answer["kind"], "answer")
+        self.assertEqual(answer["sha"], self.pr.head_sha)
+        return answer
+
+    def interrupt_answer(self):
+        queue = slack.Board.queue
+
+        def lost(board, msg):
+            queue(board, msg)
+            raise TimeoutError("queued before acknowledgment")
+
+        return patch.object(slack.Board, "queue", lost)
 
     def merge_pr(self, n, sha):
         marker = self.shared.read(f"pr-{n}")[1]["merge_intent"]
@@ -350,7 +361,8 @@ class CoordinatorTests(unittest.TestCase):
         self.assertFalse(self.shared.refs)
         self.assertFalse(self.calls)
         self.coordinator(self.pr.author).tick()
-        self.assertEqual(self.events, ["reply"])
+        self.queued_answer(q.id)
+        self.assertFalse(self.events)
 
     def test_advance_and_reconcile_exact_push(self):
         question = CommentRecord("IC_1111", 11, "K0V4C", "Blocking: fix this", "2026-12-13")
@@ -517,12 +529,14 @@ class CoordinatorTests(unittest.TestCase):
         self.time += timedelta(seconds=10)
         self.coordinator("TeodorDjelic").tick()
         self.assertEqual(self.calls[-1][2], "/ponytail")
-        self.assertEqual(self.events, ["COMMENT", "reply"])
+        self.assertEqual(self.events, ["COMMENT"])
+        answer = self.queued_answer("PRR_0001")
         self.coordinator("TeodorDjelic").tick(freed=True)
         self.assertNotIn("merge", self.events)
         self.time += timedelta(seconds=10)
+        slack.Board(self.root, "K0V4C").db.put("104", {"in": {gates.digest(answer): answer}})
         self.coordinator().tick(freed=True)
-        self.assertEqual(self.events, ["COMMENT", "reply", "APPROVE"])
+        self.assertEqual(self.events, ["COMMENT", "APPROVE"])
         self.assertEqual(self.calls[-1][0], "questions")
         self.assertEqual(len(self.calls), 7)
         self.time += timedelta(seconds=10)
@@ -550,26 +564,21 @@ class CoordinatorTests(unittest.TestCase):
         q = CommentRecord("IC_1234", 12, "K0V4C", "Required question: why?", "2026-12-12")
         self.gh.prs[105] = replace(self.gh.prs[105], comments=(q,), checks=())
         self.coordinator("TeodorDjelic").tick()
-        self.assertEqual(self.events, ["APPROVE", "reply"])
+        self.queued_answer(q.id, 105)
+        self.assertEqual(self.events, ["APPROVE"])
 
     def test_same_thread_root_and_no_duplicate_after_restart(self):
         root = ReviewThreadComment("PRRC_root", 901, "K0V4C", "Why?", "2026-12-13")
         thread = ReviewThreadRecord("PRRT_test", False, False, "example.py", 5, (root,))
         self.gh.prs[104] = replace(self.pr, review_threads=(thread,))
 
-        def reply(n, db_id, body):
-            self.assertEqual(db_id, 901)
-            self.assertNotIn("<!--", body)
-            self.events.append("inline")
-            answer = ReviewThreadComment("PRRC_answer", 902, self.pr.author, body, self.time.isoformat())
-            self.gh.prs[n] = replace(self.pr, review_threads=(replace(thread, comments=(root, answer)),))
-            raise TimeoutError()
-
-        self.reply_review_thread = reply
         self.coordinator(self.pr.author).tick()
         self.coordinator(self.pr.author).tick(freed=True)
-        self.assertEqual(self.events, ["inline"])
-        self.assertIn(thread.id, gates.feedback(self.gh.prs[104], self.pr.author)[1])
+        self.assertFalse(self.events)
+        answer = self.queued_answer(thread.id)
+        self.assertEqual(answer["version"], gates.feedback(self.gh.prs[104], self.pr.author)[0][thread.id])
+        self.assertEqual(gates.blocking_threads(self.gh.prs[104], self.pr.author)[thread.id], 901)
+        self.assertEqual(len(self.calls), 1)
         self.assertFalse(self.shared.read("capacity")[1])
 
     def test_no_approval_with_missing_terra_or_malformed_worker_and_cleanup(self):

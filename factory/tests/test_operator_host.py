@@ -109,8 +109,6 @@ class HostTests(unittest.TestCase):
             self.assertTrue(endpoint.startswith("repos/K0V4C/Erwin/"))
             if endpoint.endswith("/reviews"):
                 self.fx.submit_pr_review(104, payload["event"], payload["body"], payload["commit_id"])
-            elif endpoint.endswith("/comments"):
-                self.fx.post_pr_comment(104, payload["body"])
             elif endpoint.endswith("/merge"):
                 self.fx.merge_pr(104, payload["sha"])
             elif endpoint.endswith("/pulls/104"):
@@ -146,7 +144,7 @@ class HostTests(unittest.TestCase):
         factory.mkdir(exist_ok=True)
         raw = dict(self.fx.raw, escalation={"owners": ["K0V4C", "TeodorDjelic"]})
         (factory / "config.json").write_text(json.dumps(raw))
-        (factory / "config.local.json").write_text('{"operator":{"enabled":true}}')
+        (factory / "config.local.json").write_text('{"operator":{"enabled":true,"monitor_cutover":true}}')
         out = io.StringIO()
         with patch.object(host, "__file__", str(factory / "operator/host.py")), \
                 patch.dict(os.environ, GH_HOST="github.com"), \
@@ -202,12 +200,11 @@ class HostTests(unittest.TestCase):
         self.gh.prs[104] = replace(self.fx.pr, comments=(q,), checks=())
         request, = [a for a in self.tick(self.fx.pr.author) if a["lane"] == "handoff"]
         self.assertEqual(request["skills"], {"rework": "/ponytail"})
-        self.fx.interrupt = True
-        with self.assertRaises(TimeoutError):
+        with self.fx.interrupt_answer(), self.assertRaises(TimeoutError):
             self.complete(request, {"rework": {"target": q.id, "answer": "Stored locally."}})
         self.tick(self.fx.pr.author, freed=True)
-        self.assertEqual(len(self.calls), 1)
-        self.assertIn("<!-- erwin: Re: IC_abcd -->", self.calls[0][2]["body"])
+        self.assertFalse(self.calls)
+        self.assertEqual(self.fx.queued_answer(q.id)["answer"], "Stored locally.")
         self.assertFalse(self.fx.shared.read("capacity")[1])
 
     def test_claimed_merge_receipt_recovery_uses_verified_terminal_bridge(self):
